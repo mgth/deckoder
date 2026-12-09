@@ -19,7 +19,7 @@ use crate::code::{self, CodeAction, ScriptUi, Scripts};
 use crate::doc::Document;
 use crate::drop::{Dropped, interpret};
 use crate::live::Live;
-use crate::widgets::{self, Context as WContext};
+use crate::widgets::{self, Context as WContext, TextMenu};
 
 /// Size keys are rendered at in the editor; the device uses its own size.
 const PREVIEW_KEY_SIZE: u32 = 144;
@@ -1413,7 +1413,7 @@ impl EditorApp {
                     generated,
                 } => {
                     ui.heading("Nouveau calque");
-                    let r = ui.text_edit_singleline(name);
+                    let r = ui.text_edit_singleline(name).text_menu();
                     r.request_focus();
                     ui.checkbox(generated, "Généré par un script Luau")
                         .on_hover_text("Les touches viennent d'un script layers/<nom>.luau : boucles, listes de fichiers…");
@@ -1449,7 +1449,7 @@ impl EditorApp {
                 }
                 Dialog::RenameLayer { old, new, error } => {
                     ui.heading(format!("Renommer « {old} »"));
-                    ui.text_edit_singleline(new).request_focus();
+                    ui.text_edit_singleline(new).text_menu().request_focus();
                     ui.label(
                         RichText::new("Les actions, groupes et la pile de départ suivent.").weak(),
                     );
@@ -1508,7 +1508,7 @@ impl EditorApp {
                     target,
                 } => {
                     ui.heading("Nouveau script");
-                    ui.text_edit_singleline(name).request_focus();
+                    ui.text_edit_singleline(name).text_menu().request_focus();
                     ui.label(
                         RichText::new(format!(
                             "Créé dans {}/<nom>.{} à l'enregistrement",
@@ -1546,7 +1546,7 @@ impl EditorApp {
                 }
                 Dialog::NewGroup { name } => {
                     ui.heading("Nouveau groupe exclusif");
-                    ui.text_edit_singleline(name).request_focus();
+                    ui.text_edit_singleline(name).text_menu().request_focus();
                     ui.horizontal(|ui| {
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         let n = name.trim().to_owned();

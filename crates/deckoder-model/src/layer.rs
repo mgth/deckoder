@@ -179,6 +179,7 @@ mod tests {
                 },
                 action: Some(Action::Open {
                     target: "https://example.org".into(),
+                    browser: vec![],
                 }),
                 ..Default::default()
             },

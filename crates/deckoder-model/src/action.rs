@@ -33,8 +33,16 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         working_dir: Option<String>,
     },
-    /// Open a URL or a file with the desktop's default application.
-    Open { target: String },
+    /// Open a URL or a file with the desktop's default application. A web page
+    /// (`http://`, `https://`) goes to `browser`, or else to the deck's
+    /// [`browser`](crate::DeckSettings::browser), when one is set.
+    Open {
+        target: String,
+        /// Program and arguments to open a web page with, the URL added last:
+        /// `["firefox", "-P", "vpn"]`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        browser: Vec<String>,
+    },
     /// Change the visibility of a layer.
     Layer { op: LayerOp, layer: String },
     /// Hide every layer above `layer` (and `layer` itself if `included`).
@@ -60,6 +68,12 @@ pub enum Action {
     /// In a sequence, wait before the next action; the deck stays responsive.
     /// Does nothing on its own.
     Wait { seconds: f64 },
+}
+
+/// Whether `target` is a web page, which a configured browser opens.
+pub fn is_web_url(target: &str) -> bool {
+    let t = target.trim_start().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://")
 }
 
 /// Longest [`Action::Wait`]: a longer one is shortened to this.

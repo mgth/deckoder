@@ -26,7 +26,9 @@ Pour lancer l'éditeur depuis le menu de KDE, avec son icône :
 ```bash
 cargo install --locked --path crates/deckoder-editor   # ~/.cargo/bin/deckoder
 install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/deckoder.svg
-install -Dm644 assets/deckoder.desktop ~/.local/share/applications/deckoder.desktop
+# Le menu de KDE ne voit pas ~/.cargo/bin : l'entrée reçoit le chemin complet.
+sed "s|^Exec=deckoder$|Exec=$HOME/.cargo/bin/deckoder|" assets/deckoder.desktop \
+    > ~/.local/share/applications/deckoder.desktop
 ```
 
 ### Démarrage automatique
@@ -271,7 +273,7 @@ thème), `icon_scale`, `text` (`\n` pour plusieurs lignes), `text_position`
 | `type` | Champs | Effet |
 |---|---|---|
 | `launch` | `program`, `args`, `mode` (`multiple`, `single`, `toggle`), `working_dir` | lance un programme ; `single` met sa fenêtre au premier plan s'il tourne déjà, `toggle` la réduit si elle est déjà devant |
-| `open` | `target` | ouvre une URL ou un fichier avec `xdg-open` |
+| `open` | `target`, `browser` | ouvre une URL ou un fichier avec `xdg-open` ; une page web va au navigateur choisi (ci-dessous) |
 | `layer` | `op` (`show`, `hide`, `toggle`), `layer` | change la visibilité d'un calque |
 | `unstack_to` | `layer`, `included` | cache tout ce qui est au-dessus de `layer` |
 | `keys` | `keys` | raccourcis séparés par des espaces : `"ctrl+shift+t"`, `"ctrl+k ctrl+c"`, `"XF86AudioPlay"` |
@@ -294,6 +296,18 @@ actions = [
 ```
 
 L'éditeur la modifie étape par étape : type, champs, ordre (↑ ↓) et suppression.
+
+Les pages web (`http://`, `https://`) s'ouvrent avec `browser` : celui de
+l'action, sinon celui de `deck.toml`, sinon l'application par défaut du bureau.
+Utile pour un profil Firefox :
+
+```toml
+browser = ["firefox", "-P", "default"]          # deck.toml : toutes les pages web
+
+action = { type = "open", target = "https://…", browser = ["firefox", "-P", "vpn"] }
+```
+
+Dans un script : `deck.open(url)` ou `deck.open(url, { "firefox", "-P", "vpn" })`.
 
 Les touches se nomment comme dans XKB (`a`, `F5`, `Return`, `Escape`, `Delete`,
 `Prior`, `XF86AudioMute`…), avec les modificateurs `ctrl`, `shift`, `alt`,

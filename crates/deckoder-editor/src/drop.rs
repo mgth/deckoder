@@ -45,7 +45,10 @@ pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
             working_dir: None,
         }
     } else {
-        Action::Open { target: display }
+        Action::Open {
+            target: display,
+            browser: vec![],
+        }
     };
     Ok(Dropped::Button(Box::new(Button {
         appearance: Appearance {

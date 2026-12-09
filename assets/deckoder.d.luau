@@ -49,7 +49,9 @@ declare deck: {
 	back_to: (layer: string, included: boolean?) -> (),
 	visible: (layer: string) -> boolean,
 	launch: (program: string, args: { string }?) -> (),
-	open: (target: string) -> (),
+	--- Une page web va au navigateur du deck (`browser` de deck.toml), ou à
+	--- `browser` : { "firefox", "-P", "vpn" }.
+	open: (target: string, browser: { string }?) -> (),
 	--- Secondes écoulées depuis le démarrage du moteur.
 	now: () -> number,
 	--- Combinaisons séparées par des espaces : "ctrl+c", "ctrl+k ctrl+c".

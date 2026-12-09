@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, Cell, LAYERS_DIR, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS, Pos,
-    Profile, SCRIPT_EXT, SCRIPTS_DIR, WindowInfo, valid_layer_name,
+    Action, Appearance, Cell, LAYERS_DIR, LaunchMode, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS,
+    Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, WindowInfo, is_web_url, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -589,8 +589,23 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Open { target } => {
-                if let Err(e) = self.platform.open(target) {
+            Action::Open { target, browser } => {
+                let browser = match browser.as_slice() {
+                    [] => self.profile.settings.browser.as_slice(),
+                    own => own,
+                };
+                let r = match browser.split_first() {
+                    Some((program, args)) if is_web_url(target) => {
+                        self.platform.launch(&LaunchRequest {
+                            program: program.clone(),
+                            args: args.iter().cloned().chain([target.clone()]).collect(),
+                            mode: LaunchMode::Multiple,
+                            working_dir: None,
+                        })
+                    }
+                    _ => self.platform.open(target),
+                };
+                if let Err(e) = r {
                     tracing::warn!("{e}");
                 }
             }
@@ -631,7 +646,7 @@ impl Engine {
         {
             a.icon = match &button.action {
                 Some(Action::Launch { program, .. }) => self.program_icon(program),
-                Some(Action::Open { target }) if target.contains("://") => {
+                Some(Action::Open { target, .. }) if target.contains("://") => {
                     Some("internet-web-browser".into())
                 }
                 _ => None,
@@ -804,6 +819,7 @@ mod tests {
             "2,1".parse().unwrap(),
             button(Action::Open {
                 target: "https://example.org".into(),
+                browser: vec![],
             }),
         );
         Profile {
@@ -1080,6 +1096,59 @@ mod tests {
         assert!(e.tick(resume));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
         assert_eq!(e.next_tick(), None);
+    }
+
+    #[test]
+    fn web_pages_open_in_the_chosen_browser() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        p.settings.browser = vec!["firefox".into(), "-P".into(), "default".into()];
+        let main = p.layers.get_mut("Main").unwrap();
+        for (pos, target, browser) in [
+            ("1,2", "https://example.org", vec![]),
+            (
+                "1,3",
+                "https://vpn.example",
+                vec!["firefox".into(), "-P".into(), "vpn".into()],
+            ),
+            ("1,4", "~/Documents/plan.pdf", vec![]),
+        ] {
+            main.buttons.insert(
+                pos.parse().unwrap(),
+                button(Action::Open {
+                    target: target.into(),
+                    browser,
+                }),
+            );
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        for pos in ["1,2", "1,3", "1,4"] {
+            e.press(pos.parse().unwrap());
+        }
+        let launched: Vec<Vec<String>> = rec
+            .launched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| {
+                [r.program.clone()]
+                    .into_iter()
+                    .chain(r.args.clone())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            launched,
+            [
+                ["firefox", "-P", "default", "https://example.org"],
+                ["firefox", "-P", "vpn", "https://vpn.example"],
+            ]
+        );
+        // Not a web page: the desktop's default application.
+        assert_eq!(
+            rec.opened.lock().unwrap().as_slice(),
+            ["~/Documents/plan.pdf"]
+        );
     }
 
     #[test]

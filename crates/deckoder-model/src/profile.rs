@@ -36,6 +36,10 @@ pub struct DeckSettings {
     /// Brightness while the session is locked; keys do nothing then.
     pub lock_brightness: u8,
     pub keyboard: KeyboardSettings,
+    /// Program and arguments that open web pages, the URL added last:
+    /// `["firefox", "-P", "default"]`. Empty: the desktop's default application.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub browser: Vec<String>,
 }
 
 /// Keyboard layout used to type texts and find keys; empty fields are read
@@ -57,6 +61,7 @@ impl Default for DeckSettings {
             render: RenderOptions::default(),
             lock_brightness: 0,
             keyboard: KeyboardSettings::default(),
+            browser: Vec::new(),
         }
     }
 }

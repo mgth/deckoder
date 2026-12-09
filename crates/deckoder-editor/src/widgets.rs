@@ -4,7 +4,7 @@ use std::path::Path;
 
 use deckoder_model::{
     Action, ActiveStyle, Appearance, AudioDevice, Button, Color, DeckSettings, LaunchMode, LayerOp,
-    MAX_WAIT_SECONDS, TextPosition, VolumeChange,
+    MAX_WAIT_SECONDS, TextPosition, VolumeChange, is_web_url,
 };
 use egui::{Color32, ComboBox, RichText, Slider, TextEdit, Ui};
 
@@ -44,6 +44,61 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
         ui.add_sized([96.0, 18.0], egui::Label::new(label));
         add(ui);
     });
+}
+
+/// Couper, Copier, Coller and Tout sélectionner on a right click of a text field.
+pub trait TextMenu {
+    fn text_menu(self) -> Self;
+}
+
+impl TextMenu for egui::Response {
+    fn text_menu(self) -> Self {
+        use egui::ViewportCommand;
+        use egui::text::{CCursor, CCursorRange};
+        use egui::text_edit::TextEditState;
+        let id = self.id;
+        self.context_menu(|ui| {
+            let ctx = ui.ctx().clone();
+            let selected = TextEditState::load(&ctx, id)
+                .and_then(|s| s.cursor.char_range())
+                .is_some_and(|r| !r.is_empty());
+            // The menu took the focus: give it back to the field, whose selection
+            // is kept, then let the platform cut, copy or paste as with the keys.
+            let command = |cmd: ViewportCommand| {
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.send_viewport_cmd(cmd);
+            };
+            for (label, shortcut, cmd, enabled) in [
+                ("Couper", "Ctrl+X", ViewportCommand::RequestCut, selected),
+                ("Copier", "Ctrl+C", ViewportCommand::RequestCopy, selected),
+                ("Coller", "Ctrl+V", ViewportCommand::RequestPaste, true),
+            ] {
+                if ui
+                    .add_enabled(enabled, egui::Button::new(label).shortcut_text(shortcut))
+                    .clicked()
+                {
+                    command(cmd);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if ui
+                .add(egui::Button::new("Tout sélectionner").shortcut_text("Ctrl+A"))
+                .clicked()
+            {
+                let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+                // Clamped to the text by the field.
+                state.cursor.set_char_range(Some(CCursorRange::two(
+                    CCursor::new(0),
+                    CCursor::new(usize::MAX),
+                )));
+                state.store(&ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+                ui.close();
+            }
+        });
+        self
+    }
 }
 
 /// A field followed by a "…" button; returns whether the button was clicked.
@@ -100,6 +155,7 @@ pub fn opt_text(ui: &mut Ui, label: &str, value: &mut Option<String>, hint: &str
         };
         if ui
             .add(edit.hint_text(hint).desired_width(ui.available_width()))
+            .text_menu()
             .changed()
         {
             *value = (!s.is_empty()).then_some(s);
@@ -134,6 +190,7 @@ pub fn appearance_editor(
                         .hint_text("automatique")
                         .desired_width(ui.available_width()),
                 )
+.text_menu()
                 .on_hover_text(
                     "Nom d'icône du thème (firefox, utilities-terminal…) ou fichier SVG/PNG du profil",
                 )
@@ -290,6 +347,7 @@ fn new_action(k: Kind, cx: &Context) -> Option<Action> {
         },
         Kind::Open => Action::Open {
             target: String::new(),
+            browser: vec![],
         },
         Kind::Layer => Action::Layer {
             op: LayerOp::Toggle,
@@ -444,7 +502,8 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                         TextEdit::singleline(program)
                             .hint_text("firefox, ~/bin/outil…")
                             .desired_width(ui.available_width()),
-                    );
+                    )
+                    .text_menu();
                 });
                 if pick && let Some(f) = rfd::FileDialog::new().pick_file() {
                     *program = f.to_string_lossy().into_owned();
@@ -454,6 +513,7 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 let mut s = join_args(args);
                 if ui
                     .add(TextEdit::singleline(&mut s).desired_width(ui.available_width()))
+                    .text_menu()
                     .on_hover_text(
                         "Séparés par des espaces ; \"guillemets\" pour un argument avec espaces",
                     )
@@ -485,14 +545,20 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             });
             opt_text(ui, "Dossier", working_dir, "dossier de travail", false);
         }
-        Some(Action::Open { target }) => {
+        Some(Action::Open { target, browser }) => {
             row(ui, "Cible", |ui| {
                 ui.add(
                     TextEdit::singleline(target)
                         .hint_text("https://… ou chemin de fichier")
                         .desired_width(ui.available_width()),
-                );
+                )
+                .text_menu();
             });
+            if is_web_url(target) {
+                row(ui, "Navigateur", |ui| {
+                    browser_field(ui, browser, "celui du deck")
+                });
+            }
         }
         Some(Action::Layer { op, layer }) => {
             row(ui, "Opération", |ui| {
@@ -524,6 +590,7 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                         .hint_text("ctrl+shift+t")
                         .desired_width(ui.available_width()),
                 )
+                .text_menu()
                 .on_hover_text(
                     "Combinaisons séparées par des espaces : « ctrl+k ctrl+c ».\n\
                      Modificateurs : ctrl, shift, alt, altgr, super.\n\
@@ -538,6 +605,7 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                         .desired_rows(2)
                         .desired_width(ui.available_width()),
                 )
+.text_menu()
                 .on_hover_text("Tapé avec la disposition du clavier ; pas de caractères à touche morte (ê, ü…)");
             });
         }
@@ -561,6 +629,28 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 .on_hover_text("Le deck reste utilisable pendant l'attente");
             });
         }
+    }
+}
+
+/// A browser command, `firefox -P default`; the URL is added after it.
+fn browser_field(ui: &mut Ui, browser: &mut Vec<String>, default: &str) {
+    let mut s = join_args(browser);
+    if ui
+        .add(
+            TextEdit::singleline(&mut s)
+                .hint_text(default)
+                .desired_width(ui.available_width()),
+        )
+        .text_menu()
+        .on_hover_text(
+            "Programme et arguments qui ouvrent les pages web, l'adresse en dernier.\n\
+             Un profil Firefox : firefox -P nom ; vide : "
+                .to_owned()
+                + default,
+        )
+        .changed()
+    {
+        *browser = split_args(&s);
     }
 }
 
@@ -680,6 +770,7 @@ pub fn focus_editor(ui: &mut Ui, layer: &str, focus: &[String]) -> Option<Vec<St
                     .hint_text("kate, org.kde.dolphin…")
                     .desired_width(ui.available_width()),
             )
+            .text_menu()
             .on_hover_text(
                 "Le calque s'affiche quand une fenêtre de ces applications prend le focus, \
                  et se cache quand elle le perd. Nom de classe ou d'entrée de bureau.",
@@ -721,12 +812,17 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
                 .hint_text("auto")
                 .desired_width(60.0),
         )
+        .text_menu()
         .on_hover_text("Disposition XKB (fr, us, de…) ; vide : celle du bureau");
         ui.add(
             TextEdit::singleline(&mut s.keyboard.variant)
                 .hint_text("variante")
                 .desired_width(ui.available_width()),
-        );
+        )
+        .text_menu();
+    });
+    row(ui, "Navigateur", |ui| {
+        browser_field(ui, &mut s.browser, "celui du bureau")
     });
     row(ui, "LUT", |ui| {
         ui.add(
@@ -734,6 +830,7 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
                 .hint_text("aucune (fichier .cube)")
                 .desired_width(ui.available_width()),
         )
+        .text_menu()
         .on_hover_text(
             "Correction de couleur de l'écran du deck, relative au profil.\n\
              Appliquée par le démon seulement : l'aperçu reste en couleurs d'écran de PC.",
@@ -760,6 +857,7 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
                     .hint_text("motif XL")
                     .desired_width(ui.available_width()),
             )
+            .text_menu()
             .on_hover_text("Image du motif sous-pixel à l'échelle ×3 ; vide : celui du XL");
         }
     });
@@ -778,6 +876,77 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A right click on a field opens the menu, and Coller asks the platform to
+    /// paste into that field, as Ctrl+V does.
+    #[test]
+    fn right_click_menu_pastes_into_the_field() {
+        use egui::{Event, PointerButton, Pos2, ViewportCommand, ViewportId};
+        let ctx = egui::Context::default();
+        // Records the widgets' labels, so the menu entry can be found by name.
+        ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        let mut text = String::from("abc");
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut field = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                field = ui.add(TextEdit::singleline(&mut text)).text_menu().rect;
+            });
+            out.textures_delta.clear();
+            (
+                field,
+                out.viewport_output[&ViewportId::ROOT].commands.clone(),
+            )
+        };
+        let click = |pos: Pos2, button: PointerButton| {
+            [true, false].map(|pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: Default::default(),
+            })
+        };
+        let (field, _) = frame(vec![]);
+        let [down, up] = click(field.center(), PointerButton::Secondary);
+        frame(vec![Event::PointerMoved(field.center()), down]);
+        frame(vec![up]);
+        frame(vec![]);
+        let paste = ctx.viewport(|v| {
+            v.prev_pass
+                .widgets
+                .layers()
+                .find_map(|(_, widgets)| {
+                    widgets.iter().find(|w| {
+                        v.prev_pass
+                            .widgets
+                            .info(w.id)
+                            .and_then(|i| i.label.as_deref())
+                            == Some("Coller Ctrl+V")
+                    })
+                })
+                .map(|w| w.rect.center())
+        });
+        let paste = paste.expect("le menu montre Coller");
+        let [down, up] = click(paste, PointerButton::Primary);
+        frame(vec![Event::PointerMoved(paste), down]);
+        let (_, commands) = frame(vec![up]);
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::RequestPaste)),
+            "{commands:?}"
+        );
+        // The platform answers with the clipboard's text, which goes to the field.
+        frame(vec![Event::Paste("xyz".into())]);
+        assert!(text.contains("xyz"), "{text}");
+    }
 
     /// The inspector, in a resizable side panel, keeps its width. A field sized
     /// "available width minus the button" overflowed by a few pixels, and the
@@ -805,6 +974,7 @@ mod tests {
                     Action::Wait { seconds: 1.5 },
                     Action::Open {
                         target: "https://example.org/un/chemin/assez/long".into(),
+                        browser: vec!["firefox".into(), "-P".into(), "vpn".into()],
                     },
                     Action::Layer {
                         op: LayerOp::Show,

@@ -9,6 +9,8 @@ use deckoder_script::{ButtonType, ParamKind, ParamSpec};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, TextEdit, Ui};
 
+use crate::widgets::TextMenu;
+
 /// Name under which the generator of layer `layer` is opened: `layers/<layer>`.
 pub fn layer_script(layer: &str) -> String {
     format!("{LAYERS_DIR}/{layer}")
@@ -276,7 +278,8 @@ key.pos  key.layer
 deck.show(c)  deck.hide(c)  deck.toggle(c)
 deck.back_to(c)   deck.visible(c)
 deck.launch(prog, {args…})
-deck.open(url)    deck.now()
+deck.open(url, {navigateur…}?)
+deck.now()
 deck.keys("ctrl+c")  deck.type(txt)
 deck.volume(dev?) → niveau, coupé
 deck.set_volume("+5%", dev?)
@@ -413,7 +416,8 @@ pub fn code_panel(
                     .desired_width(ui.available_width())
                     .min_size(ui.available_size())
                     .layouter(&mut layouter),
-            );
+            )
+            .text_menu();
         });
     action
 }
@@ -509,6 +513,7 @@ pub fn script_section(
                 let mut text = value_text(&v);
                 if ui
                     .add(TextEdit::singleline(&mut text).desired_width(ui.available_width()))
+                    .text_menu()
                     .on_hover_text("Nombre, true/false, ou texte")
                     .changed()
                 {
@@ -526,7 +531,8 @@ pub fn script_section(
             TextEdit::singleline(new_param)
                 .hint_text("nom")
                 .desired_width(110.0),
-        );
+        )
+        .text_menu();
         let name = new_param.trim().to_owned();
         if ui
             .add_enabled(
@@ -642,6 +648,7 @@ fn param_field(
                             .hint_text(hint)
                             .desired_width(ui.available_width()),
                     )
+                    .text_menu()
                     .changed()
                 {
                     if text.is_empty() && !spec.required() {

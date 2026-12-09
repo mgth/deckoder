@@ -832,8 +832,11 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     let s = shared.clone();
     deck.raw_set(
         "open",
-        lua.create_function(move |_, target: String| {
-            s.effects.borrow_mut().push(Action::Open { target });
+        lua.create_function(move |_, (target, browser): (String, Option<Vec<String>>)| {
+            s.effects.borrow_mut().push(Action::Open {
+                target,
+                browser: browser.unwrap_or_default(),
+            });
             Ok(())
         })?,
     )?;

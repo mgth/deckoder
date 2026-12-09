@@ -111,7 +111,7 @@ fn deck_api_queues_actions_and_sees_layers() {
     assert!(
         matches!(&effects[1], Action::Launch { program, args, .. } if program == "kate" && args == &["a.txt"])
     );
-    assert!(matches!(&effects[2], Action::Open { target } if target == "https://example.org"));
+    assert!(matches!(&effects[2], Action::Open { target, .. } if target == "https://example.org"));
     assert!(matches!(&effects[3], Action::UnstackTo { layer, included: false } if layer == "Main"));
     assert!(h.take_effects().is_empty());
 }
