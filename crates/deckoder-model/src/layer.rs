@@ -1,6 +1,6 @@
 //! Layers and buttons.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -41,7 +41,7 @@ pub struct Layer {
     /// Colour of the covered keys that have no button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Color>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<Pos, Button>,
 }
 
@@ -50,6 +50,60 @@ impl Layer {
     pub fn covers(&self, pos: Pos) -> bool {
         self.buttons.contains_key(&pos) || self.fill.iter().any(|z| z.contains(pos))
     }
+
+    /// Whether `pos` is in one of the fill zones.
+    pub fn is_filled(&self, pos: Pos) -> bool {
+        self.fill.iter().any(|z| z.contains(pos))
+    }
+
+    /// Every key of the fill zones.
+    pub fn fill_cells(&self) -> BTreeSet<Pos> {
+        let mut cells = BTreeSet::new();
+        for z in &self.fill {
+            for row in z.from.row..=z.to.row {
+                for col in z.from.col..=z.to.col {
+                    cells.insert(Pos::new(row, col));
+                }
+            }
+        }
+        cells
+    }
+
+    /// Adds or removes `pos` from the fill, rewriting the zones as few rectangles.
+    pub fn set_filled(&mut self, pos: Pos, filled: bool) {
+        let mut cells = self.fill_cells();
+        let changed = if filled {
+            cells.insert(pos)
+        } else {
+            cells.remove(&pos)
+        };
+        if changed {
+            self.fill = zones_of(&cells);
+        }
+    }
+}
+
+/// Splits a set of keys into rectangles: runs of consecutive keys in each row, then
+/// identical runs of consecutive rows merged.
+fn zones_of(cells: &BTreeSet<Pos>) -> Vec<Zone> {
+    let mut runs: Vec<Zone> = Vec::new();
+    for &p in cells {
+        match runs.last_mut() {
+            Some(z) if z.to.row == p.row && z.to.col + 1 == p.col => z.to.col = p.col,
+            _ => runs.push(Zone::new(p, p)),
+        }
+    }
+    let mut zones: Vec<Zone> = Vec::new();
+    for run in runs {
+        let above = zones.iter_mut().find(|z| {
+            z.to.row + 1 == run.from.row && z.from.col == run.from.col && z.to.col == run.to.col
+        });
+        match above {
+            Some(z) => z.to.row = run.to.row,
+            None => zones.push(run),
+        }
+    }
+    zones
 }
 
 #[cfg(test)]

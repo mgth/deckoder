@@ -1,0 +1,254 @@
+//! Turning files dropped on a key into buttons or icons, and argument lists.
+
+use std::path::{Path, PathBuf};
+
+use deckoder_model::{Action, Appearance, Button, LaunchMode};
+
+const IMAGE_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
+pub const ICONS_DIR: &str = "icons";
+
+/// What a dropped file becomes.
+#[derive(Debug, PartialEq)]
+pub enum Dropped {
+    /// A whole new button (a `.desktop` file, a program, any other file).
+    Button(Box<Button>),
+    /// An image: the icon of the key it was dropped on, as written in the profile.
+    Icon(String),
+}
+
+pub fn is_image(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
+    if is_image(path) {
+        return import_icon(path, profile_dir).map(Dropped::Icon);
+    }
+    if path.extension().is_some_and(|e| e == "desktop") {
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        return desktop_button(&text)
+            .ok_or_else(|| format!("{} : pas de ligne Exec", path.display()));
+    }
+    let display = path.to_string_lossy().into_owned();
+    let action = if is_executable(path) {
+        Action::Launch {
+            program: display,
+            args: vec![],
+            mode: LaunchMode::Single,
+            working_dir: None,
+        }
+    } else {
+        Action::Open { target: display }
+    };
+    Ok(Dropped::Button(Box::new(Button {
+        appearance: Appearance {
+            text: path.file_name().map(|n| n.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        action: Some(action),
+        active: None,
+    })))
+}
+
+/// Path an icon is written with: relative to the profile when it is inside it,
+/// otherwise copied into its `icons/` directory first.
+pub fn import_icon(path: &Path, profile_dir: &Path) -> Result<String, String> {
+    let dir = profile_dir
+        .canonicalize()
+        .unwrap_or_else(|_| profile_dir.to_path_buf());
+    let src = path
+        .canonicalize()
+        .map_err(|e| format!("{} : {e}", path.display()))?;
+    if let Ok(rel) = src.strip_prefix(&dir) {
+        return Ok(rel.to_string_lossy().into_owned());
+    }
+    let name = src.file_name().ok_or("fichier sans nom")?;
+    let icons = dir.join(ICONS_DIR);
+    std::fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
+    let mut dest: PathBuf = icons.join(name);
+    let mut n = 2;
+    while dest.exists() && std::fs::read(&dest).ok() != std::fs::read(&src).ok() {
+        let stem = Path::new(name)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let ext = Path::new(name)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy();
+        dest = icons.join(format!("{stem}-{n}.{ext}"));
+        n += 1;
+    }
+    std::fs::copy(&src, &dest).map_err(|e| e.to_string())?;
+    Ok(dest
+        .strip_prefix(&dir)
+        .unwrap_or(&dest)
+        .to_string_lossy()
+        .into_owned())
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// A launcher from a desktop entry: its program, arguments (without `%u`-style
+/// field codes) and icon.
+pub fn desktop_button(text: &str) -> Option<Dropped> {
+    let mut in_entry = false;
+    let (mut exec, mut icon) = (None, None);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+        } else if in_entry {
+            if let Some(v) = line.strip_prefix("Exec=") {
+                exec.get_or_insert(v.to_owned());
+            } else if let Some(v) = line.strip_prefix("Icon=") {
+                icon.get_or_insert(v.to_owned());
+            }
+        }
+    }
+    let mut words: Vec<String> = split_args(&exec?)
+        .into_iter()
+        .filter(|w| !(w.len() == 2 && w.starts_with('%')))
+        .collect();
+    // `env VAR=value program …`: keep the program.
+    while words
+        .first()
+        .is_some_and(|w| w == "env" || (w.contains('=') && !w.starts_with('/')))
+    {
+        words.remove(0);
+    }
+    if words.is_empty() {
+        return None;
+    }
+    let program = words.remove(0);
+    Some(Dropped::Button(Box::new(Button {
+        appearance: Appearance {
+            icon,
+            ..Default::default()
+        },
+        action: Some(Action::Launch {
+            program,
+            args: words,
+            mode: LaunchMode::Single,
+            working_dir: None,
+        }),
+        active: None,
+    })))
+}
+
+/// Splits a command line into words: spaces separate, double quotes group, `\`
+/// escapes the next character.
+pub fn split_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                    in_word = true;
+                }
+            }
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut cur));
+                    in_word = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(cur);
+    }
+    out
+}
+
+/// Inverse of [`split_args`].
+pub fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|a| {
+            if a.is_empty() || a.contains(|c: char| c.is_whitespace() || c == '"' || c == '\\') {
+                format!("\"{}\"", a.replace('\\', "\\\\").replace('"', "\\\""))
+            } else {
+                a.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args_roundtrip() {
+        let args = vec![
+            "-P".to_string(),
+            "mon profil".into(),
+            "a\"b".into(),
+            "".into(),
+        ];
+        assert_eq!(split_args(&join_args(&args)), args);
+        assert_eq!(split_args("  a  \"b c\" d\\ e "), vec!["a", "b c", "d e"]);
+    }
+
+    #[test]
+    fn desktop_entry_becomes_launcher() {
+        let text = "[Desktop Entry]\nName=Dolphin\nExec=env QT_QPA_PLATFORM=xcb dolphin %u\nIcon=org.kde.dolphin\n";
+        let Some(Dropped::Button(b)) = desktop_button(text) else {
+            panic!()
+        };
+        assert_eq!(b.appearance.icon.as_deref(), Some("org.kde.dolphin"));
+        assert_eq!(
+            b.action,
+            Some(Action::Launch {
+                program: "dolphin".into(),
+                args: vec![],
+                mode: LaunchMode::Single,
+                working_dir: None
+            })
+        );
+    }
+
+    #[test]
+    fn images_are_copied_into_the_profile() {
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let svg = outside.path().join("logo.svg");
+        std::fs::write(&svg, "<svg/>").unwrap();
+        assert_eq!(
+            interpret(&svg, profile.path()).unwrap(),
+            Dropped::Icon("icons/logo.svg".into())
+        );
+        assert!(profile.path().join("icons/logo.svg").exists());
+        // Already inside: referenced where it is, not copied again.
+        let inside = profile.path().join("icons/logo.svg");
+        assert_eq!(
+            import_icon(&inside, profile.path()).unwrap(),
+            "icons/logo.svg"
+        );
+        // Same name, other content: a new name.
+        std::fs::write(&svg, "<svg></svg>").unwrap();
+        assert_eq!(
+            import_icon(&svg, profile.path()).unwrap(),
+            "icons/logo-2.svg"
+        );
+    }
+}

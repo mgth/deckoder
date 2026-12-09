@@ -1,0 +1,32 @@
+[package]
+name = "deckoder-editor"
+description = "Deckoder editor: edit layers and buttons, test them, drive the daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "deckoder"
+path = "src/main.rs"
+
+[features]
+# DECKODER_SCREENSHOT=file.png [DECKODER_SCRIPT=…]: captures the window and quits.
+screenshot = []
+
+[dependencies]
+deckoder-model.workspace = true
+deckoder-engine.workspace = true
+deckoder-platform.workspace = true
+deckoder-ipc.workspace = true
+eframe.workspace = true
+egui.workspace = true
+rfd.workspace = true
+notify.workspace = true
+image.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

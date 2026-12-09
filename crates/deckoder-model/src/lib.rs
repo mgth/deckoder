@@ -5,16 +5,20 @@
 
 mod action;
 mod appearance;
+mod edit;
 mod geometry;
 mod layer;
 mod profile;
+mod save;
 mod stack;
 
 pub use action::{Action, LaunchMode, LayerOp};
 pub use appearance::{Appearance, Color, ParseColorError, TextPosition};
+pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};
 pub use layer::{ActiveStyle, Button, Layer};
 pub use profile::{
     DECK_FILE, DeckSettings, FileError, LAYERS_DIR, LoadError, Profile, RenderOptions,
 };
+pub use save::{layer_to_toml, settings_to_toml};
 pub use stack::{Cell, LayerStack};

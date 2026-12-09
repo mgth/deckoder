@@ -35,6 +35,16 @@ pub trait Platform: Send {
     fn open(&self, target: &str) -> Result<(), PlatformError>;
 }
 
+impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
+    fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError> {
+        (**self).launch(req)
+    }
+
+    fn open(&self, target: &str) -> Result<(), PlatformError> {
+        (**self).open(target)
+    }
+}
+
 /// Starts real processes, detached from the daemon.
 #[derive(Default)]
 pub struct SystemPlatform;

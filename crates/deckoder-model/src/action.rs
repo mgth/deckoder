@@ -16,11 +16,11 @@ pub enum Action {
     /// Start a program.
     Launch {
         program: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "LaunchMode::is_default")]
         mode: LaunchMode,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         working_dir: Option<String>,
     },
     /// Open a URL or a file with the desktop's default application.
@@ -30,7 +30,7 @@ pub enum Action {
     /// Hide every layer above `layer` (and `layer` itself if `included`).
     UnstackTo {
         layer: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         included: bool,
     },
     /// Run several actions in order.
@@ -45,6 +45,12 @@ impl Action {
             Action::Sequence { actions } => actions.iter().flat_map(Action::layer_refs).collect(),
             Action::Launch { .. } | Action::Open { .. } => vec![],
         }
+    }
+}
+
+impl LaunchMode {
+    fn is_default(&self) -> bool {
+        *self == LaunchMode::default()
     }
 }
 

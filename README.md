@@ -3,10 +3,10 @@
 Pilote un Stream Deck sans le logiciel d'Elgato, à partir de profils en TOML
 organisés en calques. Successeur en Rust d'Automation (C#).
 
-Architecture visée : un démon (`deckoderd`) qui possède le deck, un éditeur egui
-qui lui parle, et des comportements écrits en Luau. Cette première étape livre
-le socle, sans éditeur ni scripts : modèle, compositeur de calques, rendu,
-accès au device et démon avec rechargement à chaud.
+Un démon (`deckoderd`) possède le deck. Un éditeur egui (`deckoder`) modifie
+les profils et peut piloter le démon. Les comportements écrits en Luau
+viendront à l'étape 3. Déjà là : modèle, compositeur de calques, rendu, accès
+au device, démon avec rechargement à chaud, éditeur et liaison éditeur–démon.
 
 ## Démarrer
 
@@ -16,10 +16,41 @@ cp -r examples/profile ~/.config/deckoder
 ./target/release/deckoderd            # pilote le deck, recharge le profil à chaud
 ./target/release/deckoderd check      # liste les problèmes du profil
 ./target/release/deckoderd snapshot -o deck.png --press 4,2   # rendu sans device
+./target/release/deckoder             # l'éditeur
 ```
 
 `-p <dossier>` choisit un autre profil. `RUST_LOG=debug` donne plus de détails.
 L'accès USB demande une règle udev pour le vendeur `0fd9` (OpenDeck en installe une).
+
+## Éditeur
+
+`deckoder [-p <dossier>]` ouvre le profil (par défaut `~/.config/deckoder`). Un
+dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
+
+- **Calques** (à gauche) : la pile, du haut vers le bas. La case rend un calque
+  visible dans l'aperçu ; un clic sur le nom le choisit pour l'édition. En
+  dessous : visible au démarrage, couleur des cases remplies, groupes exclusifs.
+- **Grille** : les touches des autres calques sont grisées. Clic pour
+  sélectionner, double-clic ou Entrée pour créer un bouton, glisser pour
+  déplacer (ou échanger), clic droit pour copier, coller, couvrir une case ou
+  une ligne. Déposer un `.desktop`, un programme ou un fichier crée un bouton ;
+  déposer une image en fait l'icône (copiée dans `icons/`).
+- **Inspecteur** (à droite) : apparence, action et mise en avant du bouton
+  choisi, ou les réglages du deck quand rien n'est sélectionné.
+- **Test** : un clic appuie sur la touche. Si `deckoderd` tourne, l'appui passe
+  par lui et agit vraiment ; sinon l'éditeur simule (les calques changent, rien
+  n'est lancé).
+
+Ctrl+S enregistre, Ctrl+Z / Ctrl+Maj+Z annulent et rétablissent. Seuls les
+fichiers modifiés sont réécrits, et leurs commentaires sont conservés. Le démon
+recharge le profil dès l'enregistrement. Si un fichier change sur le disque
+pendant l'édition, l'éditeur le relit, ou demande quoi faire s'il y a des
+modifications non enregistrées.
+
+`deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
+l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
+`$XDG_RUNTIME_DIR/deckoder/deckoderd.sock` (JSON, une ligne par message,
+accessible au seul utilisateur).
 
 ## Profil
 
@@ -74,7 +105,9 @@ groupes exclusifs (`[groups]` dans `deck.toml`).
 | `deckoder-device` | Stream Deck (elgato-streamdeck), branchement à chaud |
 | `deckoder-platform` | lancement de programmes, icônes des fichiers .desktop |
 | `deckoder-engine` | actions, pile de calques, images à mettre à jour |
+| `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
 | `deckoderd` | le démon |
+| `deckoder-editor` | l'éditeur (`deckoder`) |
 
 ## Pas encore là
 
@@ -82,4 +115,5 @@ groupes exclusifs (`[groups]` dans `deck.toml`).
   faut le backend KDE. Pour l'instant, Deckoder n'ouvre simplement pas de
   seconde instance.
 - Frappes clavier, audio, règles de focus d'application (`LinkLayer`).
-- Scripts Luau (horloge, chrono…), éditeur egui, LUT et ClearType.
+- Scripts Luau (horloge, chrono…), types de boutons définis en script, LUT et ClearType.
+- Éditer les actions `sequence` dans l'éditeur (affichées, à modifier dans le fichier).

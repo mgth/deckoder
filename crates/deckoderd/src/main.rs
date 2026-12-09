@@ -1,7 +1,7 @@
 //! deckoderd: drives a Stream Deck from a profile directory.
 //!
 //! ```text
-//! deckoderd [run]                      drive the deck, reload the profile on change
+//! deckoderd [run] [--no-device]        drive the deck, reload the profile on change
 //! deckoderd check                      load the profile and list its problems
 //! deckoderd snapshot -o deck.png       render the deck to an image, no device needed
 //!           [--press 4,2 --press …]    after simulating these presses (dry run)
@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
 use deckoder_engine::{Engine, Grid};
+use deckoder_ipc::{Notice, Request, Server, ServerEvent};
 use deckoder_model::{Pos, Profile};
 use deckoder_platform::{RecordingPlatform, SystemPlatform};
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -36,7 +37,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Drive the deck (default).
-    Run,
+    Run {
+        /// Do not open the Stream Deck: the editor's test mode becomes the only
+        /// way to press keys (a virtual deck).
+        #[arg(long)]
+        no_device: bool,
+    },
     /// Load the profile and list its problems.
     Check,
     /// Render the deck to a PNG without a device.
@@ -68,8 +74,8 @@ fn main() -> Result<()> {
         Some(d) => d,
         None => default_profile_dir()?,
     };
-    match cli.command.unwrap_or(Cmd::Run) {
-        Cmd::Run => run(dir),
+    match cli.command.unwrap_or(Cmd::Run { no_device: false }) {
+        Cmd::Run { no_device } => run(dir, no_device),
         Cmd::Check => check(dir),
         Cmd::Snapshot {
             output,
@@ -151,7 +157,13 @@ fn snapshot(dir: PathBuf, output: PathBuf, presses: &[Pos], grid: Grid) -> Resul
     Ok(())
 }
 
-fn run(dir: PathBuf) -> Result<()> {
+/// Everything the daemon's main loop reacts to.
+enum Event {
+    Device(DeviceEvent),
+    Ipc(ServerEvent),
+}
+
+fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let profile = load(&dir)?;
     let mut brightness = profile.settings.brightness;
     let mut engine = Engine::new(profile, Grid::XL, Box::new(SystemPlatform));
@@ -166,26 +178,66 @@ fn run(dir: PathBuf) -> Result<()> {
         dir.display()
     );
 
+    let (tx, rx) = channel();
+    let socket = deckoder_ipc::socket_path();
+    let server = Server::start(&socket, tx.clone(), Event::Ipc)?;
+    tracing::info!("éditeur : connexion sur {}", socket.display());
+
     let (dev_tx, dev_rx) = channel();
-    let device = deckoder_device::spawn(dev_tx);
-    let commands = device.commands.clone();
+    let device = (!no_device).then(|| deckoder_device::spawn(dev_tx));
+    if no_device {
+        tracing::info!("sans Stream Deck : seul l'éditeur appuie sur les touches");
+    }
+    std::thread::spawn(move || {
+        for ev in dev_rx {
+            if tx.send(Event::Device(ev)).is_err() {
+                break;
+            }
+        }
+    });
+    let commands = match &device {
+        Some(d) => d.commands.clone(),
+        None => channel().0,
+    };
     let _ = commands.send(DeviceCommand::SetBrightness(brightness));
 
-    let mut connected = false;
+    let mut device_notice = Notice::Device {
+        connected: false,
+        model: None,
+    };
+    let mut last_stack = stack_notice(&engine);
     let mut reload_at: Option<Instant> = None;
     loop {
-        match dev_rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(DeviceEvent::Connected(info)) => {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(Event::Device(DeviceEvent::Connected(info))) => {
                 engine.set_grid(Grid {
                     rows: info.rows,
                     cols: info.cols,
                     key_size: info.key_size,
                 });
-                connected = true;
+                device_notice = Notice::Device {
+                    connected: true,
+                    model: Some(info.model),
+                };
+                server.broadcast(&device_notice);
             }
-            Ok(DeviceEvent::Disconnected) => connected = false,
-            Ok(DeviceEvent::KeyDown(i)) => engine.key_down(i as usize),
-            Ok(DeviceEvent::KeyUp(_)) => {}
+            Ok(Event::Device(DeviceEvent::Disconnected)) => {
+                device_notice = Notice::Device {
+                    connected: false,
+                    model: None,
+                };
+                server.broadcast(&device_notice);
+            }
+            Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
+            Ok(Event::Device(DeviceEvent::KeyUp(_))) => {}
+            Ok(Event::Ipc(ServerEvent::Connected(id))) => {
+                server.send_to(id, &device_notice);
+                server.send_to(id, &last_stack);
+            }
+            Ok(Event::Ipc(ServerEvent::Request(_, req))) => match req {
+                Request::Press { pos } => engine.press(pos),
+                Request::Layer { op, layer } => engine.layer_op(op, &layer),
+            },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("le thread du Stream Deck s'est arrêté"),
         }
@@ -195,7 +247,7 @@ fn run(dir: PathBuf) -> Result<()> {
         }
         if reload_at.is_some_and(|t| Instant::now() >= t) {
             reload_at = None;
-            match Profile::load(&dir) {
+            let notice = match Profile::load(&dir) {
                 Ok(profile) => {
                     for w in profile.warnings() {
                         tracing::warn!("{w}");
@@ -206,16 +258,45 @@ fn run(dir: PathBuf) -> Result<()> {
                     }
                     engine.reload(profile);
                     tracing::info!("profil rechargé");
+                    Notice::Profile {
+                        ok: true,
+                        message: "profil rechargé".into(),
+                    }
                 }
-                Err(e) => tracing::error!("profil non rechargé, l'ancien reste actif :\n{e}"),
-            }
+                Err(e) => {
+                    tracing::error!("profil non rechargé, l'ancien reste actif :\n{e}");
+                    Notice::Profile {
+                        ok: false,
+                        message: e.to_string(),
+                    }
+                }
+            };
+            server.broadcast(&notice);
         }
 
-        if connected {
+        let stack = stack_notice(&engine);
+        if stack != last_stack {
+            server.broadcast(&stack);
+            last_stack = stack;
+        }
+        if matches!(
+            device_notice,
+            Notice::Device {
+                connected: true,
+                ..
+            }
+        ) {
             for (i, img) in engine.updates() {
                 let _ = commands.send(DeviceCommand::SetImage(i as u8, img));
             }
         }
+    }
+}
+
+fn stack_notice(engine: &Engine) -> Notice {
+    Notice::Stack {
+        order: engine.stack().order().to_vec(),
+        visible: engine.stack().visible(),
     }
 }
 

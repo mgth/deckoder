@@ -10,7 +10,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-use deckoder_model::{Action, Appearance, Cell, LayerStack, Pos, Profile};
+use deckoder_model::{Action, Appearance, Cell, LayerOp, LayerStack, Pos, Profile};
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
 use image::{Rgba, RgbaImage};
@@ -102,6 +102,45 @@ impl Engine {
         self.cache.clear();
         self.program_icons.borrow_mut().clear();
         self.invalidate();
+    }
+
+    /// Replaces the profile after an edit made in memory: rendered images stay
+    /// cached, since the files they come from did not change.
+    pub fn set_profile(&mut self, profile: Profile) {
+        if profile.settings.render != self.profile.settings.render {
+            self.renderer = Renderer::new(profile.settings.render.clone());
+            self.cache.clear();
+        }
+        self.stack.sync_with(&profile);
+        self.profile = profile;
+    }
+
+    pub fn stack_mut(&mut self) -> &mut LayerStack {
+        &mut self.stack
+    }
+
+    /// Changes the visibility of a layer, as a `layer` action would.
+    pub fn layer_op(&mut self, op: LayerOp, name: &str) {
+        self.stack.apply(&self.profile, op, name);
+    }
+
+    /// Takes the layer stack reported by another engine (the daemon).
+    pub fn restore_stack(&mut self, order: &[String], visible: &[String]) {
+        self.stack.restore(&self.profile, order, visible);
+    }
+
+    /// Name of the layer that shows `pos`, if any.
+    pub fn layer_at(&self, pos: Pos) -> Option<&str> {
+        match self.stack.resolve(&self.profile, pos) {
+            Cell::Empty => None,
+            Cell::Blank { layer } | Cell::Button { layer, .. } => Some(&layer.name),
+        }
+    }
+
+    /// Renders an appearance outside the deck, e.g. for an editor's palette.
+    pub fn render(&mut self, appearance: &Appearance) -> RgbaImage {
+        let hash = self.hash(&Some(appearance.clone()));
+        self.image_for(hash, Some(appearance)).clone()
     }
 
     /// A key went down, by device index.

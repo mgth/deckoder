@@ -14,6 +14,7 @@ deckoder-render = { path = "crates/deckoder-render" }
 deckoder-device = { path = "crates/deckoder-device" }
 deckoder-platform = { path = "crates/deckoder-platform" }
 deckoder-engine = { path = "crates/deckoder-engine" }
+deckoder-ipc = { path = "crates/deckoder-ipc" }
 
 serde = { version = "1.0", features = ["derive"] }
 toml = "1.2"
@@ -28,6 +29,11 @@ resvg = "0.51"
 freedesktop-icons = "0.4"
 elgato-streamdeck = { version = "0.14", default-features = false }
 tempfile = "3"
+toml_edit = "0.25"
+serde_json = "1.0"
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui = "0.38"
+rfd = "0.18"
 
 [profile.dev.package."*"]
 opt-level = 2

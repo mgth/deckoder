@@ -10,6 +10,7 @@ deckoder-model.workspace = true
 deckoder-device.workspace = true
 deckoder-engine.workspace = true
 deckoder-platform.workspace = true
+deckoder-ipc.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 notify.workspace = true

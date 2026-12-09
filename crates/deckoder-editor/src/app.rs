@@ -1,0 +1,1377 @@
+//! The editor window.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use deckoder_engine::{Engine, Grid};
+use deckoder_ipc::Request;
+use deckoder_model::{Button, Color, LayerOp, Pos, Profile};
+use deckoder_platform::RecordingPlatform;
+use egui::{
+    Align2, Color32, FontId, Key, KeyboardShortcut, Modifiers, Rect, RichText, Sense, Stroke,
+    StrokeKind, TextureHandle, TextureOptions, Ui, Vec2, pos2, vec2,
+};
+use notify::{RecursiveMode, Watcher};
+
+use crate::doc::Document;
+use crate::drop::{Dropped, interpret};
+use crate::live::Live;
+use crate::widgets::{self, Context as WContext};
+
+/// Size keys are rendered at in the editor; the device uses its own size.
+const PREVIEW_KEY_SIZE: u32 = 144;
+const ACCENT: Color32 = Color32::from_rgb(90, 150, 255);
+const SELECTED: Color32 = Color32::from_rgb(255, 196, 60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Edit,
+    Test,
+}
+
+enum Dialog {
+    NewLayer {
+        name: String,
+        error: Option<String>,
+    },
+    RenameLayer {
+        old: String,
+        new: String,
+        error: Option<String>,
+    },
+    DeleteLayer {
+        name: String,
+        refs: Vec<String>,
+    },
+    NewGroup {
+        name: String,
+    },
+    Quit,
+}
+
+/// What a click or a menu asked for, applied once the grid is drawn.
+enum CellAction {
+    Select(Pos),
+    Create(Pos),
+    Delete(Pos),
+    Copy(Pos),
+    Cut(Pos),
+    Paste(Pos),
+    ToggleFill(Pos),
+    FillRow(u8, bool),
+    Move(Pos, Pos),
+    Press(Pos),
+}
+
+struct Status {
+    text: String,
+    error: bool,
+}
+
+pub struct EditorApp {
+    doc: Document,
+    /// Set when the profile on disk cannot be read: editing is blocked.
+    blocked: Option<String>,
+    dir: PathBuf,
+    engine: Engine,
+    recorder: Arc<RecordingPlatform>,
+    grid: Grid,
+    textures: Vec<Option<TextureHandle>>,
+    mode: Mode,
+    edit_layer: Option<String>,
+    selected: Option<Pos>,
+    drag_from: Option<Pos>,
+    clipboard: Option<Button>,
+    dialog: Option<Dialog>,
+    status: Status,
+    live: Live,
+    live_stack_version: u64,
+    fs_rx: Receiver<notify::Result<notify::Event>>,
+    _watcher: Option<notify::RecommendedWatcher>,
+    ignore_fs_until: Instant,
+    disk_changed: bool,
+    quit_confirmed: bool,
+}
+
+impl EditorApp {
+    pub fn new(cc: &eframe::CreationContext, dir: PathBuf, rows: u8, cols: u8) -> Self {
+        let grid = Grid {
+            rows,
+            cols,
+            key_size: PREVIEW_KEY_SIZE,
+        };
+        let (doc, blocked) = match open_document(&dir) {
+            Ok(doc) => (doc, None),
+            Err(e) => (Document::new(empty_profile(&dir)), Some(e)),
+        };
+        let recorder = Arc::new(RecordingPlatform::default());
+        let engine = Engine::new(doc.profile.clone(), grid, Box::new(recorder.clone()));
+        let (fs_tx, fs_rx) = channel();
+        let watcher = watch(&dir, fs_tx);
+        let mut app = Self {
+            doc,
+            blocked,
+            dir,
+            engine,
+            recorder,
+            grid,
+            textures: vec![None; grid.key_count()],
+            mode: Mode::Edit,
+            edit_layer: None,
+            selected: None,
+            drag_from: None,
+            clipboard: None,
+            dialog: None,
+            status: Status {
+                text: String::new(),
+                error: false,
+            },
+            live: Live::start(cc.egui_ctx.clone()),
+            live_stack_version: 0,
+            fs_rx,
+            _watcher: watcher,
+            ignore_fs_until: Instant::now(),
+            disk_changed: false,
+            quit_confirmed: false,
+        };
+        app.pick_edit_layer();
+        if !app.dir.exists() {
+            app.info(format!(
+                "Nouveau profil : {} sera créé à l'enregistrement",
+                app.dir.display()
+            ));
+        }
+        app
+    }
+
+    fn info(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            error: false,
+        };
+    }
+
+    fn error(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            error: true,
+        };
+    }
+
+    fn layer_names(&self) -> Vec<String> {
+        self.doc.profile.layers.keys().cloned().collect()
+    }
+
+    /// Keeps the edited layer valid; picks the top start-up layer otherwise.
+    fn pick_edit_layer(&mut self) {
+        let p = &self.doc.profile;
+        if self
+            .edit_layer
+            .as_ref()
+            .is_some_and(|l| p.layers.contains_key(l))
+        {
+            return;
+        }
+        self.edit_layer = p
+            .settings
+            .stack
+            .iter()
+            .rev()
+            .find(|n| p.layers.contains_key(*n))
+            .or_else(|| p.layers.keys().next())
+            .cloned();
+        self.show_edit_layer();
+    }
+
+    fn show_edit_layer(&mut self) {
+        if let Some(l) = self.edit_layer.clone() {
+            self.sync_engine();
+            self.engine.layer_op(LayerOp::Show, &l);
+        }
+    }
+
+    fn sync_engine(&mut self) {
+        if self.engine.profile() != &self.doc.profile {
+            self.engine.set_profile(self.doc.profile.clone());
+        }
+    }
+
+    fn edit(&mut self, key: &str, f: impl FnOnce(&mut Profile)) {
+        if self.blocked.is_some() {
+            return;
+        }
+        self.doc.edit(key, f);
+    }
+
+    fn edit_layer_mut(&mut self, key: &str, f: impl FnOnce(&mut deckoder_model::Layer)) {
+        let Some(name) = self.edit_layer.clone() else {
+            return;
+        };
+        self.edit(key, |p| {
+            if let Some(l) = p.layers.get_mut(&name) {
+                f(l);
+            }
+        });
+    }
+
+    fn save(&mut self) {
+        if self.blocked.is_some() {
+            return;
+        }
+        self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
+        match self.doc.save() {
+            Ok(msg) => {
+                self.disk_changed = false;
+                if self._watcher.is_none() {
+                    let (tx, rx) = channel();
+                    self._watcher = watch(&self.dir, tx);
+                    self.fs_rx = rx;
+                }
+                self.info(msg);
+            }
+            Err(e) => self.error(format!("Enregistrement impossible : {e}")),
+        }
+    }
+
+    fn reload_from_disk(&mut self) {
+        match open_document(&self.dir) {
+            Ok(d) => {
+                self.doc.reload(d.profile);
+                self.blocked = None;
+                self.disk_changed = false;
+                self.pick_edit_layer();
+                self.info("Profil relu depuis le disque");
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    fn open_profile(&mut self, dir: PathBuf) {
+        match open_document(&dir) {
+            Ok(doc) => {
+                self.doc = doc;
+                self.blocked = None;
+                self.dir = dir;
+                let (tx, rx) = channel();
+                self._watcher = watch(&self.dir, tx);
+                self.fs_rx = rx;
+                self.engine.reload(self.doc.profile.clone());
+                self.edit_layer = None;
+                self.selected = None;
+                self.disk_changed = false;
+                self.pick_edit_layer();
+                self.info(format!("Profil {} ouvert", self.dir.display()));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    // ------------------------------------------------------------ per frame
+
+    fn poll_files(&mut self) {
+        let mut changed = false;
+        while let Ok(ev) = self.fs_rx.try_recv() {
+            if let Ok(ev) = ev
+                && !ev.kind.is_access()
+            {
+                changed = true;
+            }
+        }
+        if !changed || Instant::now() < self.ignore_fs_until {
+            return;
+        }
+        if self.doc.is_dirty() {
+            self.disk_changed = true;
+        } else if let Ok(p) = Profile::load(&self.dir) {
+            self.doc.reload(p.clone());
+            self.engine.reload(p);
+            self.blocked = None;
+            self.pick_edit_layer();
+            self.info("Profil modifié sur le disque : rechargé");
+        }
+    }
+
+    fn poll_live(&mut self) {
+        let state = self.live.state();
+        if self.mode == Mode::Test
+            && state.stack_version != self.live_stack_version
+            && let Some((order, visible)) = &state.stack
+        {
+            self.sync_engine();
+            self.engine.restore_stack(order, visible);
+        }
+        self.live_stack_version = state.stack_version;
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
+            self.save();
+        }
+        if ctx.input_mut(|i| {
+            i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y))
+        }) {
+            self.doc.redo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
+            self.doc.undo();
+        }
+        if ctx.egui_wants_keyboard_input() || self.mode != Mode::Edit {
+            return;
+        }
+        let Some(pos) = self.selected else { return };
+        let mut action = None;
+        ctx.input_mut(|i| {
+            if i.consume_shortcut(&cmd(Key::C)) {
+                action = Some(CellAction::Copy(pos));
+            } else if i.consume_shortcut(&cmd(Key::X)) {
+                action = Some(CellAction::Cut(pos));
+            } else if i.consume_shortcut(&cmd(Key::V)) {
+                action = Some(CellAction::Paste(pos));
+            } else if i.key_pressed(Key::Delete) {
+                action = Some(CellAction::Delete(pos));
+            } else if i.key_pressed(Key::Enter) {
+                action = Some(CellAction::Create(pos));
+            }
+            let (dr, dc): (i32, i32) = if i.key_pressed(Key::ArrowLeft) {
+                (0, -1)
+            } else if i.key_pressed(Key::ArrowRight) {
+                (0, 1)
+            } else if i.key_pressed(Key::ArrowUp) {
+                (-1, 0)
+            } else if i.key_pressed(Key::ArrowDown) {
+                (1, 0)
+            } else {
+                (0, 0)
+            };
+            if (dr, dc) != (0, 0) {
+                let r = (pos.row as i32 + dr).clamp(0, self.grid.rows as i32 - 1);
+                let c = (pos.col as i32 + dc).clamp(0, self.grid.cols as i32 - 1);
+                action = Some(CellAction::Select(Pos::new(r as u8, c as u8)));
+            }
+        });
+        if let Some(a) = action {
+            self.apply(a);
+        }
+    }
+
+    fn dropped_files(&mut self, ctx: &egui::Context, hovered: Option<Pos>) {
+        let files: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if files.is_empty() || self.mode != Mode::Edit {
+            return;
+        }
+        let Some(mut pos) = hovered.or(self.selected) else {
+            self.error("Déposez le fichier sur une touche");
+            return;
+        };
+        for file in files {
+            match interpret(&file, &self.dir) {
+                Ok(Dropped::Icon(icon)) => {
+                    self.edit_layer_mut("", |l| {
+                        l.buttons.entry(pos).or_default().appearance.icon = Some(icon);
+                    });
+                    self.info(format!("Icône de la touche {pos} : {}", file.display()));
+                }
+                Ok(Dropped::Button(b)) => {
+                    self.edit_layer_mut("", |l| {
+                        l.buttons.insert(pos, *b);
+                    });
+                    self.info(format!("Touche {pos} : {}", file.display()));
+                    // Several files fill the next keys of the row.
+                    if pos.col + 1 < self.grid.cols {
+                        pos = Pos::new(pos.row, pos.col + 1);
+                    }
+                }
+                Err(e) => self.error(e),
+            }
+        }
+        self.selected = Some(pos);
+    }
+
+    fn apply(&mut self, action: CellAction) {
+        match action {
+            CellAction::Select(p) => self.selected = Some(p),
+            CellAction::Create(p) => {
+                self.edit_layer_mut("", |l| {
+                    l.buttons.entry(p).or_default();
+                });
+                self.selected = Some(p);
+            }
+            CellAction::Delete(p) => self.edit_layer_mut("", |l| {
+                l.buttons.remove(&p);
+            }),
+            CellAction::Copy(p) => {
+                self.clipboard = self.edited_button(p).cloned();
+                if self.clipboard.is_some() {
+                    self.info(format!("Touche {p} copiée"));
+                }
+            }
+            CellAction::Cut(p) => {
+                self.clipboard = self.edited_button(p).cloned();
+                self.apply(CellAction::Delete(p));
+            }
+            CellAction::Paste(p) => {
+                if let Some(b) = self.clipboard.clone() {
+                    self.edit_layer_mut("", |l| {
+                        l.buttons.insert(p, b);
+                    });
+                }
+            }
+            CellAction::ToggleFill(p) => self.edit_layer_mut("", |l| {
+                let filled = l.is_filled(p);
+                l.set_filled(p, !filled);
+            }),
+            CellAction::FillRow(row, filled) => {
+                let cols = self.grid.cols;
+                self.edit_layer_mut("", |l| {
+                    for c in 0..cols {
+                        l.set_filled(Pos::new(row, c), filled);
+                    }
+                });
+            }
+            CellAction::Move(from, to) => {
+                if from != to {
+                    self.edit_layer_mut("", |l| {
+                        let a = l.buttons.remove(&from);
+                        if let Some(b) = l.buttons.remove(&to) {
+                            l.buttons.insert(from, b);
+                        }
+                        if let Some(a) = a {
+                            l.buttons.insert(to, a);
+                        }
+                    });
+                    self.selected = Some(to);
+                }
+            }
+            CellAction::Press(p) => self.press(p),
+        }
+    }
+
+    fn press(&mut self, pos: Pos) {
+        if self.live.is_connected() {
+            if self.live.send(&Request::Press { pos }) {
+                self.info(format!("Touche {pos} appuyée sur le deck"));
+            }
+            return;
+        }
+        self.sync_engine();
+        self.engine.press(pos);
+        let launched: Vec<String> = self
+            .recorder
+            .launched
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|r| r.program)
+            .collect();
+        let opened: Vec<String> = self.recorder.opened.lock().unwrap().drain(..).collect();
+        if let Some(p) = launched.first() {
+            self.info(format!("Simulation : lancerait « {p} »"));
+        } else if let Some(t) = opened.first() {
+            self.info(format!("Simulation : ouvrirait {t}"));
+        }
+    }
+
+    fn edited_button(&self, pos: Pos) -> Option<&Button> {
+        self.doc
+            .profile
+            .layers
+            .get(self.edit_layer.as_ref()?)?
+            .buttons
+            .get(&pos)
+    }
+
+    fn refresh_textures(&mut self, ctx: &egui::Context) {
+        self.sync_engine();
+        for (i, img) in self.engine.updates() {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_raw(),
+            );
+            match &mut self.textures[i] {
+                Some(t) => t.set(image, TextureOptions::LINEAR),
+                slot => {
+                    *slot =
+                        Some(ctx.load_texture(format!("key-{i}"), image, TextureOptions::LINEAR));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ panels
+
+    fn top_bar(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Fichier", |ui| {
+                if ui
+                    .add(egui::Button::new("Enregistrer").shortcut_text("Ctrl+S"))
+                    .clicked()
+                {
+                    self.save();
+                }
+                if ui.button("Relire depuis le disque").clicked() {
+                    self.reload_from_disk();
+                }
+                if ui.button("Ouvrir un profil…").clicked()
+                    && let Some(dir) = rfd::FileDialog::new()
+                        .set_directory(&self.dir)
+                        .pick_folder()
+                {
+                    self.open_profile(dir);
+                }
+                ui.separator();
+                if ui.button("Quitter").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Édition", |ui| {
+                if ui
+                    .add_enabled(
+                        self.doc.can_undo(),
+                        egui::Button::new("Annuler").shortcut_text("Ctrl+Z"),
+                    )
+                    .clicked()
+                {
+                    self.doc.undo();
+                }
+                if ui
+                    .add_enabled(
+                        self.doc.can_redo(),
+                        egui::Button::new("Rétablir").shortcut_text("Ctrl+Maj+Z"),
+                    )
+                    .clicked()
+                {
+                    self.doc.redo();
+                }
+                ui.separator();
+                if let Some(p) = self.selected {
+                    for (label, shortcut, a) in [
+                        ("Copier", "Ctrl+C", CellAction::Copy(p)),
+                        ("Couper", "Ctrl+X", CellAction::Cut(p)),
+                        ("Coller", "Ctrl+V", CellAction::Paste(p)),
+                        ("Supprimer", "Suppr", CellAction::Delete(p)),
+                    ] {
+                        if ui
+                            .add(egui::Button::new(label).shortcut_text(shortcut))
+                            .clicked()
+                        {
+                            self.apply(a);
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            let before = self.mode;
+            ui.selectable_value(&mut self.mode, Mode::Edit, "Édition")
+                .on_hover_text("Cliquer sélectionne une touche");
+            ui.selectable_value(&mut self.mode, Mode::Test, "Test")
+                .on_hover_text("Cliquer appuie sur la touche");
+            if self.mode != before {
+                self.drag_from = None;
+                match self.mode {
+                    Mode::Edit => self.show_edit_layer(),
+                    Mode::Test => self.live_stack_version = 0,
+                }
+            }
+            ui.separator();
+            if self.doc.is_dirty() {
+                ui.label(RichText::new("● non enregistré").color(SELECTED));
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(self.dir.display().to_string()).weak());
+            });
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let color = if self.status.error {
+                Color32::from_rgb(240, 90, 90)
+            } else {
+                ui.visuals().text_color()
+            };
+            ui.label(RichText::new(&self.status.text).color(color));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let live = self.live.state();
+                let text = match (live.connected, &live.device) {
+                    (false, _) => "deckoderd : non lancé".to_string(),
+                    (true, None) => "deckoderd : connecté, pas de deck".to_string(),
+                    (true, Some(m)) => format!("deckoderd : Stream Deck {m}"),
+                };
+                let mut label = ui.label(RichText::new(text).weak());
+                if let Some((ok, msg)) = &live.profile {
+                    label = label.on_hover_text(if *ok {
+                        msg.clone()
+                    } else {
+                        format!("Dernier rechargement refusé :\n{msg}")
+                    });
+                }
+                let _ = label;
+                let warnings = self.doc.profile.warnings();
+                if !warnings.is_empty() {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(format!("{} avertissement(s)", warnings.len()))
+                            .color(SELECTED),
+                    )
+                    .on_hover_text(warnings.join("\n"));
+                }
+            });
+        });
+    }
+
+    fn layers_panel(&mut self, ui: &mut Ui) {
+        ui.heading("Calques");
+        ui.label(RichText::new("Du haut de la pile vers le bas").weak());
+        ui.add_space(4.0);
+        self.sync_engine();
+        let order: Vec<String> = self.engine.stack().order().iter().rev().cloned().collect();
+        let live = self.mode == Mode::Test && self.live.is_connected();
+        for name in order {
+            ui.horizontal(|ui| {
+                let mut visible = self.engine.stack().is_visible(&name);
+                if ui
+                    .checkbox(&mut visible, "")
+                    .on_hover_text("Visible dans l'aperçu")
+                    .changed()
+                {
+                    let op = if visible {
+                        LayerOp::Show
+                    } else {
+                        LayerOp::Hide
+                    };
+                    if live {
+                        self.live.send(&Request::Layer {
+                            op,
+                            layer: name.clone(),
+                        });
+                    } else {
+                        self.engine.layer_op(op, &name);
+                    }
+                }
+                let editing = self.edit_layer.as_deref() == Some(name.as_str());
+                let mut text = RichText::new(&name);
+                if editing {
+                    text = text.strong().color(ACCENT);
+                }
+                if ui
+                    .selectable_label(editing, text)
+                    .on_hover_text("Modifier ce calque")
+                    .clicked()
+                {
+                    self.edit_layer = Some(name.clone());
+                    self.mode = Mode::Edit;
+                    self.show_edit_layer();
+                }
+                if self.doc.profile.settings.stack.contains(&name) {
+                    ui.label(RichText::new("démarrage").small().weak());
+                }
+            });
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if ui.button("Nouveau").clicked() {
+                self.dialog = Some(Dialog::NewLayer {
+                    name: String::new(),
+                    error: None,
+                });
+            }
+            if let Some(name) = self.edit_layer.clone() {
+                if ui.button("Renommer").clicked() {
+                    self.dialog = Some(Dialog::RenameLayer {
+                        old: name.clone(),
+                        new: name.clone(),
+                        error: None,
+                    });
+                }
+                if ui.button("Supprimer").clicked() {
+                    let refs = self.doc.profile.layers_referring_to(&name);
+                    self.dialog = Some(Dialog::DeleteLayer { name, refs });
+                }
+            }
+        });
+
+        let Some(name) = self.edit_layer.clone() else {
+            return;
+        };
+        ui.separator();
+        ui.label(RichText::new(format!("Calque « {name} »")).strong());
+        let mut at_start = self.doc.profile.settings.stack.contains(&name);
+        if ui
+            .checkbox(&mut at_start, "Visible au démarrage")
+            .on_hover_text("Ajouté en haut de la pile de départ")
+            .changed()
+        {
+            let n = name.clone();
+            self.edit("", |p| {
+                p.settings.stack.retain(|s| *s != n);
+                if at_start {
+                    p.settings.stack.push(n);
+                }
+            });
+        }
+        if let Some(layer) = self.doc.profile.layers.get(&name) {
+            let old = layer.background;
+            let summary = format!(
+                "{} touche(s), {} case(s) remplie(s)",
+                layer.buttons.len(),
+                layer.fill_cells().len()
+            );
+            let default = self
+                .doc
+                .profile
+                .settings
+                .style
+                .background
+                .unwrap_or(Color::BLACK);
+            let mut bg = old;
+            widgets::opt_color(ui, "Fond rempli", &mut bg, default);
+            if bg != old {
+                self.edit_layer_mut(&format!("layer-bg {name}"), |l| l.background = bg);
+            }
+            ui.label(RichText::new(summary).weak());
+        }
+        ui.add_space(4.0);
+        ui.label(RichText::new("Groupes exclusifs").strong())
+            .on_hover_text("Afficher un calque d'un groupe cache les autres calques du groupe");
+        let groups: Vec<(String, bool)> = self
+            .doc
+            .profile
+            .settings
+            .groups
+            .iter()
+            .map(|(g, m)| (g.clone(), m.contains(&name)))
+            .collect();
+        for (group, member) in groups {
+            let mut m = member;
+            if ui.checkbox(&mut m, &group).changed() {
+                let n = name.clone();
+                self.edit("", |p| {
+                    let members = p.settings.groups.entry(group).or_default();
+                    members.retain(|x| *x != n);
+                    if m {
+                        members.push(n);
+                    }
+                });
+            }
+        }
+        if ui.small_button("Nouveau groupe…").clicked() {
+            self.dialog = Some(Dialog::NewGroup {
+                name: String::new(),
+            });
+        }
+    }
+
+    fn inspector(&mut self, ui: &mut Ui) {
+        let layers = self.layer_names();
+        let defaults = self.doc.profile.settings.style.clone();
+        let dir = self.dir.clone();
+        let cx = WContext {
+            layers: &layers,
+            defaults: &defaults,
+            profile_dir: &dir,
+        };
+        let mut status = None;
+
+        let (Some(pos), Some(layer), Mode::Edit) =
+            (self.selected, self.edit_layer.clone(), self.mode)
+        else {
+            ui.heading("Réglages du deck");
+            ui.label(RichText::new("Sélectionnez une touche pour la modifier.").weak());
+            ui.add_space(6.0);
+            let mut s = self.doc.profile.settings.clone();
+            widgets::settings_editor(ui, &mut s);
+            if s != self.doc.profile.settings {
+                self.edit("settings", |p| p.settings = s);
+            }
+            return;
+        };
+
+        ui.heading(format!("Touche {pos}"));
+        ui.label(RichText::new(format!("Calque « {layer} »")).color(ACCENT));
+        ui.add_space(4.0);
+
+        let Some(button) = self.edited_button(pos).cloned() else {
+            match self.engine.layer_at(pos) {
+                Some(other) if other != layer => {
+                    ui.label(format!("Cette touche montre le calque « {other} »."));
+                }
+                _ => {
+                    ui.label("Ce calque n'a pas de bouton ici.");
+                }
+            }
+            ui.add_space(6.0);
+            if ui.button("Créer un bouton ici").clicked() {
+                self.apply(CellAction::Create(pos));
+            }
+            let filled = self
+                .doc
+                .profile
+                .layers
+                .get(&layer)
+                .is_some_and(|l| l.is_filled(pos));
+            let mut f = filled;
+            if ui
+                .checkbox(&mut f, "Case couverte par le calque")
+                .on_hover_text("Une case couverte cache les calques du dessous même sans bouton")
+                .changed()
+            {
+                self.apply(CellAction::ToggleFill(pos));
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("Double-clic : créer · glisser un fichier .desktop, une image ou un programme sur une touche").weak());
+            return;
+        };
+
+        let mut b = button.clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::CollapsingHeader::new("Apparence")
+                .default_open(true)
+                .show(ui, |ui| {
+                    widgets::appearance_editor(ui, &mut b.appearance, &cx, &mut status);
+                });
+            egui::CollapsingHeader::new("Action")
+                .default_open(true)
+                .show(ui, |ui| {
+                    widgets::action_editor(ui, &mut b.action, &cx);
+                });
+            egui::CollapsingHeader::new("Mise en avant")
+                .default_open(b.active.is_some())
+                .show(ui, |ui| {
+                    widgets::active_editor(ui, &mut b, &cx);
+                });
+            ui.add_space(8.0);
+            if ui.button("Supprimer le bouton").clicked() {
+                self.apply(CellAction::Delete(pos));
+            }
+        });
+        if b != button {
+            self.edit_layer_mut(&format!("button {layer} {pos}"), |l| {
+                l.buttons.insert(pos, b);
+            });
+        }
+        if let Some(e) = status {
+            self.error(e);
+        }
+    }
+
+    /// The deck. Returns the key under the pointer.
+    fn grid_ui(&mut self, ui: &mut Ui) -> Option<Pos> {
+        let device = self.live.state().device;
+        let banner = match (self.mode, self.live.is_connected(), device) {
+            (Mode::Edit, ..) => None,
+            (Mode::Test, true, Some(_)) => {
+                Some("Test : un clic appuie sur la touche du Stream Deck, via deckoderd.")
+            }
+            (Mode::Test, true, None) => Some(
+                "Test : un clic appuie sur la touche dans deckoderd, qui lance vraiment les actions (aucun Stream Deck branché).",
+            ),
+            (Mode::Test, false, _) => Some(
+                "Test en simulation : les calques changent, rien n'est lancé. Lancez deckoderd pour des actions réelles.",
+            ),
+        };
+        if let Some(b) = banner {
+            ui.label(RichText::new(b).color(ACCENT));
+        }
+
+        let (rows, cols) = (self.grid.rows as f32, self.grid.cols as f32);
+        let avail = ui.available_size();
+        let gap = 12.0;
+        // Room around the panel for the row and column numbers.
+        let margin = 28.0;
+        let key = ((avail.x - 2.0 * margin - gap * (cols + 1.0)) / cols)
+            .min((avail.y - 2.0 * margin - gap * (rows + 1.0)) / rows)
+            .clamp(36.0, 150.0);
+        let total = vec2(cols * (key + gap) + gap, rows * (key + gap) + gap);
+        let (full, _) = ui.allocate_exact_size(avail, Sense::hover());
+        let panel = Rect::from_center_size(full.center(), total);
+        let painter = ui.painter_at(full);
+        painter.rect_filled(panel, 14.0, Color32::from_rgb(30, 30, 34));
+
+        let edit = self.mode == Mode::Edit;
+        let edited = self.edit_layer.clone();
+        let edited_layer = edited
+            .as_ref()
+            .and_then(|n| self.doc.profile.layers.get(n))
+            .cloned();
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let mut hovered = None;
+        let mut actions = Vec::new();
+
+        let cell_rect = |p: Pos| {
+            let min = panel.min
+                + vec2(
+                    gap + p.col as f32 * (key + gap),
+                    gap + p.row as f32 * (key + gap),
+                );
+            Rect::from_min_size(min, Vec2::splat(key))
+        };
+
+        for i in 0..self.grid.key_count() {
+            let pos = Pos::from_index(i, self.grid.cols);
+            let rect = cell_rect(pos);
+            if pointer.is_some_and(|p| rect.contains(p)) {
+                hovered = Some(pos);
+            }
+            let resp = ui.interact(
+                rect,
+                ui.scope_id().with(("key", i)),
+                Sense::click_and_drag(),
+            );
+            let shown_layer = self.engine.layer_at(pos).map(str::to_owned);
+            let foreign = edit && shown_layer.is_some() && shown_layer != edited;
+            let tint = if foreign {
+                Color32::from_gray(70)
+            } else {
+                Color32::WHITE
+            };
+            match &self.textures[i] {
+                Some(t) if shown_layer.is_some() => {
+                    painter.image(
+                        t.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        tint,
+                    );
+                }
+                _ => {
+                    painter.rect_filled(rect, key * 0.18, Color32::from_rgb(12, 12, 14));
+                }
+            }
+            if let Some(l) = &edited_layer
+                && edit
+            {
+                if l.buttons.contains_key(&pos) {
+                    painter.rect_stroke(
+                        rect.shrink(1.0),
+                        key * 0.18,
+                        Stroke::new(1.5, ACCENT.gamma_multiply(0.7)),
+                        StrokeKind::Inside,
+                    );
+                } else if l.is_filled(pos) {
+                    painter.rect_stroke(
+                        rect.shrink(1.0),
+                        key * 0.18,
+                        Stroke::new(1.0, ACCENT.gamma_multiply(0.35)),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+            if edit && self.selected == Some(pos) {
+                painter.rect_stroke(
+                    rect.expand(3.0),
+                    key * 0.2,
+                    Stroke::new(3.0, SELECTED),
+                    StrokeKind::Outside,
+                );
+            }
+            if resp.hovered() && !edit {
+                painter.rect_stroke(
+                    rect,
+                    key * 0.18,
+                    Stroke::new(2.0, ACCENT),
+                    StrokeKind::Inside,
+                );
+            }
+
+            if edit {
+                if resp.clicked() {
+                    actions.push(CellAction::Select(pos));
+                }
+                if resp.double_clicked() && self.edited_button(pos).is_none() {
+                    actions.push(CellAction::Create(pos));
+                }
+                if resp.drag_started() && self.edited_button(pos).is_some() {
+                    self.drag_from = Some(pos);
+                    actions.push(CellAction::Select(pos));
+                }
+                let has_button = self.edited_button(pos).is_some();
+                let filled = edited_layer.as_ref().is_some_and(|l| l.is_filled(pos));
+                let clip = self.clipboard.is_some();
+                resp.context_menu(|ui| {
+                    if !has_button && ui.button("Nouveau bouton").clicked() {
+                        actions.push(CellAction::Create(pos));
+                    }
+                    if has_button {
+                        if ui.button("Copier").clicked() {
+                            actions.push(CellAction::Copy(pos));
+                        }
+                        if ui.button("Couper").clicked() {
+                            actions.push(CellAction::Cut(pos));
+                        }
+                    }
+                    if clip && ui.button("Coller").clicked() {
+                        actions.push(CellAction::Paste(pos));
+                    }
+                    if has_button && ui.button("Supprimer le bouton").clicked() {
+                        actions.push(CellAction::Delete(pos));
+                    }
+                    ui.separator();
+                    let label = if filled {
+                        "Découvrir la case"
+                    } else {
+                        "Couvrir la case"
+                    };
+                    if ui.button(label).clicked() {
+                        actions.push(CellAction::ToggleFill(pos));
+                    }
+                    if ui
+                        .button(format!("Couvrir la ligne {}", pos.row + 1))
+                        .clicked()
+                    {
+                        actions.push(CellAction::FillRow(pos.row, true));
+                    }
+                    if ui
+                        .button(format!("Découvrir la ligne {}", pos.row + 1))
+                        .clicked()
+                    {
+                        actions.push(CellAction::FillRow(pos.row, false));
+                    }
+                });
+            } else if resp.clicked() {
+                actions.push(CellAction::Press(pos));
+            }
+        }
+
+        // Row and column numbers, as written in the profile files.
+        let label_color = Color32::from_gray(120);
+        for c in 0..self.grid.cols {
+            let r = cell_rect(Pos::new(0, c));
+            painter.text(
+                pos2(r.center().x, panel.min.y - 4.0),
+                Align2::CENTER_BOTTOM,
+                (c + 1).to_string(),
+                FontId::proportional(12.0),
+                label_color,
+            );
+        }
+        for row in 0..self.grid.rows {
+            let r = cell_rect(Pos::new(row, 0));
+            painter.text(
+                pos2(panel.min.x - 6.0, r.center().y),
+                Align2::RIGHT_CENTER,
+                (row + 1).to_string(),
+                FontId::proportional(12.0),
+                label_color,
+            );
+        }
+
+        // Dragging a button: a ghost follows the pointer, release drops it.
+        if let Some(from) = self.drag_from {
+            if let (Some(p), Some(t)) = (pointer, &self.textures[from.index(self.grid.cols)]) {
+                let ghost = Rect::from_center_size(p, Vec2::splat(key * 0.8));
+                ui.ctx()
+                    .layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        ui.scope_id().with("ghost"),
+                    ))
+                    .image(
+                        t.id(),
+                        ghost,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::from_white_alpha(200),
+                    );
+            }
+            if ui.input(|i| i.pointer.any_released()) {
+                if let Some(to) = hovered {
+                    actions.push(CellAction::Move(from, to));
+                }
+                self.drag_from = None;
+            }
+        }
+
+        for a in actions {
+            self.apply(a);
+        }
+        hovered
+    }
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let mut keep = true;
+        egui::Modal::new(egui::Id::unique("deckoder-dialog")).show(ctx, |ui| {
+            ui.set_width(340.0);
+            match &mut dialog {
+                Dialog::NewLayer { name, error } => {
+                    ui.heading("Nouveau calque");
+                    let r = ui.text_edit_singleline(name);
+                    r.request_focus();
+                    if let Some(e) = error {
+                        ui.colored_label(Color32::from_rgb(240, 90, 90), e.as_str());
+                    }
+                    ui.horizontal(|ui| {
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Créer").clicked() || enter {
+                            let mut p = self.doc.profile.clone();
+                            match p.add_layer(name.trim()) {
+                                Ok(()) => {
+                                    let n = name.trim().to_owned();
+                                    self.edit("", |prof| *prof = p);
+                                    self.edit_layer = Some(n);
+                                    self.show_edit_layer();
+                                    keep = false;
+                                }
+                                Err(e) => *error = Some(e.to_string()),
+                            }
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::RenameLayer { old, new, error } => {
+                    ui.heading(format!("Renommer « {old} »"));
+                    ui.text_edit_singleline(new).request_focus();
+                    ui.label(
+                        RichText::new("Les actions, groupes et la pile de départ suivent.").weak(),
+                    );
+                    if let Some(e) = error {
+                        ui.colored_label(Color32::from_rgb(240, 90, 90), e.as_str());
+                    }
+                    ui.horizontal(|ui| {
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Renommer").clicked() || enter {
+                            let mut p = self.doc.profile.clone();
+                            match p.rename_layer(old, new.trim()) {
+                                Ok(()) => {
+                                    let n = new.trim().to_owned();
+                                    self.edit("", |prof| *prof = p);
+                                    self.edit_layer = Some(n);
+                                    self.show_edit_layer();
+                                    keep = false;
+                                }
+                                Err(e) => *error = Some(e.to_string()),
+                            }
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::DeleteLayer { name, refs } => {
+                    ui.heading(format!("Supprimer « {name} » ?"));
+                    ui.label(
+                        "Son fichier sera supprimé à l'enregistrement (Ctrl+Z pour annuler avant).",
+                    );
+                    if !refs.is_empty() {
+                        ui.colored_label(
+                            SELECTED,
+                            format!("Des boutons y font référence dans : {}", refs.join(", ")),
+                        );
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Supprimer").clicked() {
+                            let n = name.clone();
+                            self.edit("", |p| {
+                                p.remove_layer(&n);
+                            });
+                            self.edit_layer = None;
+                            self.pick_edit_layer();
+                            keep = false;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::NewGroup { name } => {
+                    ui.heading("Nouveau groupe exclusif");
+                    ui.text_edit_singleline(name).request_focus();
+                    ui.horizontal(|ui| {
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        let n = name.trim().to_owned();
+                        if (ui.button("Créer").clicked() || enter) && !n.is_empty() {
+                            let layer = self.edit_layer.clone();
+                            self.edit("", |p| {
+                                let m = p.settings.groups.entry(n).or_default();
+                                if let Some(l) = layer
+                                    && !m.contains(&l)
+                                {
+                                    m.push(l);
+                                }
+                            });
+                            keep = false;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+                Dialog::Quit => {
+                    ui.heading("Modifications non enregistrées");
+                    ui.horizontal(|ui| {
+                        if ui.button("Enregistrer et quitter").clicked() {
+                            self.save();
+                            if !self.doc.is_dirty() {
+                                self.quit_confirmed = true;
+                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            keep = false;
+                        }
+                        if ui.button("Quitter sans enregistrer").clicked() {
+                            self.quit_confirmed = true;
+                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                            keep = false;
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
+            }
+            if ui.input(|i| i.key_pressed(Key::Escape)) {
+                keep = false;
+            }
+        });
+        if keep {
+            self.dialog = Some(dialog);
+        }
+    }
+
+    fn blocked_ui(&mut self, ui: &mut Ui, message: String) {
+        egui::CentralPanel::default_margins().show(ui, |ui| {
+            ui.heading("Le profil ne se charge pas");
+            ui.label(format!("Dossier : {}", self.dir.display()));
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(message)
+                    .monospace()
+                    .color(Color32::from_rgb(240, 90, 90)),
+            );
+            ui.add_space(8.0);
+            ui.label("Corrigez le fichier : l'éditeur le relit dès qu'il change.");
+            if ui.button("Réessayer").clicked() {
+                self.reload_from_disk();
+            }
+        });
+    }
+}
+
+impl eframe::App for EditorApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        #[cfg(feature = "screenshot")]
+        crate::screenshot::step(self, &ctx);
+        self.poll_files();
+        self.poll_live();
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.doc.is_dirty()
+            && self.blocked.is_none()
+            && !self.quit_confirmed
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.dialog = Some(Dialog::Quit);
+        }
+        if let Some(message) = self.blocked.clone() {
+            if Profile::load(&self.dir).is_ok() {
+                self.reload_from_disk();
+            } else {
+                self.blocked_ui(ui, message);
+                ctx.request_repaint_after(Duration::from_secs(1));
+                return;
+            }
+        }
+        if self.dialog.is_none() {
+            self.shortcuts(&ctx);
+        }
+        self.pick_edit_layer();
+        if self
+            .selected
+            .is_some_and(|p| p.row >= self.grid.rows || p.col >= self.grid.cols)
+        {
+            self.selected = None;
+        }
+
+        egui::Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        if self.disk_changed {
+            egui::Panel::top("disk").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        SELECTED,
+                        "Le profil a changé sur le disque pendant que vous l'éditiez.",
+                    );
+                    if ui.button("Relire (perdre mes modifications)").clicked() {
+                        self.reload_from_disk();
+                    }
+                    if ui.button("Garder les miennes").clicked() {
+                        self.disk_changed = false;
+                    }
+                });
+            });
+        }
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        egui::Panel::left("layers")
+            .resizable(true)
+            .default_size(230.0)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.layers_panel(ui));
+            });
+        egui::Panel::right("inspector")
+            .resizable(true)
+            .default_size(360.0)
+            .show(ui, |ui| self.inspector(ui));
+        self.refresh_textures(&ctx);
+        let hovered = egui::CentralPanel::default_margins()
+            .show(ui, |ui| self.grid_ui(ui))
+            .inner;
+        self.dropped_files(&ctx, hovered);
+        self.dialogs(&ctx);
+        self.refresh_textures(&ctx);
+        if self.drag_from.is_some() {
+            ctx.request_repaint();
+        }
+    }
+}
+
+fn open_document(dir: &Path) -> Result<Document, String> {
+    if !dir.exists() {
+        return Ok(Document::new(empty_profile(dir)));
+    }
+    Document::load(dir).map_err(|e| e.to_string())
+}
+
+/// A new profile: one layer, "Main", visible at start.
+fn empty_profile(dir: &Path) -> Profile {
+    let mut p = Profile {
+        dir: dir.to_path_buf(),
+        settings: Default::default(),
+        layers: Default::default(),
+    };
+    p.add_layer("Main").expect("valid name");
+    p.settings.stack.push("Main".into());
+    p
+}
+
+fn watch(
+    dir: &Path,
+    tx: std::sync::mpsc::Sender<notify::Result<notify::Event>>,
+) -> Option<notify::RecommendedWatcher> {
+    let mut w = notify::recommended_watcher(tx).ok()?;
+    w.watch(dir, RecursiveMode::Recursive).ok()?;
+    Some(w)
+}
+
+#[cfg(feature = "screenshot")]
+impl EditorApp {
+    pub fn select_for_screenshot(&mut self, layer: Option<String>, pos: Option<Pos>, test: bool) {
+        if let Some(l) = layer {
+            self.edit_layer = Some(l);
+            self.show_edit_layer();
+        }
+        self.selected = pos;
+        if test {
+            self.mode = Mode::Test;
+        }
+    }
+}

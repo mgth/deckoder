@@ -60,6 +60,38 @@ impl LayerStack {
         &self.order
     }
 
+    /// Visible layers, from bottom to top.
+    pub fn visible(&self) -> Vec<String> {
+        self.order
+            .iter()
+            .filter(|n| self.visible.contains(*n))
+            .cloned()
+            .collect()
+    }
+
+    /// Takes the order and visibility reported by another engine (the daemon), for
+    /// the layers this profile knows.
+    pub fn restore(&mut self, profile: &Profile, order: &[String], visible: &[String]) {
+        let mut next: Vec<String> = order
+            .iter()
+            .filter(|n| profile.layers.contains_key(*n))
+            .cloned()
+            .collect();
+        let missing: Vec<String> = self
+            .order
+            .iter()
+            .filter(|n| !next.contains(n))
+            .cloned()
+            .collect();
+        next.splice(0..0, missing);
+        self.order = next;
+        self.visible = visible
+            .iter()
+            .filter(|n| profile.layers.contains_key(*n))
+            .cloned()
+            .collect();
+    }
+
     pub fn is_visible(&self, name: &str) -> bool {
         self.visible.contains(name)
     }
