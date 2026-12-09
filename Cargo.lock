@@ -674,7 +674,6 @@ version = "0.1.0"
 dependencies = [
  "elgato-streamdeck",
  "image",
- "thiserror 2.0.21",
  "tracing",
 ]
 
@@ -682,7 +681,6 @@ dependencies = [
 name = "deckoder-editor"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "deckoder-engine",
  "deckoder-ipc",

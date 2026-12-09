@@ -9,4 +9,3 @@ license.workspace = true
 elgato-streamdeck.workspace = true
 image.workspace = true
 tracing.workspace = true
-thiserror.workspace = true

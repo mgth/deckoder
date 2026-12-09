@@ -6,7 +6,6 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-rust-version = "1.85"
 
 [workspace.dependencies]
 deckoder-model = { path = "crates/deckoder-model" }
