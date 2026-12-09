@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
@@ -89,7 +90,10 @@ pub struct Engine {
     /// the layer or why there is none.
     generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
     /// The rest of sequences paused by a `wait`, and when to resume them.
-    waiting: Vec<(Instant, Vec<Action>)>,
+    waiting: Vec<(Instant, VecDeque<Action>)>,
+    /// Script keys held down: the layer whose key got the press, which gets
+    /// the release even if another layer covers the key meanwhile.
+    pressed: HashMap<Pos, String>,
     /// Icons of the sites that keys without an icon open.
     favicons: Rc<Favicons>,
 }
@@ -125,6 +129,7 @@ impl Engine {
             color_errors: Vec::new(),
             generated: HashMap::new(),
             waiting: Vec::new(),
+            pressed: HashMap::new(),
             favicons: Rc::default(),
         };
         engine.sync_scripts();
@@ -240,7 +245,8 @@ impl Engine {
     }
 
     /// While the session is locked, keys are ignored and scripts cannot launch,
-    /// open or type anything: nothing reaches the lock screen.
+    /// open or type anything: nothing reaches the lock screen. Keys held are
+    /// released.
     pub fn set_locked(&mut self, locked: bool) {
         if locked != self.locked {
             tracing::info!(
@@ -252,6 +258,10 @@ impl Engine {
                 }
             );
             self.locked = locked;
+        }
+        if locked {
+            // After the lock: what the releases ask for is filtered by it.
+            self.release_all();
         }
     }
 
@@ -459,16 +469,26 @@ impl Engine {
         any
     }
 
-    /// Runs `steps` in order, until a `wait` puts the rest aside.
-    fn run_steps(&mut self, steps: Vec<Action>, now: Instant) {
-        let mut steps = steps.into_iter();
-        while let Some(action) = steps.next() {
-            if let Action::Wait { seconds } = action {
-                let wait = Duration::from_secs_f64(seconds.clamp(0.0, MAX_WAIT_SECONDS));
-                self.waiting.push((now + wait, steps.collect()));
-                return;
+    /// Runs `steps` in order, until a `wait` puts the rest aside. A nested
+    /// sequence runs in its place: its `wait` pauses what follows it too.
+    fn run_steps(&mut self, mut steps: VecDeque<Action>, now: Instant) {
+        while let Some(action) = steps.pop_front() {
+            match action {
+                Action::Sequence { actions } => {
+                    for a in actions.into_iter().rev() {
+                        steps.push_front(a);
+                    }
+                }
+                Action::Wait { seconds } => {
+                    let Some(at) = wait_until(now, seconds) else {
+                        tracing::warn!("attente de {seconds} s invalide : fin de la séquence");
+                        return;
+                    };
+                    self.waiting.push((at, steps));
+                    return;
+                }
+                action => self.run(&action),
             }
-            self.run(&action);
         }
     }
 
@@ -582,24 +602,32 @@ impl Engine {
             self.run(&action);
         }
         if let Some(layer) = script_layer {
+            // A press without its release first ends the previous one.
+            self.release(pos);
+            self.pressed.insert(pos, layer.clone());
             let visible = self.stack.visible();
             self.scripts.press(&layer, pos, &visible);
             self.apply_script_effects();
         }
     }
 
-    /// Calls the `release` of the script of the key shown at `pos`.
+    /// Calls the `release` of the script whose key got the press at `pos`,
+    /// even if another layer shows there now.
     pub fn release(&mut self, pos: Pos) {
-        if self.locked {
+        let Some(layer) = self.pressed.remove(&pos) else {
             return;
-        }
-        if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
-            && button.script.is_some()
-        {
-            let layer = layer.name.clone();
-            let visible = self.stack.visible();
-            self.scripts.release(&layer, pos, &visible);
-            self.apply_script_effects();
+        };
+        let visible = self.stack.visible();
+        self.scripts.release(&layer, pos, &visible);
+        self.apply_script_effects();
+    }
+
+    /// Releases every key held, e.g. when the session locks or the deck goes
+    /// away: no script stays in a long press.
+    pub fn release_all(&mut self) {
+        let held: Vec<Pos> = self.pressed.keys().copied().collect();
+        for pos in held {
+            self.release(pos);
         }
     }
 
@@ -687,7 +715,9 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Sequence { actions } => self.run_steps(actions.clone(), Instant::now()),
+            Action::Sequence { actions } => {
+                self.run_steps(actions.iter().cloned().collect(), Instant::now())
+            }
             Action::Wait { .. } => {}
         }
     }
@@ -701,6 +731,12 @@ impl Engine {
     /// The icons of web sites, shared with the editor's widgets.
     pub fn favicons(&self) -> Rc<Favicons> {
         self.favicons.clone()
+    }
+
+    /// Network requests of `press` and `release` are answered without being
+    /// sent: for the editor's preview when the deck runs the same presses.
+    pub fn set_script_events_offline(&mut self, offline: bool) {
+        self.scripts.set_events_offline(offline);
     }
 
     /// Reads the secrets of the keyring again, e.g. after the editor stored one.
@@ -839,6 +875,17 @@ impl Engine {
             }
         })
     }
+}
+
+/// When a `wait` of `seconds` started at `now` ends, at most
+/// [`MAX_WAIT_SECONDS`] later; `None` for NaN or an infinity.
+fn wait_until(now: Instant, seconds: f64) -> Option<Instant> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    now.checked_add(Duration::from_secs_f64(
+        seconds.clamp(0.0, MAX_WAIT_SECONDS),
+    ))
 }
 
 #[cfg(test)]
@@ -1118,11 +1165,12 @@ mod tests {
                 .and_then(|a| a.text.clone())
                 .unwrap_or_default()
         };
-        // Dev is hidden: one tick at most, then none.
+        // Dev is hidden from the start: no tick at all.
         let now = Instant::now();
         e.tick(now);
         e.tick(now + Duration::from_millis(100));
         let paused = text(&e);
+        assert_eq!(paused, "", "never ticked while hidden");
         assert!(e.next_tick().is_none(), "nothing left to tick");
         e.tick(now + Duration::from_secs(1));
         assert_eq!(text(&e), paused);
@@ -1286,6 +1334,129 @@ mod tests {
         assert!(e.tick(resume));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
         assert_eq!(e.next_tick(), None);
+    }
+
+    /// A `wait` inside a nested sequence pauses the outer one too.
+    #[test]
+    fn nested_waits_pause_the_whole_sequence() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        let keys = |k: &str| Action::Keys { keys: k.into() };
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            button(Action::Sequence {
+                actions: vec![
+                    Action::Sequence {
+                        actions: vec![Action::Wait { seconds: 0.2 }, keys("A")],
+                    },
+                    keys("B"),
+                ],
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.press("1,2".parse().unwrap());
+        assert!(rec.keys.lock().unwrap().is_empty());
+        let resume = e.next_tick().unwrap();
+        e.tick(resume);
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["A", "B"]);
+    }
+
+    /// A NaN or infinite `wait` ends its sequence instead of panicking.
+    #[test]
+    fn invalid_waits_end_the_sequence() {
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let rec = Arc::new(RecordingPlatform::default());
+            let mut p = profile();
+            p.layers.get_mut("Main").unwrap().buttons.insert(
+                "1,2".parse().unwrap(),
+                button(Action::Sequence {
+                    actions: vec![
+                        Action::Keys { keys: "A".into() },
+                        Action::Wait { seconds },
+                        Action::Keys { keys: "B".into() },
+                    ],
+                }),
+            );
+            let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+            e.press("1,2".parse().unwrap());
+            assert_eq!(rec.keys.lock().unwrap().as_slice(), ["A"], "{seconds}");
+            if seconds.is_finite() {
+                let at = e.next_tick().unwrap();
+                assert!(at <= Instant::now() + Duration::from_secs_f64(MAX_WAIT_SECONDS));
+            } else {
+                assert_eq!(e.next_tick(), None, "{seconds}");
+            }
+        }
+    }
+
+    /// The release goes to the script key that got the press, even when the
+    /// press showed another layer over it; locking the session releases it.
+    #[test]
+    fn releases_go_to_the_pressed_key() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        let scripted = |s: &str| Button {
+            script: Some(s.into()),
+            ..Default::default()
+        };
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .insert(at, scripted("bas"));
+        let mut top = Layer {
+            name: "Haut".into(),
+            ..Default::default()
+        };
+        top.buttons.insert(at, scripted("haut"));
+        p.layers.insert("Haut".into(), top);
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([
+            (
+                "bas".to_string(),
+                r#"return {
+                    press = function(key) key.state.held = true; deck.show("Haut") end,
+                    release = function(key) key.state.held = false; deck.keys("ctrl+v") end,
+                    tick = function(key) key.text = if key.state.held then "tenu" else "libre" end,
+                }"#
+                .to_string(),
+            ),
+            (
+                "haut".to_string(),
+                r#"return { release = function(key) key.text = "relâché sans appui" end }"#
+                    .to_string(),
+            ),
+        ]));
+        let text = |e: &Engine, layer: &str| {
+            e.scripts
+                .overlay(layer, at)
+                .and_then(|a| a.text.clone())
+                .unwrap_or_default()
+        };
+        e.press(at);
+        assert!(e.stack().is_visible("Haut"));
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "tenu");
+        e.release(at);
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "libre");
+        assert_eq!(text(&e, "Haut"), "");
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+        // Locking releases a key held.
+        e.layer_op(LayerOp::Hide, "Haut");
+        e.press(at);
+        e.set_locked(true);
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "libre");
+        assert_eq!(
+            rec.keys.lock().unwrap().len(),
+            1,
+            "nothing typed once locked"
+        );
+        e.set_locked(false);
+        e.release(at);
+        assert_eq!(text(&e, "Haut"), "");
     }
 
     /// A web key without an icon shows its site's icon once it is in the

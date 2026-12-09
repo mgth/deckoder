@@ -10,6 +10,7 @@ pub mod session;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use deckoder_model::{AudioDevice, LaunchMode, VolumeChange};
 
@@ -29,6 +30,8 @@ pub enum PlatformError {
     Keys(String),
     #[error("{0}")]
     Audio(String),
+    #[error("session verrouillée : « {0} » ignoré")]
+    Locked(String),
 }
 
 /// A program start request.
@@ -86,6 +89,9 @@ pub struct SystemPlatform {
     kwin: Option<KWin>,
     layout: Mutex<Layout>,
     keyboard: Mutex<Option<keys::Keyboard>>,
+    /// While the session is locked nothing is launched, opened or typed, whoever
+    /// asks: a second guard behind the engine's, set before the engine exists.
+    locked: AtomicBool,
 }
 
 impl Default for SystemPlatform {
@@ -100,7 +106,20 @@ impl SystemPlatform {
             kwin,
             layout: Mutex::new(layout),
             keyboard: Mutex::new(None),
+            locked: AtomicBool::new(false),
         }
+    }
+
+    /// Refuses (or allows again) launches, openings and keystrokes.
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::SeqCst);
+    }
+
+    fn unless_locked(&self, what: &str) -> Result<(), PlatformError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(PlatformError::Locked(what.to_owned()));
+        }
+        Ok(())
     }
 
     /// Changes the keyboard layout; the virtual keyboard follows at next use.
@@ -157,12 +176,13 @@ impl SystemPlatform {
 
 impl Platform for SystemPlatform {
     fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError> {
+        self.unless_locked(&req.program)?;
         let program = expand(&req.program);
         if req.mode != LaunchMode::Multiple && self.bring_forward(req, &program) {
             return Ok(());
         }
         let mut cmd = Command::new(&program);
-        cmd.args(req.args.iter().map(|a| expand(a)));
+        cmd.args(req.args.iter().map(|a| expand_arg(a)));
         if let Some(dir) = &req.working_dir {
             cmd.current_dir(expand(dir));
         }
@@ -170,12 +190,14 @@ impl Platform for SystemPlatform {
     }
 
     fn open(&self, target: &str) -> Result<(), PlatformError> {
+        self.unless_locked(target)?;
         let mut cmd = Command::new("xdg-open");
-        cmd.arg(expand(target).as_os_str());
+        cmd.arg(open_target(target));
         spawn_detached(cmd, "xdg-open")
     }
 
     fn keys(&self, spec: &str) -> Result<(), PlatformError> {
+        self.unless_locked(spec)?;
         self.with_keyboard(|kb| {
             let strokes = kb.keymap().combos(spec)?;
             kb.send(&strokes)
@@ -183,6 +205,7 @@ impl Platform for SystemPlatform {
     }
 
     fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.unless_locked("texte")?;
         self.with_keyboard(|kb| {
             let strokes = kb.keymap().text(text)?;
             kb.send(&strokes)
@@ -324,6 +347,39 @@ fn in_scope(cmd: &Command, unit: &str) -> Command {
         out.current_dir(dir);
     }
     out
+}
+
+/// Whether `s` starts with a URI scheme (`https:`, `mailto:`, `file:`): a URL,
+/// passed on as written. A path (`~/…`, `/…`, `$VAR/…`, `./…`) has none.
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    // At least two characters, so that a drive-like `c:` stays a path.
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// What `xdg-open` gets: a URL as written (`$filter` is part of an OData
+/// query, not a variable), a path with `~` and variables expanded.
+fn open_target(target: &str) -> std::ffi::OsString {
+    if has_uri_scheme(target) {
+        target.into()
+    } else {
+        expand(target).into_os_string()
+    }
+}
+
+/// A program argument: expanded, unless it is a URL (`scheme://…`), such as the
+/// page given to a browser.
+fn expand_arg(arg: &str) -> std::ffi::OsString {
+    match arg.split_once("://") {
+        Some((scheme, _)) if has_uri_scheme(&format!("{scheme}:")) => arg.into(),
+        _ => expand(arg).into_os_string(),
+    }
 }
 
 /// Expands a leading `~/` and `$VAR` / `${VAR}` references.
@@ -615,6 +671,50 @@ mod tests {
         assert_eq!(expand("$DECKODER_T/b"), PathBuf::from("v/b"));
         assert_eq!(expand("a${DECKODER_T}c"), PathBuf::from("avc"));
         assert_eq!(expand("cost $5"), PathBuf::from("cost $5"));
+    }
+
+    #[test]
+    fn urls_are_not_expanded() {
+        // SAFETY: tests in this module do not read these variables concurrently.
+        unsafe {
+            std::env::set_var("HOME", "/home/x");
+            std::env::set_var("filter", "OUPS");
+        }
+        let odata = "https://srv/api/Items?$filter=Name eq 'a'&${filter}";
+        assert_eq!(open_target(odata), odata);
+        assert_eq!(
+            open_target("mailto:a@b.c?subject=$filter"),
+            "mailto:a@b.c?subject=$filter"
+        );
+        assert_eq!(open_target("~/Documents/$filter"), "/home/x/Documents/OUPS");
+        assert_eq!(open_target("/srv/$filter"), "/srv/OUPS");
+        // The page appended to a custom browser's arguments stays literal; the
+        // configured arguments are still expanded.
+        assert_eq!(expand_arg(odata), odata);
+        assert_eq!(expand_arg("--profile=~/p"), "--profile=~/p");
+        assert_eq!(expand_arg("~/p/$filter"), "/home/x/p/OUPS");
+        assert!(!has_uri_scheme("c:\\x") && !has_uri_scheme("$HOME:x") && !has_uri_scheme("./a:b"));
+    }
+
+    #[test]
+    fn nothing_runs_while_locked() {
+        let p = SystemPlatform::new(None, Layout::detect(&Default::default()));
+        p.set_locked(true);
+        let req = LaunchRequest {
+            program: "/nonexistent/deckoder-test".into(),
+            args: vec![],
+            mode: LaunchMode::Multiple,
+            working_dir: None,
+        };
+        assert!(matches!(p.launch(&req), Err(PlatformError::Locked(_))));
+        assert!(matches!(
+            p.open("https://example.org"),
+            Err(PlatformError::Locked(_))
+        ));
+        assert!(matches!(p.keys("ctrl+c"), Err(PlatformError::Locked(_))));
+        assert!(matches!(p.type_text("abc"), Err(PlatformError::Locked(_))));
+        p.set_locked(false);
+        assert!(p.unless_locked("x").is_ok());
     }
 
     #[test]

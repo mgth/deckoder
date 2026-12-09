@@ -27,6 +27,7 @@ Pour lancer l'éditeur depuis le menu de KDE, avec son icône :
 cargo install --locked --path crates/deckoder-editor   # ~/.cargo/bin/deckoder
 install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/deckoder.svg
 # Le menu de KDE ne voit pas ~/.cargo/bin : l'entrée reçoit le chemin complet.
+mkdir -p ~/.local/share/applications
 sed "s|^Exec=deckoder$|Exec=$HOME/.cargo/bin/deckoder|" assets/deckoder.desktop \
     > ~/.local/share/applications/deckoder.desktop
 ```
@@ -82,11 +83,12 @@ L'historique d'annulation vit le temps de la session de l'éditeur.
 
 Seuls les fichiers modifiés sont réécrits, et leurs commentaires sont
 conservés. Les scripts, eux, ne s'enregistrent qu'avec Ctrl+S (un script à
-moitié tapé ne part pas au démon) ; quitter avec un script non enregistré
-demande quoi faire. Si un fichier change sur le disque pendant l'édition,
-l'éditeur le relit ; si une modification attendait d'être écrite, ou si le
-fichier ne se lit plus, l'enregistrement automatique s'arrête et un bandeau
-demande quelle version garder.
+moitié tapé ne part pas au démon) ; quitter, relire le disque ou ouvrir un
+autre profil avec un script non enregistré demande quoi faire. Si un fichier
+change sur le disque pendant l'édition, l'éditeur le relit ; si une
+modification attendait d'être écrite, ou si le fichier ne se lit plus,
+l'enregistrement automatique s'arrête et un bandeau demande quelle version
+garder.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
 l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par

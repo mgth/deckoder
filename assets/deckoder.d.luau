@@ -13,7 +13,7 @@ type AudioDevice = "output" | "input"
 
 --- La touche dessinée par le script. Les champs d'apparence modifiés dans
 --- `tick` (ou `init`, `press`…) s'appliquent au prochain dessin.
-declare class Key
+declare extern type Key with
 	text: string?
 	--- Nom d'icône du thème, chemin d'image, ou SVG écrit par le script
 	--- (`<svg …>…</svg>`, viewBox libre) : avec `icon_scale = 1`, il couvre la touche.
@@ -39,7 +39,7 @@ declare class Key
 	layer: string
 end
 
-declare class Window
+declare extern type Window with
 	class: string
 	desktop_file: string
 	title: string
@@ -97,7 +97,9 @@ type TcpResponse = {
 --- Réseau, sans bloquer le deck : la fonction rend la main tout de suite et
 --- `callback` est appelé plus tard avec la touche et la réponse.
 declare net: {
-	http: (url: string, options: HttpRequest?, callback: (key: Key, response: HttpResponse) -> ()) -> (),
+	--- `options` peut être omis : net.http(url, callback).
+	http: ((url: string, callback: (key: Key, response: HttpResponse) -> ()) -> ())
+		& ((url: string, options: HttpRequest?, callback: (key: Key, response: HttpResponse) -> ()) -> ()),
 	--- Se connecte, envoie `data`, lit la réponse jusqu'à la fermeture.
 	tcp: (host: string, port: number, data: string, callback: (key: Key, response: TcpResponse) -> ()) -> (),
 	--- Décode du JSON en table Luau, encode une table en JSON.
@@ -157,7 +159,7 @@ declare fs: {
 }
 
 type Action = {
-	type: "launch" | "open" | "layer" | "unstack_to" | "keys" | "type" | "volume" | "sequence",
+	type: "launch" | "open" | "layer" | "unstack_to" | "keys" | "type" | "volume" | "sequence" | "wait",
 	[string]: any,
 }
 

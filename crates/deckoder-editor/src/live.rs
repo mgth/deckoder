@@ -24,9 +24,14 @@ pub struct Live {
 
 impl Live {
     pub fn start(ctx: egui::Context) -> Self {
+        Self::start_at(ctx, deckoder_ipc::socket_path())
+    }
+
+    /// Connects to the daemon listening at `socket`.
+    pub fn start_at(ctx: egui::Context, socket: std::path::PathBuf) -> Self {
         let state: Arc<Mutex<LiveState>> = Arc::default();
         let shared = state.clone();
-        let client = Client::start(deckoder_ipc::socket_path(), move |notice| {
+        let client = Client::start(socket, move |notice| {
             {
                 let mut s = shared.lock().unwrap();
                 match notice {
