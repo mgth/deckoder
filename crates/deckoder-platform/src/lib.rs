@@ -1,14 +1,20 @@
-//! Services the engine needs from the operating system.
-//!
-//! Step 1 covers launching programs and opening URLs. Bringing an existing window to
-//! the front (`single` / `toggle` modes), keystrokes and audio come with the KDE
-//! backend.
+//! Services the engine needs from the operating system: programs, windows
+//! (KWin), keystrokes (uinput), audio (PipeWire) and the session lock.
+
+pub mod audio;
+pub mod keys;
+pub mod kwin;
+pub mod session;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
-use deckoder_model::LaunchMode;
+use deckoder_model::{AudioDevice, LaunchMode, VolumeChange};
+
+pub use audio::Volume;
+pub use keys::Layout;
+pub use kwin::{KWin, WindowAction};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PlatformError {
@@ -18,6 +24,10 @@ pub enum PlatformError {
         #[source]
         source: std::io::Error,
     },
+    #[error("{0}")]
+    Keys(String),
+    #[error("{0}")]
+    Audio(String),
 }
 
 /// A program start request.
@@ -33,29 +43,114 @@ pub trait Platform: Send {
     fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError>;
     /// Opens a URL or file with the default application.
     fn open(&self, target: &str) -> Result<(), PlatformError>;
+    /// Presses key combinations: `"ctrl+shift+t"`, `"ctrl+k ctrl+c"`.
+    fn keys(&self, spec: &str) -> Result<(), PlatformError>;
+    /// Types a text with the keyboard layout.
+    fn type_text(&self, text: &str) -> Result<(), PlatformError>;
+    fn set_volume(&self, device: AudioDevice, change: VolumeChange) -> Result<(), PlatformError>;
+    fn volume(&self, device: AudioDevice) -> Option<Volume>;
 }
 
 impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
     fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError> {
         (**self).launch(req)
     }
-
     fn open(&self, target: &str) -> Result<(), PlatformError> {
         (**self).open(target)
     }
+    fn keys(&self, spec: &str) -> Result<(), PlatformError> {
+        (**self).keys(spec)
+    }
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        (**self).type_text(text)
+    }
+    fn set_volume(&self, device: AudioDevice, change: VolumeChange) -> Result<(), PlatformError> {
+        (**self).set_volume(device, change)
+    }
+    fn volume(&self, device: AudioDevice) -> Option<Volume> {
+        (**self).volume(device)
+    }
 }
 
-/// Starts real processes, detached from the daemon.
-#[derive(Default)]
-pub struct SystemPlatform;
+/// The real desktop: processes detached from the daemon, KWin for windows when
+/// available, a virtual keyboard created on first use, `wpctl` for audio.
+pub struct SystemPlatform {
+    kwin: Option<KWin>,
+    layout: Mutex<Layout>,
+    keyboard: Mutex<Option<keys::Keyboard>>,
+}
+
+impl Default for SystemPlatform {
+    fn default() -> Self {
+        Self::new(None, Layout::detect(&Default::default()))
+    }
+}
+
+impl SystemPlatform {
+    pub fn new(kwin: Option<KWin>, layout: Layout) -> Self {
+        Self {
+            kwin,
+            layout: Mutex::new(layout),
+            keyboard: Mutex::new(None),
+        }
+    }
+
+    /// Changes the keyboard layout; the virtual keyboard follows at next use.
+    pub fn set_layout(&self, layout: Layout) {
+        let mut l = self.layout.lock().unwrap();
+        if *l != layout {
+            *l = layout;
+            *self.keyboard.lock().unwrap() = None;
+        }
+    }
+
+    fn with_keyboard<R>(
+        &self,
+        f: impl FnOnce(&mut keys::Keyboard) -> Result<R, String>,
+    ) -> Result<R, PlatformError> {
+        let mut kb = self.keyboard.lock().unwrap();
+        if kb.is_none() {
+            let layout = self.layout.lock().unwrap().clone();
+            *kb = Some(keys::Keyboard::new(&layout).map_err(PlatformError::Keys)?);
+        }
+        f(kb.as_mut().expect("created above")).map_err(PlatformError::Keys)
+    }
+
+    /// Brings the program's window forward if there is one. Returns whether it
+    /// was handled (nothing to start).
+    fn bring_forward(&self, req: &LaunchRequest, program: &Path) -> bool {
+        let pids = running_pids(program);
+        let Some(kwin) = &self.kwin else {
+            if !pids.is_empty() {
+                tracing::info!("{} tourne déjà : pas de nouvelle instance", req.program);
+            }
+            return !pids.is_empty();
+        };
+        let names = window_names(program);
+        match kwin.activate(&pids, &names, req.mode == LaunchMode::Toggle) {
+            Ok(WindowAction::Activated) => {
+                tracing::debug!("{} mis au premier plan", req.program);
+                true
+            }
+            Ok(WindowAction::Minimized) => {
+                tracing::debug!("{} réduit", req.program);
+                true
+            }
+            // Running without a window (in the tray): starting it again lets a
+            // single-instance program show its window.
+            Ok(WindowAction::NotFound) => false,
+            Err(e) => {
+                tracing::warn!("{e}");
+                !pids.is_empty()
+            }
+        }
+    }
+}
 
 impl Platform for SystemPlatform {
     fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError> {
         let program = expand(&req.program);
-        if req.mode != LaunchMode::Multiple && is_running(&program) {
-            // TODO(KDE backend): bring its window to the front, or minimise it in
-            // toggle mode.
-            tracing::info!("{} tourne déjà : pas de nouvelle instance", req.program);
+        if req.mode != LaunchMode::Multiple && self.bring_forward(req, &program) {
             return Ok(());
         }
         let mut cmd = Command::new(&program);
@@ -71,13 +166,39 @@ impl Platform for SystemPlatform {
         cmd.arg(expand(target).as_os_str());
         spawn_detached(cmd, "xdg-open")
     }
+
+    fn keys(&self, spec: &str) -> Result<(), PlatformError> {
+        self.with_keyboard(|kb| {
+            let strokes = kb.keymap().combos(spec)?;
+            kb.send(&strokes)
+        })
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.with_keyboard(|kb| {
+            let strokes = kb.keymap().text(text)?;
+            kb.send(&strokes)
+        })
+    }
+
+    fn set_volume(&self, device: AudioDevice, change: VolumeChange) -> Result<(), PlatformError> {
+        audio::set(device, change).map_err(PlatformError::Audio)
+    }
+
+    fn volume(&self, device: AudioDevice) -> Option<Volume> {
+        audio::get(device)
+    }
 }
 
-/// Records requests instead of running them: for tests and dry runs.
+/// Records requests instead of running them: for tests and dry runs. The volume
+/// is read from the system, which changes nothing.
 #[derive(Default)]
 pub struct RecordingPlatform {
     pub launched: Mutex<Vec<LaunchRequest>>,
     pub opened: Mutex<Vec<String>>,
+    /// Key combinations and typed texts (`type:` prefix).
+    pub keys: Mutex<Vec<String>>,
+    pub volume_changes: Mutex<Vec<(AudioDevice, VolumeChange)>>,
 }
 
 impl Platform for RecordingPlatform {
@@ -91,6 +212,25 @@ impl Platform for RecordingPlatform {
         tracing::info!("(simulation) ouverture de {target}");
         self.opened.lock().unwrap().push(target.to_owned());
         Ok(())
+    }
+
+    fn keys(&self, spec: &str) -> Result<(), PlatformError> {
+        self.keys.lock().unwrap().push(spec.to_owned());
+        Ok(())
+    }
+
+    fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.keys.lock().unwrap().push(format!("type:{text}"));
+        Ok(())
+    }
+
+    fn set_volume(&self, device: AudioDevice, change: VolumeChange) -> Result<(), PlatformError> {
+        self.volume_changes.lock().unwrap().push((device, change));
+        Ok(())
+    }
+
+    fn volume(&self, device: AudioDevice) -> Option<Volume> {
+        audio::get(device)
     }
 }
 
@@ -161,6 +301,65 @@ pub fn program_icon(program: &str) -> Option<String> {
     let name = path.file_name()?.to_str()?.to_owned();
     let target = which(&path).and_then(|p| p.canonicalize().ok());
     let mut best: Option<String> = None;
+    for file in desktop_files() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some((exec, icon)) = desktop_exec_and_icon(&text) else {
+            continue;
+        };
+        let exec_path = PathBuf::from(&exec);
+        let same_name = exec_path.file_name().is_some_and(|n| n == name.as_str());
+        let same_target =
+            target.is_some() && which(&exec_path).and_then(|p| p.canonicalize().ok()) == target;
+        if same_name {
+            return Some(icon);
+        }
+        if same_target && best.is_none() {
+            best = Some(icon);
+        }
+    }
+    best
+}
+
+/// Names a program's windows may have: its executable name, and the desktop
+/// entries that start it (file name, `StartupWMClass`). Compared without case.
+pub fn window_names(program: &Path) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(name) = program.file_name().and_then(|n| n.to_str()) else {
+        return names;
+    };
+    names.push(name.to_lowercase());
+    let target = which(program).and_then(|p| p.canonicalize().ok());
+    for file in desktop_files() {
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some((exec, _)) = desktop_exec_and_icon(&text) else {
+            continue;
+        };
+        let exec_path = PathBuf::from(&exec);
+        let same = exec_path.file_name().is_some_and(|n| n == name)
+            || (target.is_some()
+                && which(&exec_path).and_then(|p| p.canonicalize().ok()) == target);
+        if !same {
+            continue;
+        }
+        if let Some(stem) = file.file_stem().and_then(|s| s.to_str()) {
+            names.push(stem.to_lowercase());
+        }
+        if let Some(class) = desktop_key(&text, "StartupWMClass") {
+            names.push(class.to_lowercase());
+        }
+    }
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Every desktop file, most specific directories first.
+fn desktop_files() -> Vec<PathBuf> {
+    let mut out = Vec::new();
     for dir in application_dirs() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -170,26 +369,25 @@ pub fn program_icon(program: &str) -> Option<String> {
             .filter(|p| p.extension().is_some_and(|x| x == "desktop"))
             .collect();
         files.sort();
-        for file in files {
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            let Some((exec, icon)) = desktop_exec_and_icon(&text) else {
-                continue;
-            };
-            let exec_path = PathBuf::from(&exec);
-            let same_name = exec_path.file_name().is_some_and(|n| n == name.as_str());
-            let same_target =
-                target.is_some() && which(&exec_path).and_then(|p| p.canonicalize().ok()) == target;
-            if same_name {
-                return Some(icon);
-            }
-            if same_target && best.is_none() {
-                best = Some(icon);
-            }
+        out.extend(files);
+    }
+    out
+}
+
+/// A key of the `[Desktop Entry]` group.
+fn desktop_key(text: &str, key: &str) -> Option<String> {
+    let mut in_entry = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+        } else if in_entry
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == key
+        {
+            return Some(v.trim().to_owned());
         }
     }
-    best
+    None
 }
 
 /// Program and icon of the `[Desktop Entry]` group of a desktop file.
@@ -253,34 +451,32 @@ fn which(program: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Whether a process runs `program` (compared by executable name).
-fn is_running(program: &Path) -> bool {
+/// Processes running `program` (compared by executable name).
+fn running_pids(program: &Path) -> Vec<u32> {
     let Some(name) = program.file_name().and_then(|n| n.to_str()) else {
-        return false;
+        return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir("/proc") else {
-        return false;
+        return Vec::new();
     };
     // `comm` is truncated to 15 bytes; argv[0] catches longer names and scripts.
     let comm_name: String = name.chars().take(15).collect();
-    entries.filter_map(Result::ok).any(|e| {
-        let dir = e.path();
-        if !e
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-        {
-            return false;
-        }
-        let comm_matches =
-            std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim_end() == comm_name);
-        comm_matches
-            || std::fs::read(dir.join("cmdline")).is_ok_and(|c| {
-                let argv0 = c.split(|b| *b == 0).next().unwrap_or_default();
-                Path::new(std::ffi::OsStr::from_bytes_compat(argv0)).file_name()
-                    == Some(name.as_ref())
-            })
-    })
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let dir = e.path();
+            let pid: u32 = e.file_name().to_str()?.parse().ok()?;
+            let comm_matches =
+                std::fs::read_to_string(dir.join("comm")).is_ok_and(|c| c.trim_end() == comm_name);
+            let matches = comm_matches
+                || std::fs::read(dir.join("cmdline")).is_ok_and(|c| {
+                    let argv0 = c.split(|b| *b == 0).next().unwrap_or_default();
+                    Path::new(std::ffi::OsStr::from_bytes_compat(argv0)).file_name()
+                        == Some(name.as_ref())
+                });
+            matches.then_some(pid)
+        })
+        .collect()
 }
 
 trait FromBytesCompat {
@@ -326,12 +522,26 @@ mod tests {
         assert_eq!(desktop_exec_and_icon("[Desktop Entry]\nExec=a\n"), None);
     }
 
+    /// Depends on the installed applications: `-- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn lists_window_names() {
+        for p in ["dolphin", "firefox", "code", "kate"] {
+            println!("{p} → {:?}", window_names(&expand(p)));
+        }
+    }
+
+    #[test]
+    fn reads_desktop_keys() {
+        let text = "[Desktop Entry]\nExec=code\nStartupWMClass=Code\n[Desktop Action x]\nStartupWMClass=y\n";
+        assert_eq!(desktop_key(text, "StartupWMClass").as_deref(), Some("Code"));
+        assert_eq!(desktop_key(text, "Icon"), None);
+    }
+
     #[test]
     fn finds_own_process() {
         let me = std::env::current_exe().unwrap();
-        assert!(is_running(&me));
-        assert!(!is_running(Path::new(
-            "/nonexistent/deckoder-no-such-program"
-        )));
+        assert!(running_pids(&me).contains(&std::process::id()));
+        assert!(running_pids(Path::new("/nonexistent/deckoder-no-such-program")).is_empty());
     }
 }

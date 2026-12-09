@@ -234,3 +234,52 @@ fn missing_script_is_an_error_and_removed_keys_go_away() {
     assert!(h.errors().is_empty());
     assert!(h.overlay("Main", Pos::new(0, 0)).is_none());
 }
+
+#[test]
+fn desktop_api_queues_actions_and_reads_state() {
+    let mut h = host_with(
+        r#"return { press = function(key)
+            deck.keys("ctrl+c")
+            deck.type("Bonjour")
+            deck.set_volume("+5%")
+            deck.set_volume("toggle_mute", "input")
+            local w = deck.window()
+            local v, muted = deck.volume()
+            key.text = w.class .. " " .. v .. " " .. tostring(muted)
+        end }"#,
+    );
+    h.set_window(Some(WindowInfo {
+        class: "kate".into(),
+        ..Default::default()
+    }));
+    h.set_volume_query(Box::new(|d| {
+        (d == AudioDevice::Output).then_some((0.5, false))
+    }));
+    h.press("Main", Pos::new(0, 0), &[]);
+    assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+    assert_eq!(text(&h).as_deref(), Some("kate 0.5 false"));
+    let e = h.take_effects();
+    assert_eq!(
+        e[0],
+        Action::Keys {
+            keys: "ctrl+c".into()
+        }
+    );
+    assert_eq!(
+        e[1],
+        Action::Type {
+            text: "Bonjour".into()
+        }
+    );
+    assert_eq!(
+        e[3],
+        Action::Volume {
+            device: AudioDevice::Input,
+            change: VolumeChange::ToggleMute
+        }
+    );
+
+    let mut h = host_with(r#"return { press = function(key) deck.set_volume("fort") end }"#);
+    h.press("Main", Pos::new(0, 0), &[]);
+    assert!(h.error("Main", Pos::new(0, 0)).unwrap().contains("fort"));
+}

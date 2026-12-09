@@ -198,6 +198,7 @@ mod tests {
             name: name.into(),
             fill: fill.iter().map(|z| z.parse().unwrap()).collect(),
             background: None,
+            focus: vec![],
             buttons: buttons
                 .iter()
                 .map(|p| {

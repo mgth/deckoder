@@ -47,6 +47,10 @@ pub struct Layer {
     /// Colour of the covered keys that have no button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<Color>,
+    /// Applications whose window shows this layer while it has the focus
+    /// (window class or desktop entry: `kate`, `org.kde.dolphin`, `firefox`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub focus: Vec<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<Pos, Button>,
 }

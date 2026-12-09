@@ -179,6 +179,10 @@ deck.show(c)  deck.hide(c)  deck.toggle(c)
 deck.back_to(c)   deck.visible(c)
 deck.launch(prog, {args…})
 deck.open(url)    deck.now()
+deck.keys("ctrl+c")  deck.type(txt)
+deck.volume(dev?) → niveau, coupé
+deck.set_volume("+5%", dev?)
+deck.window() → class, title…
 print(…)          écrit dans la console
 os.date("*t")  string.format  math…"#;
 

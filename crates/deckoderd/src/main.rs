@@ -8,6 +8,7 @@
 //! ```
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,9 @@ use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
 use deckoder_engine::{Engine, Grid};
 use deckoder_ipc::{Notice, Request, Server, ServerEvent};
+use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
-use deckoder_platform::{RecordingPlatform, SystemPlatform};
+use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
 use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Time the profile must stay unchanged before it is reloaded: an editor saving a
@@ -180,12 +182,64 @@ fn snapshot(dir: PathBuf, output: PathBuf, presses: &[Pos], grid: Grid) -> Resul
 enum Event {
     Device(DeviceEvent),
     Ipc(ServerEvent),
+    /// The window that has the focus (KWin).
+    Window(Option<WindowInfo>),
+    /// The session was locked or unlocked.
+    Locked(bool),
+    /// SIGINT or SIGTERM: stop cleanly, unloading the KWin script.
+    Quit,
+}
+
+/// Forwards a channel's messages into the main loop's.
+fn forward<T: Send + 'static>(
+    from: Receiver<T>,
+    to: std::sync::mpsc::Sender<Event>,
+    wrap: fn(T) -> Event,
+) {
+    std::thread::spawn(move || {
+        for m in from {
+            if to.send(wrap(m)).is_err() {
+                break;
+            }
+        }
+    });
 }
 
 fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let profile = load(&dir)?;
     let mut brightness = profile.settings.brightness;
-    let mut engine = Engine::new(profile, Grid::XL, Box::new(SystemPlatform));
+    let mut lock_brightness = profile.settings.lock_brightness;
+    let mut keyboard = profile.settings.keyboard.clone();
+    let (tx, rx) = channel();
+    let quit = tx.clone();
+    ctrlc::set_handler(move || {
+        let _ = quit.send(Event::Quit);
+    })
+    .context("gestion des signaux")?;
+
+    // Windows: KWin tells which one has the focus, and brings programs forward.
+    let (win_tx, win_rx) = channel();
+    let kwin = match KWin::start(win_tx) {
+        Ok(k) => {
+            tracing::info!("KWin : suivi du focus actif");
+            Some(k)
+        }
+        Err(e) => {
+            tracing::warn!("{e} ; sans KWin, pas de suivi des fenêtres");
+            None
+        }
+    };
+    forward(win_rx, tx.clone(), Event::Window);
+    let (lock_tx, lock_rx) = channel();
+    if let Err(e) = deckoder_platform::session::watch_lock(lock_tx) {
+        tracing::warn!("{e} ; le verrouillage de session ne sera pas suivi");
+    }
+    forward(lock_rx, tx.clone(), Event::Locked);
+
+    let layout = Layout::detect(&keyboard);
+    tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
+    let platform = Arc::new(SystemPlatform::new(kwin, layout));
+    let mut engine = Engine::new(profile, Grid::XL, Box::new(platform.clone()));
 
     let (fs_tx, fs_rx) = channel();
     let mut watcher = notify::recommended_watcher(fs_tx).context("surveillance des fichiers")?;
@@ -197,7 +251,6 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         dir.display()
     );
 
-    let (tx, rx) = channel();
     let socket = deckoder_ipc::socket_path();
     let server = Server::start(&socket, tx.clone(), Event::Ipc)?;
     tracing::info!("éditeur : connexion sur {}", socket.display());
@@ -207,13 +260,7 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     if no_device {
         tracing::info!("sans Stream Deck : seul l'éditeur appuie sur les touches");
     }
-    std::thread::spawn(move || {
-        for ev in dev_rx {
-            if tx.send(Event::Device(ev)).is_err() {
-                break;
-            }
-        }
-    });
+    forward(dev_rx, tx, Event::Device);
     let commands = match &device {
         Some(d) => d.commands.clone(),
         None => channel().0,
@@ -252,6 +299,16 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 };
                 server.broadcast(&device_notice);
             }
+            Ok(Event::Window(w)) => engine.set_active_window(w),
+            Ok(Event::Quit) => {
+                tracing::info!("arrêt");
+                return Ok(());
+            }
+            Ok(Event::Locked(locked)) => {
+                engine.set_locked(locked);
+                let b = if locked { lock_brightness } else { brightness };
+                let _ = commands.send(DeviceCommand::SetBrightness(b));
+            }
             Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
             Ok(Event::Device(DeviceEvent::KeyUp(i))) => engine.key_up(i as usize),
             Ok(Event::Ipc(ServerEvent::Connected(id))) => {
@@ -277,9 +334,21 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                     for w in profile.warnings() {
                         tracing::warn!("{w}");
                     }
-                    if profile.settings.brightness != brightness {
+                    if profile.settings.brightness != brightness
+                        || profile.settings.lock_brightness != lock_brightness
+                    {
                         brightness = profile.settings.brightness;
-                        let _ = commands.send(DeviceCommand::SetBrightness(brightness));
+                        lock_brightness = profile.settings.lock_brightness;
+                        let b = if engine.is_locked() {
+                            lock_brightness
+                        } else {
+                            brightness
+                        };
+                        let _ = commands.send(DeviceCommand::SetBrightness(b));
+                    }
+                    if profile.settings.keyboard != keyboard {
+                        keyboard = profile.settings.keyboard.clone();
+                        platform.set_layout(Layout::detect(&keyboard));
                     }
                     engine.reload(profile);
                     let errors = engine.script_errors().len();

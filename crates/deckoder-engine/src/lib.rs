@@ -5,15 +5,17 @@
 //! so the daemon, tests and a future editor drive it the same way.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use deckoder_model::{
     Action, Appearance, Cell, LayerOp, LayerStack, Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR,
-    valid_layer_name,
+    WindowInfo, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -46,7 +48,7 @@ pub struct Engine {
     profile: Profile,
     stack: LayerStack,
     renderer: Renderer,
-    platform: Box<dyn Platform>,
+    platform: Arc<dyn Platform>,
     grid: Grid,
     /// Rendered images by hash of (appearance, size).
     cache: HashMap<u64, RgbaImage>,
@@ -59,12 +61,23 @@ pub struct Engine {
     script_sources: HashMap<String, String>,
     /// Visible layers at the last tick: scripts redraw when they change.
     ticked_visible: Vec<String>,
+    /// The window that has the focus, as reported by the desktop.
+    window: Option<WindowInfo>,
+    /// Layers shown because their application has the focus; hidden when it
+    /// loses it.
+    focus_shown: BTreeSet<String>,
+    /// The session is locked: keys do nothing, and nothing is launched or typed.
+    locked: bool,
 }
 
 impl Engine {
     pub fn new(profile: Profile, grid: Grid, platform: Box<dyn Platform>) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
+        let platform: Arc<dyn Platform> = Arc::from(platform);
+        let scripts = ScriptHost::new();
+        let p = platform.clone();
+        scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let mut engine = Self {
             profile,
             stack,
@@ -74,9 +87,12 @@ impl Engine {
             cache: HashMap::new(),
             shown: vec![None; grid.key_count()],
             program_icons: RefCell::default(),
-            scripts: ScriptHost::new(),
+            scripts,
             script_sources: HashMap::new(),
             ticked_visible: Vec::new(),
+            window: None,
+            focus_shown: BTreeSet::new(),
+            locked: false,
         };
         engine.sync_scripts();
         engine
@@ -118,6 +134,7 @@ impl Engine {
         self.cache.clear();
         self.program_icons.borrow_mut().clear();
         self.sync_scripts();
+        self.apply_focus_rules();
         self.invalidate();
     }
 
@@ -131,6 +148,78 @@ impl Engine {
         self.stack.sync_with(&profile);
         self.profile = profile;
         self.sync_scripts();
+        self.apply_focus_rules();
+    }
+
+    /// The window that has the focus changed: layers linked to applications
+    /// follow, scripts redraw.
+    pub fn set_active_window(&mut self, window: Option<WindowInfo>) {
+        if window == self.window {
+            return;
+        }
+        if let Some(w) = &window {
+            tracing::debug!("focus : {} ({})", w.class, w.title);
+        }
+        self.window = window;
+        self.scripts.set_window(self.window.clone());
+        self.apply_focus_rules();
+        self.scripts.tick_all_soon(Instant::now());
+    }
+
+    /// While the session is locked, keys are ignored and scripts cannot launch,
+    /// open or type anything: nothing reaches the lock screen.
+    pub fn set_locked(&mut self, locked: bool) {
+        if locked != self.locked {
+            tracing::info!(
+                "session {}",
+                if locked {
+                    "verrouillée : touches inactives"
+                } else {
+                    "déverrouillée"
+                }
+            );
+            self.locked = locked;
+        }
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.locked
+    }
+
+    pub fn active_window(&self) -> Option<&WindowInfo> {
+        self.window.as_ref()
+    }
+
+    /// Shows the layers whose `focus` names the active application; hides those
+    /// it showed for an application that lost the focus.
+    fn apply_focus_rules(&mut self) {
+        let matching: Vec<String> = self
+            .profile
+            .layers
+            .values()
+            .filter(|l| {
+                self.window
+                    .as_ref()
+                    .is_some_and(|w| l.focus.iter().any(|p| w.matches(p)))
+            })
+            .map(|l| l.name.clone())
+            .collect();
+        let gone: Vec<String> = self
+            .focus_shown
+            .iter()
+            .filter(|n| !matching.contains(n))
+            .cloned()
+            .collect();
+        for name in gone {
+            self.focus_shown.remove(&name);
+            self.stack.apply(&self.profile, LayerOp::Hide, &name);
+        }
+        for name in matching {
+            if !self.stack.is_visible(&name) {
+                self.stack.apply(&self.profile, LayerOp::Show, &name);
+                self.focus_shown.insert(name);
+            }
+        }
     }
 
     /// Uses `sources` instead of the script files of the same name (an editor's
@@ -258,6 +347,9 @@ impl Engine {
 
     /// Runs the action of the key shown at `pos`, then its script's `press`.
     pub fn press(&mut self, pos: Pos) {
+        if self.locked {
+            return;
+        }
         let (action, script_layer) = match self.stack.resolve(&self.profile, pos) {
             Cell::Button { button, layer } => {
                 tracing::debug!("touche {pos} → calque « {} »", layer.name);
@@ -280,6 +372,9 @@ impl Engine {
 
     /// Calls the `release` of the script of the key shown at `pos`.
     pub fn release(&mut self, pos: Pos) {
+        if self.locked {
+            return;
+        }
         if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
             && button.script.is_some()
         {
@@ -301,6 +396,15 @@ impl Engine {
     }
 
     fn run(&mut self, action: &Action) {
+        if self.locked
+            && !matches!(
+                action,
+                Action::Layer { .. } | Action::UnstackTo { .. } | Action::Volume { .. }
+            )
+        {
+            tracing::info!("session verrouillée : action ignorée");
+            return;
+        }
         match action {
             Action::Launch {
                 program,
@@ -325,6 +429,21 @@ impl Engine {
             }
             Action::Layer { op, layer } => self.stack.apply(&self.profile, *op, layer),
             Action::UnstackTo { layer, included } => self.stack.unstack_to(layer, *included),
+            Action::Keys { keys } => {
+                if let Err(e) = self.platform.keys(keys) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Action::Type { text } => {
+                if let Err(e) = self.platform.type_text(text) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Action::Volume { device, change } => {
+                if let Err(e) = self.platform.set_volume(*device, *change) {
+                    tracing::warn!("{e}");
+                }
+            }
             Action::Sequence { actions } => {
                 for a in actions {
                     self.run(a);
@@ -459,6 +578,22 @@ mod tests {
         }
         fn open(&self, target: &str) -> Result<(), deckoder_platform::PlatformError> {
             self.0.open(target)
+        }
+        fn keys(&self, spec: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.0.keys(spec)
+        }
+        fn type_text(&self, text: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.0.type_text(text)
+        }
+        fn set_volume(
+            &self,
+            device: deckoder_model::AudioDevice,
+            change: deckoder_model::VolumeChange,
+        ) -> Result<(), deckoder_platform::PlatformError> {
+            self.0.set_volume(device, change)
+        }
+        fn volume(&self, device: deckoder_model::AudioDevice) -> Option<deckoder_platform::Volume> {
+            self.0.volume(device)
         }
     }
 
@@ -651,6 +786,70 @@ mod tests {
         e.tick(Instant::now());
         assert!(e.script_error(key).unwrap().contains("cassé"));
         assert_eq!(e.updates().len(), 1, "the error mark redraws the key");
+    }
+
+    #[test]
+    fn focus_shows_linked_layers_and_hides_them_after() {
+        let mut p = profile();
+        p.layers.get_mut("Dev").unwrap().focus = vec!["kate".into()];
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let w = |class: &str| WindowInfo {
+            class: class.into(),
+            ..Default::default()
+        };
+        e.set_active_window(Some(w("org.kde.kate")));
+        assert!(e.stack().is_visible("Dev"));
+        e.set_active_window(Some(w("firefox")));
+        assert!(!e.stack().is_visible("Dev"), "hidden again with the focus");
+        // A layer shown by hand stays when the focus moves.
+        e.layer_op(LayerOp::Show, "Dev");
+        e.set_active_window(Some(w("kate")));
+        e.set_active_window(None);
+        assert!(e.stack().is_visible("Dev"));
+    }
+
+    #[test]
+    fn locked_session_ignores_keys_and_script_effects() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            button(Action::Keys {
+                keys: "ctrl+c".into(),
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_locked(true);
+        e.press("1,2".parse().unwrap());
+        e.run(&Action::Type { text: "x".into() });
+        assert!(rec.keys.lock().unwrap().is_empty());
+        e.set_locked(false);
+        e.press("1,2".parse().unwrap());
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn desktop_actions_reach_the_platform() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            button(Action::Sequence {
+                actions: vec![
+                    Action::Keys {
+                        keys: "ctrl+c".into(),
+                    },
+                    Action::Volume {
+                        device: deckoder_model::AudioDevice::Output,
+                        change: deckoder_model::VolumeChange::Up(5),
+                    },
+                ],
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.press("1,2".parse().unwrap());
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c"]);
+        assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
     }
 
     #[test]

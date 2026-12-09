@@ -33,6 +33,18 @@ pub struct DeckSettings {
     /// Default appearance of every key.
     pub style: Appearance,
     pub render: RenderOptions,
+    /// Brightness while the session is locked; keys do nothing then.
+    pub lock_brightness: u8,
+    pub keyboard: KeyboardSettings,
+}
+
+/// Keyboard layout used to type texts and find keys; empty fields are read
+/// from the desktop's settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct KeyboardSettings {
+    pub layout: String,
+    pub variant: String,
 }
 
 impl Default for DeckSettings {
@@ -43,6 +55,8 @@ impl Default for DeckSettings {
             groups: BTreeMap::new(),
             style: Appearance::default(),
             render: RenderOptions::default(),
+            lock_brightness: 0,
+            keyboard: KeyboardSettings::default(),
         }
     }
 }

@@ -800,6 +800,7 @@ impl EditorApp {
         }
         if let Some(layer) = self.doc.profile.layers.get(&name) {
             let old = layer.background;
+            let focus = layer.focus.clone();
             let summary = format!(
                 "{} touche(s), {} case(s) remplie(s)",
                 layer.buttons.len(),
@@ -816,6 +817,9 @@ impl EditorApp {
             widgets::opt_color(ui, "Fond rempli", &mut bg, default);
             if bg != old {
                 self.edit_layer_mut(&format!("layer-bg {name}"), |l| l.background = bg);
+            }
+            if let Some(list) = widgets::focus_editor(ui, &name, &focus) {
+                self.edit_layer_mut(&format!("layer-focus {name}"), |l| l.focus = list);
             }
             ui.label(RichText::new(summary).weak());
         }

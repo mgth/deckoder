@@ -2,6 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{AudioDevice, VolumeChange};
+
 /// A built-in action. Written in TOML as an inline table with a `type` field:
 ///
 /// ```toml
@@ -9,6 +11,9 @@ use serde::{Deserialize, Serialize};
 /// action = { type = "open", target = "https://example.org" }
 /// action = { type = "layer", op = "show", layer = "Dev" }
 /// action = { type = "unstack_to", layer = "Menu" }
+/// action = { type = "keys", keys = "ctrl+shift+t" }
+/// action = { type = "type", text = "Bonjour" }
+/// action = { type = "volume", change = "+5%" }
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -33,6 +38,18 @@ pub enum Action {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         included: bool,
     },
+    /// Press key combinations, separated by spaces: `"ctrl+shift+t"`,
+    /// `"ctrl+k ctrl+c"`. Keys are named as in the keyboard layout (`a`, `F5`,
+    /// `Return`, `XF86AudioPlay`…).
+    Keys { keys: String },
+    /// Type a text, character by character, with the current keyboard layout.
+    Type { text: String },
+    /// Change the volume or mute state of the default output or input.
+    Volume {
+        #[serde(default, skip_serializing_if = "AudioDevice::is_output")]
+        device: AudioDevice,
+        change: VolumeChange,
+    },
     /// Run several actions in order.
     Sequence { actions: Vec<Action> },
 }
@@ -43,7 +60,11 @@ impl Action {
         match self {
             Action::Layer { layer, .. } | Action::UnstackTo { layer, .. } => vec![layer.as_str()],
             Action::Sequence { actions } => actions.iter().flat_map(Action::layer_refs).collect(),
-            Action::Launch { .. } | Action::Open { .. } => vec![],
+            Action::Launch { .. }
+            | Action::Open { .. }
+            | Action::Keys { .. }
+            | Action::Type { .. }
+            | Action::Volume { .. } => vec![],
         }
     }
 }
@@ -117,6 +138,39 @@ mod tests {
         )
         .unwrap();
         assert_eq!(seq.layer_refs(), vec!["Menu"]);
+    }
+
+    #[test]
+    fn parses_desktop_actions() {
+        assert_eq!(
+            parse(r#"action = { type = "keys", keys = "ctrl+shift+t" }"#).unwrap(),
+            Action::Keys {
+                keys: "ctrl+shift+t".into()
+            }
+        );
+        assert_eq!(
+            parse(r#"action = { type = "volume", device = "input", change = "toggle_mute" }"#)
+                .unwrap(),
+            Action::Volume {
+                device: AudioDevice::Input,
+                change: VolumeChange::ToggleMute
+            }
+        );
+        assert!(parse(r#"action = { type = "volume", change = "fort" }"#).is_err());
+        let a = Action::Volume {
+            device: AudioDevice::Output,
+            change: VolumeChange::Up(5),
+        };
+        #[derive(Serialize)]
+        struct S<'a> {
+            action: &'a Action,
+        }
+        assert_eq!(
+            toml::to_string(&S { action: &a }).unwrap().trim(),
+            r#"[action]
+type = "volume"
+change = "+5%""#
+        );
     }
 
     #[test]

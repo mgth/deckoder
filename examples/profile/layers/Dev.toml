@@ -1,5 +1,7 @@
 # Ligne 2 : projets. Le remplissage cache la ligne 2 de Main.
 fill = ["2,1-2,8"]
+# Affiché tant que VS Code ou Kate a le focus.
+focus = ["code-oss", "kate"]
 
 [buttons."2,1"]
 text = "LBM"

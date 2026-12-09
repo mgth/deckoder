@@ -28,7 +28,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, Color, LaunchMode, LayerOp, Pos, SCRIPT_EXT, SCRIPTS_DIR, TextPosition,
+    Action, Appearance, AudioDevice, Color, LaunchMode, LayerOp, Pos, SCRIPT_EXT, SCRIPTS_DIR,
+    TextPosition, VolumeChange, WindowInfo,
 };
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value, VmState};
 
@@ -72,7 +73,13 @@ struct Shared {
     current: RefCell<String>,
     log: RefCell<VecDeque<String>>,
     started: Cell<Option<Instant>>,
+    /// The window that has the focus.
+    window: RefCell<Option<WindowInfo>>,
+    volume: RefCell<Option<VolumeQuery>>,
 }
+
+/// Reads the volume (level, muted) of a device, for `deck.volume`.
+pub type VolumeQuery = Box<dyn Fn(AudioDevice) -> Option<(f32, bool)>>;
 
 struct Module {
     source: String,
@@ -320,6 +327,16 @@ impl ScriptHost {
         }
     }
 
+    /// The window that now has the focus, for `deck.window()`.
+    pub fn set_window(&self, w: Option<WindowInfo>) {
+        *self.shared.window.borrow_mut() = w;
+    }
+
+    /// How `deck.volume()` reads the volume.
+    pub fn set_volume_query(&self, q: VolumeQuery) {
+        *self.shared.volume.borrow_mut() = Some(q);
+    }
+
     /// When the next tick is due.
     pub fn next_deadline(&self) -> Option<Instant> {
         self.instances.values().filter_map(|i| i.next_tick).min()
@@ -522,6 +539,66 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
             Ok(s.started.get().map_or(0.0, |t| t.elapsed().as_secs_f64()))
         })?,
     )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "keys",
+        lua.create_function(move |_, keys: String| {
+            s.effects.borrow_mut().push(Action::Keys { keys });
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "type",
+        lua.create_function(move |_, text: String| {
+            s.effects.borrow_mut().push(Action::Type { text });
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "set_volume",
+        lua.create_function(move |_, (change, device): (String, Option<String>)| {
+            let change: VolumeChange =
+                change
+                    .parse()
+                    .map_err(|e: deckoder_model::ParseVolumeError| {
+                        mlua::Error::RuntimeError(e.to_string())
+                    })?;
+            let device = audio_device(device.as_deref())?;
+            s.effects
+                .borrow_mut()
+                .push(Action::Volume { device, change });
+            Ok(())
+        })?,
+    )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "volume",
+        lua.create_function(move |_, device: Option<String>| {
+            let device = audio_device(device.as_deref())?;
+            let q = s.volume.borrow();
+            Ok(match q.as_ref().and_then(|q| q(device)) {
+                Some((level, muted)) => (Some(level), Some(muted)),
+                None => (None, None),
+            })
+        })?,
+    )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "window",
+        lua.create_function(move |lua, ()| {
+            let Some(w) = s.window.borrow().clone() else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.raw_set("class", w.class)?;
+            t.raw_set("desktop_file", w.desktop_file)?;
+            t.raw_set("title", w.title)?;
+            t.raw_set("pid", w.pid)?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
     deck.set_readonly(true);
     lua.globals().raw_set("deck", deck)?;
 
@@ -547,6 +624,16 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+fn audio_device(name: Option<&str>) -> mlua::Result<AudioDevice> {
+    match name.unwrap_or("output") {
+        "output" => Ok(AudioDevice::Output),
+        "input" => Ok(AudioDevice::Input),
+        other => Err(mlua::Error::RuntimeError(format!(
+            "périphérique « {other} » : \"output\" ou \"input\" attendu"
+        ))),
+    }
 }
 
 /// The appearance fields of `key`; an invalid value is reported, not applied.

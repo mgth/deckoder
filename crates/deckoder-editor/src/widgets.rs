@@ -3,7 +3,8 @@
 use std::path::Path;
 
 use deckoder_model::{
-    Action, ActiveStyle, Appearance, Button, Color, DeckSettings, LaunchMode, LayerOp, TextPosition,
+    Action, ActiveStyle, Appearance, AudioDevice, Button, Color, DeckSettings, LaunchMode, LayerOp,
+    TextPosition, VolumeChange,
 };
 use egui::{Color32, ComboBox, RichText, Slider, TextEdit, Ui};
 
@@ -211,6 +212,9 @@ enum Kind {
     Open,
     Layer,
     UnstackTo,
+    Keys,
+    Type,
+    Volume,
     Sequence,
 }
 
@@ -221,6 +225,9 @@ fn kind_of(a: &Option<Action>) -> Kind {
         Some(Action::Open { .. }) => Kind::Open,
         Some(Action::Layer { .. }) => Kind::Layer,
         Some(Action::UnstackTo { .. }) => Kind::UnstackTo,
+        Some(Action::Keys { .. }) => Kind::Keys,
+        Some(Action::Type { .. }) => Kind::Type,
+        Some(Action::Volume { .. }) => Kind::Volume,
         Some(Action::Sequence { .. }) => Kind::Sequence,
     }
 }
@@ -232,6 +239,9 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Open => "Ouvrir une URL ou un fichier",
         Kind::Layer => "Afficher / cacher un calque",
         Kind::UnstackTo => "Revenir à un calque",
+        Kind::Keys => "Raccourci clavier",
+        Kind::Type => "Taper un texte",
+        Kind::Volume => "Volume",
         Kind::Sequence => "Séquence",
     }
 }
@@ -251,6 +261,9 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                     Kind::Open,
                     Kind::Layer,
                     Kind::UnstackTo,
+                    Kind::Keys,
+                    Kind::Type,
+                    Kind::Volume,
                 ] {
                     ui.selectable_value(&mut kind, k, kind_label(k));
                 }
@@ -275,6 +288,16 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             Kind::UnstackTo => Some(Action::UnstackTo {
                 layer: first_layer.clone(),
                 included: false,
+            }),
+            Kind::Keys => Some(Action::Keys {
+                keys: String::new(),
+            }),
+            Kind::Type => Some(Action::Type {
+                text: String::new(),
+            }),
+            Kind::Volume => Some(Action::Volume {
+                device: AudioDevice::Output,
+                change: VolumeChange::Up(5),
             }),
         };
     }
@@ -315,12 +338,12 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                     (
                         LaunchMode::Single,
                         "Unique",
-                        "Ne lance pas une seconde instance",
+                        "Met sa fenêtre au premier plan si le programme tourne déjà",
                     ),
                     (
                         LaunchMode::Toggle,
                         "Bascule",
-                        "Unique ; la remet en arrière-plan si elle est devant (étape 4)",
+                        "Unique ; la réduit si elle est déjà devant",
                     ),
                     (
                         LaunchMode::Multiple,
@@ -365,6 +388,37 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             });
             ui.label(RichText::new("Cache tous les calques au-dessus de celui-ci.").weak());
         }
+        Some(Action::Keys { keys }) => {
+            row(ui, "Touches", |ui| {
+                ui.add(
+                    TextEdit::singleline(keys)
+                        .hint_text("ctrl+shift+t")
+                        .desired_width(ui.available_width()),
+                )
+                .on_hover_text(
+                    "Combinaisons séparées par des espaces : « ctrl+k ctrl+c ».\n\
+                     Modificateurs : ctrl, shift, alt, altgr, super.\n\
+                     Touches : a, F5, Return, Escape, Delete, Home, Prior, XF86AudioPlay…",
+                );
+            });
+        }
+        Some(Action::Type { text }) => {
+            row(ui, "Texte", |ui| {
+                ui.add(
+                    TextEdit::multiline(text)
+                        .desired_rows(2)
+                        .desired_width(ui.available_width()),
+                )
+                .on_hover_text("Tapé avec la disposition du clavier ; pas de caractères à touche morte (ê, ü…)");
+            });
+        }
+        Some(Action::Volume { device, change }) => {
+            row(ui, "Périphérique", |ui| {
+                ui.selectable_value(device, AudioDevice::Output, "Sortie");
+                ui.selectable_value(device, AudioDevice::Input, "Micro");
+            });
+            volume_change_editor(ui, change);
+        }
         Some(Action::Sequence { actions }) => {
             ui.label(format!(
                 "Séquence de {} actions : à modifier dans le fichier du calque.",
@@ -372,6 +426,58 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             ));
         }
     }
+}
+
+fn volume_change_editor(ui: &mut Ui, change: &mut VolumeChange) {
+    #[derive(PartialEq, Clone, Copy)]
+    enum K {
+        Up,
+        Down,
+        Set,
+        Mute,
+        Unmute,
+        Toggle,
+    }
+    let (mut k, n) = match *change {
+        VolumeChange::Up(n) => (K::Up, n),
+        VolumeChange::Down(n) => (K::Down, n),
+        VolumeChange::Set(n) => (K::Set, n),
+        VolumeChange::Mute => (K::Mute, 5),
+        VolumeChange::Unmute => (K::Unmute, 5),
+        VolumeChange::ToggleMute => (K::Toggle, 5),
+    };
+    let mut n = n as i32;
+    row(ui, "Changement", |ui| {
+        ComboBox::from_id_salt("volume-change")
+            .selected_text(match k {
+                K::Up => "Monter",
+                K::Down => "Baisser",
+                K::Set => "Régler à",
+                K::Mute => "Couper",
+                K::Unmute => "Rétablir",
+                K::Toggle => "Couper / rétablir",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut k, K::Up, "Monter");
+                ui.selectable_value(&mut k, K::Down, "Baisser");
+                ui.selectable_value(&mut k, K::Set, "Régler à");
+                ui.selectable_value(&mut k, K::Toggle, "Couper / rétablir");
+                ui.selectable_value(&mut k, K::Mute, "Couper");
+                ui.selectable_value(&mut k, K::Unmute, "Rétablir");
+            });
+        if matches!(k, K::Up | K::Down | K::Set) {
+            ui.add(egui::DragValue::new(&mut n).range(0..=100).suffix(" %"));
+        }
+    });
+    let n = n.clamp(0, 100) as u8;
+    *change = match k {
+        K::Up => VolumeChange::Up(n),
+        K::Down => VolumeChange::Down(n),
+        K::Set => VolumeChange::Set(n),
+        K::Mute => VolumeChange::Mute,
+        K::Unmute => VolumeChange::Unmute,
+        K::Toggle => VolumeChange::ToggleMute,
+    };
 }
 
 pub fn active_editor(ui: &mut Ui, button: &mut Button, cx: &Context) {
@@ -423,10 +529,68 @@ pub fn active_editor(ui: &mut Ui, button: &mut Button, cx: &Context) {
     }
 }
 
+/// Comma-separated list of applications; the text being typed is kept apart
+/// from the list so that "kate, " survives until the next name is typed.
+/// Returns the new list when it changed.
+pub fn focus_editor(ui: &mut Ui, layer: &str, focus: &[String]) -> Option<Vec<String>> {
+    let id = ui.make_persistent_id(("layer-focus", layer));
+    let joined = focus.join(", ");
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or(joined);
+    let mut out = None;
+    row(ui, "Applications", |ui| {
+        let r = ui
+            .add(
+                TextEdit::singleline(&mut text)
+                    .hint_text("kate, org.kde.dolphin…")
+                    .desired_width(ui.available_width()),
+            )
+            .on_hover_text(
+                "Le calque s'affiche quand une fenêtre de ces applications prend le focus, \
+                 et se cache quand elle le perd. Nom de classe ou d'entrée de bureau.",
+            );
+        if r.changed() {
+            let list: Vec<String> = text
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if list != focus {
+                out = Some(list);
+            }
+        }
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+        }
+    });
+    out
+}
+
 /// Profile-wide settings: brightness and default style.
 pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
     row(ui, "Luminosité", |ui| {
         ui.add(Slider::new(&mut s.brightness, 0..=100).suffix(" %"));
+    });
+    row(ui, "Verrouillé", |ui| {
+        ui.add(Slider::new(&mut s.lock_brightness, 0..=100).suffix(" %"))
+            .on_hover_text(
+                "Luminosité pendant le verrouillage de session ; les touches sont alors inactives",
+            );
+    });
+    row(ui, "Clavier", |ui| {
+        ui.add(
+            TextEdit::singleline(&mut s.keyboard.layout)
+                .hint_text("auto")
+                .desired_width(60.0),
+        )
+        .on_hover_text("Disposition XKB (fr, us, de…) ; vide : celle du bureau");
+        ui.add(
+            TextEdit::singleline(&mut s.keyboard.variant)
+                .hint_text("variante")
+                .desired_width(ui.available_width()),
+        );
     });
     row(ui, "Coins", |ui| {
         ui.add(Slider::new(&mut s.render.corner_radius, 0.0..=0.5).fixed_decimals(2));
