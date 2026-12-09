@@ -8,21 +8,41 @@ use crate::{Action, Appearance, Color, Pos, Zone};
 
 /// A key definition inside a layer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "RawButton", into = "RawButton")]
 pub struct Button {
-    #[serde(flatten)]
     pub appearance: Appearance,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<Action>,
     /// Style applied on top of `appearance` while a given layer is visible, e.g. to
     /// highlight the menu entry of the layer currently shown.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<ActiveStyle>,
     /// Luau script driving the key: the stem of a file in `scripts/`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<String>,
     /// Values handed to the script as `key.params`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, toml::Value>,
+    /// Entries of the button's table, and of its `active` table, that the model
+    /// does not read: they go with the button when it is moved, copied or
+    /// swapped, and a save writes them back.
+    pub unknown: UnknownKeys,
+}
+
+/// Entries of a button that the model does not read (written by a newer
+/// version, or by hand), kept as they are.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnknownKeys {
+    button: toml::Table,
+    active: toml::Table,
+}
+
+impl UnknownKeys {
+    pub fn is_empty(&self) -> bool {
+        self.button.is_empty() && self.active.is_empty()
+    }
+
+    /// Names of the unknown entries, `active.` before those of the active style.
+    pub fn names(&self) -> Vec<String> {
+        let active = self.active.keys().map(|k| format!("active.{k}"));
+        self.button.keys().cloned().chain(active).collect()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -31,6 +51,114 @@ pub struct ActiveStyle {
     pub when: String,
     #[serde(flatten)]
     pub style: Appearance,
+}
+
+/// How a button is written in a file.
+#[derive(Serialize, Deserialize)]
+struct RawButton {
+    #[serde(flatten)]
+    appearance: Appearance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action: Option<Action>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active: Option<RawActive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    params: BTreeMap<String, toml::Value>,
+    /// Must come after the other flattened field, which takes its keys first.
+    #[serde(flatten)]
+    unknown: Rest,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RawActive {
+    when: String,
+    #[serde(flatten)]
+    style: Appearance,
+    #[serde(flatten)]
+    unknown: Rest,
+}
+
+impl From<RawButton> for Button {
+    fn from(raw: RawButton) -> Self {
+        let (active, active_unknown) = match raw.active {
+            Some(a) => (
+                Some(ActiveStyle {
+                    when: a.when,
+                    style: a.style,
+                }),
+                a.unknown.0,
+            ),
+            None => (None, toml::Table::new()),
+        };
+        Button {
+            appearance: raw.appearance,
+            action: raw.action,
+            active,
+            script: raw.script,
+            params: raw.params,
+            unknown: UnknownKeys {
+                button: raw.unknown.0,
+                active: active_unknown,
+            },
+        }
+    }
+}
+
+impl From<Button> for RawButton {
+    fn from(b: Button) -> Self {
+        let UnknownKeys { button, active } = b.unknown;
+        RawButton {
+            appearance: b.appearance,
+            action: b.action,
+            active: b.active.map(|a| RawActive {
+                when: a.when,
+                style: a.style,
+                unknown: Rest(active),
+            }),
+            script: b.script,
+            params: b.params,
+            unknown: Rest(button),
+        }
+    }
+}
+
+/// The entries of a table left over by the other fields. A value that TOML
+/// cannot hold (a generator's Lua `null`, say) is dropped, as it was when
+/// unknown entries were ignored, instead of failing the whole layer.
+#[derive(Default, Serialize)]
+#[serde(transparent)]
+struct Rest(toml::Table);
+
+impl<'de> Deserialize<'de> for Rest {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// A key or value kept only if it converts.
+        struct Lenient<T>(Option<T>);
+        impl<'de, T: Deserialize<'de>> Deserialize<'de> for Lenient<T> {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                Ok(Lenient(T::deserialize(d).ok()))
+            }
+        }
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Rest;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a table")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Rest, A::Error> {
+                let mut rest = toml::Table::new();
+                while let Some(Lenient(key)) = map.next_key::<Lenient<String>>()? {
+                    let Lenient(value) = map.next_value::<Lenient<toml::Value>>()?;
+                    if let (Some(k), Some(v)) = (key, value) {
+                        rest.insert(k, v);
+                    }
+                }
+                Ok(Rest(rest))
+            }
+        }
+        d.deserialize_map(Entries)
+    }
 }
 
 /// One layer: a sparse grid of buttons plus zones it covers even where it has no

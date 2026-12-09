@@ -30,6 +30,12 @@ pub(crate) const MAX_REFUSED: usize = 2;
 pub(crate) const MAX_BODY: u64 = 1 << 20;
 /// Most headers a script may send with a request.
 pub(crate) const MAX_HEADERS: usize = 64;
+/// Most bytes of a request's headers, names and values together.
+pub(crate) const MAX_HEADER_BYTES: usize = 32 << 10;
+/// Longest address of a request.
+pub(crate) const MAX_URL: usize = 8 << 10;
+/// Longest host name of a TCP request.
+pub(crate) const MAX_HOST: usize = 255;
 pub(crate) const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_TIMEOUT: Duration = Duration::from_secs(30);
 /// Time for a whole TCP exchange: resolution, connection, sending and reading.
@@ -38,6 +44,20 @@ const TCP_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REDIRECTS: usize = 5;
 
 pub(crate) const METHODS: [&str; 6] = ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"];
+
+/// Whether the scripts' requests reach the network.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Network {
+    #[default]
+    Online,
+    /// Nothing is sent: each request is answered with this error.
+    Offline(String),
+    /// Only safe requests (HTTP GET and HEAD, RFC 9110 §9.2.1) are sent; the
+    /// others, and TCP, are answered with this error. For a preview whose
+    /// deck sends the same requests: the display stays live, while a command
+    /// is never sent twice.
+    ReadOnly(String),
+}
 
 /// What a script asked for.
 #[derive(Clone, Debug, PartialEq)]
@@ -660,6 +680,35 @@ mod tests {
             )),
             b"0"
         );
+    }
+
+    /// A redirect is followed to the exact path it gives.
+    #[test]
+    fn redirects_keep_the_exact_path() {
+        let port = http_server(|head| {
+            let path = head.split_whitespace().nth(1).unwrap_or_default();
+            match path {
+                "/api/items?page=1" => {
+                    "HTTP/1.1 302 Found\r\nLocation: ?page=2\r\nContent-Length: 0\r\n\r\n".into()
+                }
+                "/api/items?page=2" => {
+                    "HTTP/1.1 302 Found\r\nLocation: /a//b\r\nContent-Length: 0\r\n\r\n".into()
+                }
+                _ => format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}",
+                    path.len()
+                ),
+            }
+            .into_bytes()
+        });
+        let out = http_get(&format!("http://127.0.0.1:{port}/api/items?page=1"), &[]);
+        let Outcome::Http {
+            status: 200, body, ..
+        } = out
+        else {
+            panic!("{out:?}")
+        };
+        assert_eq!(String::from_utf8_lossy(&body), "/a//b");
     }
 
     #[test]

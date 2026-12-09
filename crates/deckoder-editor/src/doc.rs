@@ -1,10 +1,10 @@
 //! The profile being edited: undo history, unsaved changes, saving.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use deckoder_model::{EditError, LoadError, Profile};
+use deckoder_model::{Button, EditError, LoadError, Profile};
 
 /// Edits of the same kind closer than this share one undo step (typing a label,
 /// dragging a slider).
@@ -15,9 +15,28 @@ const MAX_UNDO: usize = 200;
 /// saving renames its file instead of writing a new one.
 type Ids = BTreeMap<String, u64>;
 
-/// Parameters of kind `layer`, by script: they name a layer, and follow its
-/// renaming.
-pub type LayerParams = HashMap<String, Vec<String>>;
+/// A parameter of kind `layer` that a script declares: it names a layer, and
+/// follows its renaming.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LayerParam {
+    pub name: String,
+    /// The layer named when the button leaves the parameter out.
+    pub default: Option<String>,
+}
+
+impl LayerParam {
+    /// The layer the parameter names for `button`: its own value, or else the
+    /// default.
+    fn value<'a>(&'a self, button: &'a Button) -> Option<&'a str> {
+        match button.params.get(&self.name) {
+            Some(v) => v.as_str(),
+            None => self.default.as_deref(),
+        }
+    }
+}
+
+/// Parameters of kind `layer`, by script.
+pub type LayerParams = HashMap<String, Vec<LayerParam>>;
 
 pub struct Document {
     pub profile: Profile,
@@ -105,7 +124,9 @@ impl Document {
     }
 
     /// Renames a layer and every reference to it, the parameters of kind
-    /// `layer` included. Its file is renamed at the next save.
+    /// `layer` included: a button that names it through the script's default
+    /// gets the new name as its own value. Its file is renamed at the next
+    /// save. Generated layers are left to their scripts.
     pub fn rename_layer(
         &mut self,
         old: &str,
@@ -183,6 +204,10 @@ impl Document {
     /// (comments and permissions included), changed layers are merged into it,
     /// `deck.toml`, and the files of deleted layers are removed. Returns a
     /// summary for the status bar.
+    ///
+    /// Each step done on disk is recorded at once as saved: after a failure
+    /// half way, saving again goes on from there, and undoing knows which
+    /// files moved or went away.
     pub fn save(&mut self) -> std::io::Result<String> {
         let origins = self.origins();
         let is_file = |p: &Profile, name: &str| p.layers.get(name).is_some_and(|l| !l.generated);
@@ -206,14 +231,21 @@ impl Document {
 
         let mut removed = 0;
         let kept: HashSet<&String> = origins.values().collect();
-        for (name, layer) in &self.saved.layers {
-            if !kept.contains(name) && !layer.generated {
-                match std::fs::remove_file(self.profile.layer_path(name)) {
-                    Ok(()) => removed += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
+        let gone: Vec<String> = self
+            .saved
+            .layers
+            .iter()
+            .filter(|(name, layer)| !kept.contains(name) && !layer.generated)
+            .map(|(name, _)| name.clone())
+            .collect();
+        for name in gone {
+            match std::fs::remove_file(self.profile.layer_path(&name)) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
             }
+            self.saved.layers.remove(&name);
+            self.saved_ids.remove(&name);
         }
         move_files(
             &moves
@@ -221,28 +253,61 @@ impl Document {
                 .map(|(from, to)| (self.profile.layer_path(from), self.profile.layer_path(to)))
                 .collect::<Vec<_>>(),
         )?;
+        // The saved layers now have their new names; taken out first, for the
+        // names they swap.
+        let taken: Vec<_> = moves
+            .iter()
+            .map(|(from, to)| {
+                let layer = self.saved.layers.remove(from);
+                (to, layer, self.saved_ids.remove(from))
+            })
+            .collect();
+        for (to, layer, id) in taken {
+            if let Some(mut layer) = layer {
+                layer.name = to.clone();
+                self.saved.layers.insert(to.clone(), layer);
+            }
+            if let Some(id) = id {
+                self.saved_ids.insert(to.clone(), id);
+            }
+        }
 
         let mut written = 0;
         for (name, layer) in &self.profile.layers {
-            let from = origins.get(name);
-            let before = from.and_then(|n| self.saved.layers.get(n));
-            if before != Some(layer) && !layer.generated {
-                self.profile.save_layer(name)?;
-                written += 1;
-                // A generated layer converted to a written one: its script
-                // would make the profile ambiguous; keep it aside.
-                if let Some(from) = from
-                    && before.is_some_and(|l| l.generated)
-                {
-                    let script = self.profile.layer_script_path(from);
-                    let mut bak = script.clone().into_os_string();
-                    bak.push(".bak");
-                    match std::fs::rename(&script, &bak) {
-                        Ok(()) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
+            // A moved layer comes from its own name now.
+            let from = origins.get(name).map(|f| {
+                if moves.iter().any(|(_, to)| to == name) {
+                    name
+                } else {
+                    f
                 }
+            });
+            let before = from.and_then(|n| self.saved.layers.get(n));
+            if before == Some(layer) || layer.generated {
+                continue;
+            }
+            let converted = before.is_some_and(|l| l.generated);
+            self.profile.save_layer(name)?;
+            written += 1;
+            // A generated layer converted to a written one: its script
+            // would make the profile ambiguous; keep it aside.
+            if let Some(from) = from
+                && converted
+            {
+                let script = self.profile.layer_script_path(from);
+                let mut bak = script.clone().into_os_string();
+                bak.push(".bak");
+                match std::fs::rename(&script, &bak) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                self.saved.layers.remove(from);
+                self.saved_ids.remove(from);
+            }
+            self.saved.layers.insert(name.clone(), layer.clone());
+            if let Some(id) = self.ids.get(name) {
+                self.saved_ids.insert(name.clone(), *id);
             }
         }
         if self.profile.settings != self.saved.settings {
@@ -288,51 +353,88 @@ impl Document {
 }
 
 /// Renames files, through temporary names when a destination is also the
-/// source of another move (two layers swapping names).
-fn move_files(moves: &[(std::path::PathBuf, std::path::PathBuf)]) -> std::io::Result<()> {
+/// source of another move (two layers swapping names). All or nothing: when a
+/// rename fails, those done are undone.
+fn move_files(moves: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
     let crossed = moves
         .iter()
         .any(|(_, to)| moves.iter().any(|(from, _)| from == to));
-    if !crossed {
-        for (from, to) in moves {
-            std::fs::rename(from, to)?;
+    let steps: Vec<(PathBuf, PathBuf)> = if crossed {
+        let mut tmp = Vec::new();
+        let mut i = 0;
+        for (from, _) in moves {
+            // A name nothing has, not even what an earlier failure left.
+            let t = loop {
+                let t = from.with_file_name(format!(".deckoder-renommage-{i}.tmp"));
+                i += 1;
+                if std::fs::symlink_metadata(&t).is_err() {
+                    break t;
+                }
+            };
+            tmp.push(t);
         }
-        return Ok(());
-    }
-    let tmp: Vec<_> = moves
-        .iter()
-        .enumerate()
-        .map(|(i, (from, _))| from.with_file_name(format!(".deckoder-renommage-{i}.tmp")))
-        .collect();
-    for ((from, _), t) in moves.iter().zip(&tmp) {
-        std::fs::rename(from, t)?;
-    }
-    for ((_, to), t) in moves.iter().zip(&tmp) {
-        std::fs::rename(t, to)?;
+        let there = moves
+            .iter()
+            .zip(&tmp)
+            .map(|((from, _), t)| (from.clone(), t.clone()));
+        let back = moves
+            .iter()
+            .zip(&tmp)
+            .map(|((_, to), t)| (t.clone(), to.clone()));
+        there.chain(back).collect()
+    } else {
+        moves.to_vec()
+    };
+    for (i, (from, to)) in steps.iter().enumerate() {
+        if let Err(e) = std::fs::rename(from, to) {
+            let mut message = format!("{} → {} : {e}", from.display(), to.display());
+            for (from, to) in steps[..i].iter().rev() {
+                if let Err(e) = std::fs::rename(to, from) {
+                    message.push_str(&format!(
+                        " ; {} n'a pas pu revenir en {} : {e}",
+                        to.display(),
+                        from.display()
+                    ));
+                }
+            }
+            return Err(std::io::Error::new(e.kind(), message));
+        }
     }
     Ok(())
 }
 
-/// Points the parameters of kind `layer` that name `old` to `new`.
+/// Points the parameters of kind `layer` that name `old`, by value or by
+/// default, to `new`.
 fn rename_layer_params(profile: &mut Profile, old: &str, new: &str, layer_params: &LayerParams) {
     for layer in profile.layers.values_mut().filter(|l| !l.generated) {
         for button in layer.buttons.values_mut() {
-            let Some(names) = button.script.as_ref().and_then(|s| layer_params.get(s)) else {
+            let Some(params) = button.script.as_ref().and_then(|s| layer_params.get(s)) else {
                 continue;
             };
-            for n in names {
-                if let Some(v) = button.params.get_mut(n)
-                    && v.as_str() == Some(old)
-                {
-                    *v = toml::Value::String(new.to_owned());
+            for p in params {
+                if p.value(button) == Some(old) {
+                    button
+                        .params
+                        .insert(p.name.clone(), toml::Value::String(new.to_owned()));
                 }
             }
         }
     }
 }
 
+/// Whether a parameter of kind `layer` of `button` names `layer`, by value or
+/// by default.
+fn names_by_param(button: &Button, layer: &str, layer_params: &LayerParams) -> bool {
+    button
+        .script
+        .as_ref()
+        .and_then(|s| layer_params.get(s))
+        .is_some_and(|params| params.iter().any(|p| p.value(button) == Some(layer)))
+}
+
 /// Names of the layers in which a button refers to `name`: through an action,
-/// an active style, or a parameter of kind `layer`.
+/// an active style, or a parameter of kind `layer`. `profile` should hold the
+/// content of the generated layers, as the deck shows them.
 pub fn layers_referring_to(
     profile: &Profile,
     name: &str,
@@ -340,16 +442,10 @@ pub fn layers_referring_to(
 ) -> Vec<String> {
     let mut refs = profile.layers_referring_to(name);
     for layer in profile.layers.values() {
-        let by_param = layer.buttons.values().any(|b| {
-            b.script
-                .as_ref()
-                .and_then(|s| layer_params.get(s))
-                .is_some_and(|names| {
-                    names
-                        .iter()
-                        .any(|n| b.params.get(n).and_then(toml::Value::as_str) == Some(name))
-                })
-        });
+        let by_param = layer
+            .buttons
+            .values()
+            .any(|b| names_by_param(b, name, layer_params));
         if by_param && !refs.contains(&layer.name) {
             refs.push(layer.name.clone());
         }
@@ -535,7 +631,13 @@ mod tests {
             b.params
                 .insert("titre".into(), toml::Value::String("Proxmox".into()));
         });
-        let params = LayerParams::from([("pve".to_string(), vec!["calque".to_string()])]);
+        let params = LayerParams::from([(
+            "pve".to_string(),
+            vec![LayerParam {
+                name: "calque".into(),
+                default: None,
+            }],
+        )]);
         assert_eq!(
             layers_referring_to(&d.profile, "Proxmox", &params),
             ["Main"]
@@ -546,6 +648,153 @@ mod tests {
         assert_eq!(b.params["calque"].as_str(), Some("PVE"));
         // Not of kind `layer`: left alone.
         assert_eq!(b.params["titre"].as_str(), Some("Proxmox"));
+    }
+
+    /// A button that names a layer through the default of its script keeps
+    /// naming it once renamed, and counts as a reference to it.
+    #[test]
+    fn layer_param_defaults_follow_renaming() {
+        let (_t, mut d) = doc();
+        d.edit("", |p| {
+            p.add_layer("Proxmox").unwrap();
+            let main = p.layers.get_mut("Main").unwrap();
+            for (col, calque) in [(0, None), (1, Some("Main"))] {
+                let b = main.buttons.entry(Pos::new(0, col)).or_default();
+                b.script = Some("pve".into());
+                if let Some(c) = calque {
+                    b.params
+                        .insert("calque".into(), toml::Value::String(c.into()));
+                }
+            }
+        });
+        let params = LayerParams::from([(
+            "pve".to_string(),
+            vec![LayerParam {
+                name: "calque".into(),
+                default: Some("Proxmox".into()),
+            }],
+        )]);
+        assert_eq!(
+            layers_referring_to(&d.profile, "Proxmox", &params),
+            ["Main"]
+        );
+        d.rename_layer("Proxmox", "PVE", &params).unwrap();
+        let buttons = &d.profile.layers["Main"].buttons;
+        assert_eq!(
+            buttons[&Pos::new(0, 0)].params["calque"].as_str(),
+            Some("PVE")
+        );
+        assert_eq!(
+            buttons[&Pos::new(0, 1)].params["calque"].as_str(),
+            Some("Main")
+        );
+        // The default names no layer any more; nothing refers to it.
+        assert!(layers_referring_to(&d.profile, "Proxmox", &params).is_empty());
+    }
+
+    /// Makes `deck.toml` unwritable (a directory in its place), runs `f`, then
+    /// puts the file back.
+    fn with_settings_unwritable(dir: &Path, f: impl FnOnce()) {
+        let deck = dir.join("deck.toml");
+        let text = std::fs::read(&deck).unwrap();
+        std::fs::remove_file(&deck).unwrap();
+        std::fs::create_dir(&deck).unwrap();
+        f();
+        std::fs::remove_dir(&deck).unwrap();
+        std::fs::write(&deck, text).unwrap();
+    }
+
+    /// A save that fails after moving files can be done again, or undone:
+    /// what moved or went away is known.
+    #[test]
+    fn save_resumes_after_a_partial_failure() {
+        // A rename, saved again once the failure is gone.
+        let (tmp, mut d) = doc();
+        let none = LayerParams::new();
+        d.rename_layer("Main", "New", &none).unwrap();
+        with_settings_unwritable(tmp.path(), || {
+            assert!(d.save().is_err());
+        });
+        assert!(tmp.path().join("layers/New.toml").exists());
+        d.save().unwrap();
+        assert!(!d.is_dirty());
+        assert!(!tmp.path().join("layers/Main.toml").exists());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+
+        // A rename undone after the failure: the file comes back.
+        let (tmp, mut d) = doc();
+        d.rename_layer("Main", "New", &none).unwrap();
+        with_settings_unwritable(tmp.path(), || {
+            assert!(d.save().is_err());
+        });
+        d.undo();
+        d.save().unwrap();
+        assert!(!tmp.path().join("layers/New.toml").exists());
+        let text = std::fs::read_to_string(tmp.path().join("layers/Main.toml")).unwrap();
+        assert!(text.starts_with("# calque principal"), "{text}");
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+
+        // Two names swapped.
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Dev.toml"), "# dev\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.rename_layer("Main", "Tmp", &none).unwrap();
+        d.rename_layer("Dev", "Main", &none).unwrap();
+        d.rename_layer("Tmp", "Dev", &none).unwrap();
+        d.edit("", |p| p.settings.stack = vec!["Dev".into()]);
+        with_settings_unwritable(tmp.path(), || {
+            assert!(d.save().is_err());
+        });
+        d.save().unwrap();
+        let read = |n: &str| std::fs::read_to_string(tmp.path().join(n)).unwrap();
+        assert!(read("layers/Dev.toml").starts_with("# calque principal"));
+        assert!(read("layers/Main.toml").starts_with("# dev"));
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+
+        // A deleted layer brought back after the failure is written again.
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Dev.toml"), "# dev\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Dev");
+        });
+        with_settings_unwritable(tmp.path(), || {
+            // Nothing else to write: make the settings change too.
+            d.edit("", |p| p.settings.stack = vec![]);
+            assert!(d.save().is_err());
+        });
+        assert!(!tmp.path().join("layers/Dev.toml").exists());
+        d.undo();
+        d.undo();
+        d.save().unwrap();
+        assert!(tmp.path().join("layers/Dev.toml").exists());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// Moves are all or nothing: a failed one puts the others back.
+    #[test]
+    fn failed_moves_are_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = |n: &str| tmp.path().join(n);
+        std::fs::write(p("a"), "a").unwrap();
+        std::fs::write(p("b"), "b").unwrap();
+        // b → c fails: c is a non-empty directory.
+        std::fs::create_dir(p("c")).unwrap();
+        std::fs::write(p("c/x"), "").unwrap();
+        for moves in [
+            vec![(p("a"), p("z")), (p("b"), p("c"))],
+            vec![(p("a"), p("b")), (p("b"), p("c"))],
+        ] {
+            assert!(move_files(&moves).is_err());
+            assert_eq!(std::fs::read_to_string(p("a")).unwrap(), "a");
+            assert_eq!(std::fs::read_to_string(p("b")).unwrap(), "b");
+            assert!(!p("z").exists());
+            let left: Vec<_> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(left.len(), 3, "{left:?}");
+        }
     }
 
     #[test]

@@ -28,6 +28,7 @@ pub use deckoder_script::ScriptError;
 const FAVICON_POLL: Duration = Duration::from_millis(200);
 /// How long before looking again for secrets the keyring did not give.
 const SECRETS_RETRY: Duration = Duration::from_secs(30);
+pub use deckoder_script::Network;
 pub use deckoder_script::favicon::{self, FaviconStatus, Favicons};
 use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
@@ -100,10 +101,23 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(profile: Profile, grid: Grid, platform: Box<dyn Platform>) -> Self {
+        Self::with_network(profile, grid, platform, Network::Online)
+    }
+
+    /// An engine whose scripts reach the network as `network` says, from their
+    /// first `init` on: [`Network::Offline`] for a simulation (a preview, a
+    /// check), whose requests must not go out next to the deck's.
+    pub fn with_network(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+    ) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
         let platform: Arc<dyn Platform> = Arc::from(platform);
         let mut scripts = ScriptHost::new();
+        scripts.set_network(network);
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let p = platform.clone();
@@ -195,6 +209,9 @@ impl Engine {
     pub fn reload(&mut self, profile: Profile) {
         if profile.settings.render != self.profile.settings.render {
             self.renderer = Renderer::new(profile.settings.render.clone());
+            if let Some(dir) = self.favicons.dir() {
+                self.renderer.set_downloads_dir(Some(dir.to_owned()));
+            }
         } else {
             self.renderer.clear_cache();
         }
@@ -260,7 +277,6 @@ impl Engine {
             self.locked = locked;
         }
         if locked {
-            // After the lock: what the releases ask for is filtered by it.
             self.release_all();
         }
     }
@@ -622,13 +638,15 @@ impl Engine {
         self.apply_script_effects();
     }
 
-    /// Releases every key held, e.g. when the session locks or the deck goes
-    /// away: no script stays in a long press.
+    /// Calls off every press held, e.g. when the session locks or the deck goes
+    /// away: no script stays in a long press, and none acts as if its key were
+    /// released; each gets `cancel` instead of `release`.
     pub fn release_all(&mut self) {
-        let held: Vec<Pos> = self.pressed.keys().copied().collect();
-        for pos in held {
-            self.release(pos);
+        let visible = self.stack.visible();
+        for (pos, layer) in std::mem::take(&mut self.pressed) {
+            self.scripts.cancel(&layer, pos, &visible);
         }
+        self.apply_script_effects();
     }
 
     /// The script problem of the key shown at `pos`.
@@ -724,6 +742,8 @@ impl Engine {
 
     /// Looks for the icons of web sites in `dir`, downloading the missing ones.
     pub fn enable_favicons(&mut self, dir: PathBuf) {
+        // Downloaded SVGs may not read local files, wherever they are stored.
+        self.renderer.set_downloads_dir(Some(dir.clone()));
         self.favicons = Rc::new(Favicons::new(Some(dir)));
         self.invalidate();
     }
@@ -733,10 +753,11 @@ impl Engine {
         self.favicons.clone()
     }
 
-    /// Network requests of `press` and `release` are answered without being
-    /// sent: for the editor's preview when the deck runs the same presses.
-    pub fn set_script_events_offline(&mut self, offline: bool) {
-        self.scripts.set_events_offline(offline);
+    /// Whether the scripts' requests are sent from now on; offline, every one
+    /// (`init`, `tick`, presses, callbacks) is answered with a failure. For
+    /// the editor's preview while the deck runs the same keys for real.
+    pub fn set_network(&mut self, network: Network) {
+        self.scripts.set_network(network);
     }
 
     /// Reads the secrets of the keyring again, e.g. after the editor stored one.
@@ -1417,7 +1438,12 @@ mod tests {
                 "bas".to_string(),
                 r#"return {
                     press = function(key) key.state.held = true; deck.show("Haut") end,
-                    release = function(key) key.state.held = false; deck.keys("ctrl+v") end,
+                    release = function(key)
+                        key.state.held = false
+                        deck.keys("ctrl+v")
+                        deck.set_volume("toggle_mute")
+                    end,
+                    cancel = function(key) key.state.held = false end,
                     tick = function(key) key.text = if key.state.held then "tenu" else "libre" end,
                 }"#
                 .to_string(),
@@ -1443,20 +1469,74 @@ mod tests {
         assert_eq!(text(&e, "Main"), "libre");
         assert_eq!(text(&e, "Haut"), "");
         assert_eq!(rec.keys.lock().unwrap().len(), 1);
-        // Locking releases a key held.
-        e.layer_op(LayerOp::Hide, "Haut");
-        e.press(at);
-        e.set_locked(true);
-        e.tick(Instant::now());
-        assert_eq!(text(&e, "Main"), "libre");
-        assert_eq!(
-            rec.keys.lock().unwrap().len(),
-            1,
-            "nothing typed once locked"
+        assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
+        // Locking, or losing the deck, calls off a key held: it is no longer
+        // held, and what its release does (even the volume, allowed while
+        // locked) does not happen.
+        for lock in [true, false] {
+            e.layer_op(LayerOp::Hide, "Haut");
+            e.press(at);
+            e.tick(Instant::now());
+            assert_eq!(text(&e, "Main"), "tenu");
+            if lock {
+                e.set_locked(true);
+            } else {
+                e.release_all();
+            }
+            e.tick(Instant::now());
+            assert_eq!(text(&e, "Main"), "libre", "lock: {lock}");
+            assert_eq!(rec.keys.lock().unwrap().len(), 1, "lock: {lock}");
+            assert_eq!(rec.volume_changes.lock().unwrap().len(), 1, "lock: {lock}");
+            e.set_locked(false);
+            e.release(at);
+            assert_eq!(rec.volume_changes.lock().unwrap().len(), 1, "lock: {lock}");
+            assert_eq!(text(&e, "Haut"), "");
+        }
+    }
+
+    /// An offline engine sends nothing, from the first `init` on.
+    #[test]
+    fn offline_engines_send_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Read by `init`, before any source can be given.
+        let dir = std::env::temp_dir().join(format!("deckoder-offline-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/s.luau"),
+            format!(
+                r#"return {{
+                    init = function(key)
+                        net.tcp("127.0.0.1", {port}, "", function(key, r) key.state.e = r.error end)
+                    end,
+                    tick = function(key) key.text = key.state.e or "…" end,
+                }}"#
+            ),
+        )
+        .unwrap();
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.dir = dir.clone();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
         );
-        e.set_locked(false);
-        e.release(at);
-        assert_eq!(text(&e, "Haut"), "");
+        let mut e = Engine::with_network(
+            p,
+            Grid::XL,
+            Box::new(RecordingPlatform::default()),
+            Network::Offline("simulation".into()),
+        );
+        e.tick(Instant::now());
+        e.tick(Instant::now());
+        let shown = e.scripts.overlay("Main", at).and_then(|a| a.text.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(shown.as_deref(), Some("simulation"));
+        assert!(listener.accept().is_err(), "nothing reached the server");
     }
 
     /// A web key without an icon shows its site's icon once it is in the

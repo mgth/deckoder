@@ -49,6 +49,8 @@ pub struct Renderer {
     /// Loaded icons by resolved path and whether their SVG may read local files;
     /// `None` for files that failed to load.
     icons: HashMap<(PathBuf, bool), Option<Rc<Icon>>>,
+    /// Where deckoder stores what it downloads (the icons of web sites).
+    downloads: Option<PathBuf>,
     /// SVG icons given as markup, by hash of the markup.
     inline: HashMap<u64, Option<Rc<Icon>>>,
     /// Colour correction for the deck's screen, when rendering for it.
@@ -68,6 +70,7 @@ impl Renderer {
             icon_theme,
             fonts: usvg::FontdbResolver::system(),
             icons: HashMap::new(),
+            downloads: default_downloads_dir(),
             inline: HashMap::new(),
             lut: None,
             cleartype: None,
@@ -110,6 +113,16 @@ impl Renderer {
 
     pub fn options(&self) -> &RenderOptions {
         &self.options
+    }
+
+    /// Sets the directory of downloaded icons (by default the site icons' cache,
+    /// `$XDG_CACHE_HOME/deckoder/favicons`). An SVG found there came from the
+    /// network and may only use the images embedded in it; one that a profile or
+    /// a script names anywhere else was chosen locally and reads the files next
+    /// to it, as any SVG viewer does.
+    pub fn set_downloads_dir(&mut self, dir: Option<PathBuf>) {
+        self.downloads = dir;
+        self.icons.clear();
     }
 
     /// Forgets loaded icons, so that edited files are read again.
@@ -239,9 +252,9 @@ impl Renderer {
     }
 
     /// A file path if `name` looks like one, otherwise an icon of the theme; and
-    /// whether the icon may read the local files it refers to. Only the icons of
-    /// the profile and of the icon theme may: any other file, such as a site's
-    /// icon downloaded to the cache, can only use images embedded in it.
+    /// whether the icon may read the local files it refers to: every file chosen
+    /// locally may (the profile's, an icon library's, the theme's), a downloaded
+    /// one can only use the images embedded in it.
     fn resolve_icon(&self, name: &str, base_dir: &Path) -> Option<(PathBuf, bool)> {
         let looks_like_path = name.contains('/')
             || Path::new(name)
@@ -255,11 +268,11 @@ impl Renderer {
             } else {
                 base_dir.join(path)
             };
-            let in_profile = path.starts_with(base_dir)
-                && !path
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir));
-            return path.is_file().then_some((path, in_profile));
+            if !path.is_file() {
+                return None;
+            }
+            let trusted = !self.is_download(&path);
+            return Some((path, trusted));
         }
         freedesktop_icons::lookup(name)
             .with_theme(&self.icon_theme)
@@ -267,6 +280,21 @@ impl Renderer {
             .with_cache()
             .find()
             .map(|p| (p, true))
+    }
+
+    /// Whether `path` is in the directory of downloads, links and `..` resolved.
+    /// When either cannot be resolved, it is counted as downloaded.
+    fn is_download(&self, path: &Path) -> bool {
+        let Some(dir) = &self.downloads else {
+            return false;
+        };
+        let dir = match std::fs::canonicalize(dir) {
+            Ok(d) => d,
+            // No directory, no download in it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
     }
 
     fn draw_text(
@@ -354,11 +382,21 @@ impl Renderer {
 
 /// Where the images an SVG refers to may come from.
 enum Resources<'a> {
-    /// Files, relative paths starting at this directory: the profile's own icons.
+    /// Files, relative paths starting at this directory: an icon chosen locally.
     Local(&'a Path),
     /// Only images embedded as `data:` URLs: markup written by a script, a
-    /// site's icon, any file from outside the profile.
+    /// site's downloaded icon.
     Embedded,
+}
+
+/// Directory of the site icons that deckoder downloads; the same rule as
+/// `deckoder_script::favicon::cache_dir`.
+fn default_downloads_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("deckoder").join("favicons"))
 }
 
 /// Parses an SVG; its text uses the system fonts, its images come from
@@ -621,15 +659,18 @@ mod tests {
         assert!(r.inline.len() <= MAX_INLINE_ICONS);
     }
 
-    /// An SVG from outside the profile (a site's icon in the cache) or written by
-    /// a script cannot make the renderer read a local file; the profile's own
-    /// icons still can, and embedded images work everywhere.
+    /// A downloaded SVG (a site's icon in the cache) or one written by a script
+    /// cannot make the renderer read a local file; an SVG chosen locally can,
+    /// in the profile or in an icon library outside it, and embedded images
+    /// work everywhere.
     #[test]
-    fn only_profile_svgs_read_local_images() {
+    fn only_downloaded_svgs_lose_local_images() {
         let tmp = tempfile::tempdir().unwrap();
         let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::create_dir_all(&cache).unwrap();
+        let library = tmp.path().join("bibliotheque");
+        for d in [&profile, &cache, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
         let red = tmp.path().join("rouge.png");
         image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
             .save(&red)
@@ -639,6 +680,16 @@ mod tests {
             red.display()
         );
         std::fs::write(profile.join("local.svg"), &svg).unwrap();
+        std::fs::write(library.join("perso.svg"), &svg).unwrap();
+        // A neighbouring image, named relatively, as icon libraries do.
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+            .save(library.join("voisin.png"))
+            .unwrap();
+        std::fs::write(
+            library.join("relatif.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="voisin.png"/></svg>"#,
+        )
+        .unwrap();
         std::fs::write(cache.join("site.svg"), &svg).unwrap();
         let mut embedded = Vec::new();
         image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
@@ -662,15 +713,31 @@ mod tests {
                 icon_scale: Some(1.0),
                 ..Default::default()
             };
-            let r = renderer().render(&a, &profile, 96);
+            let mut r = renderer();
+            r.set_downloads_dir(Some(cache.clone()));
+            let r = r.render(&a, &profile, 96);
             r.image.get_pixel(48, 48).0
         };
         assert_eq!(centre("local.svg".into()), [255, 0, 0, 255]);
+        let path = |p: PathBuf| p.display().to_string();
+        assert_eq!(centre(path(library.join("perso.svg"))), [255, 0, 0, 255]);
+        assert_eq!(centre(path(library.join("relatif.svg"))), [0, 255, 0, 255]);
+        assert_eq!(
+            centre("../bibliotheque/relatif.svg".into()),
+            [0, 255, 0, 255]
+        );
         assert_eq!(
             centre(cache.join("site.svg").display().to_string()),
             [0, 0, 0, 255]
         );
         assert_eq!(centre("../cache/site.svg".into()), [0, 0, 0, 255]);
+        assert_eq!(
+            centre(path(library.join("../cache/./site.svg"))),
+            [0, 0, 0, 255]
+        );
+        // Through a link to the cache too.
+        std::os::unix::fs::symlink(&cache, tmp.path().join("lien")).unwrap();
+        assert_eq!(centre("../lien/site.svg".into()), [0, 0, 0, 255]);
         assert_eq!(centre(svg.clone()), [0, 0, 0, 255]);
         assert_eq!(
             centre(cache.join("embarque.svg").display().to_string()),

@@ -5,12 +5,15 @@
 //! ```lua
 //! return {
 //!     every = 1,                        -- seconds between two `tick` calls
-//!     init = function(key) end,         -- once, when the key is created
+//!     init = function(key) end,         -- when the key is created, and again
+//!                                       -- when its script or parameters change
 //!     tick = function(key, dt) end,     -- draws the key: after init, press,
 //!                                       -- release, a layer change, and every
 //!                                       -- `every` seconds
 //!     press = function(key) end,
 //!     release = function(key) end,
+//!     cancel = function(key) end,       -- instead of `release`, when the press
+//!                                       -- is called off (deck lost, lock)
 //! }
 //! ```
 //!
@@ -18,6 +21,9 @@
 //! appearance (`key.text`, `key.icon`, `key.background`…), keeps its data in
 //! `key.state` (kept when the script is edited) and reads `key.params` from the
 //! profile. The `deck` table changes layers and launches programs.
+//!
+//! When its script is reloaded or its parameters change, a key is rebuilt: the
+//! fields the script set are cleared and `init` runs again, `key.state` kept.
 //!
 //! Every call runs under a time budget and the whole VM under a memory limit: a
 //! faulty script marks its key in error, it never blocks the deck.
@@ -28,6 +34,7 @@ mod net;
 mod types;
 
 pub use generate::generate_layer;
+pub use net::Network;
 pub use types::{ButtonType, ParamKind, ParamSpec};
 
 /// Type definitions of the scripting API for luau-lsp (`deckoderd luau-defs`).
@@ -115,13 +122,26 @@ struct NetBudget {
     refuse: usize,
     /// Why requests are refused.
     reason: String,
+    /// Set when only safe requests may start: why the others are refused.
+    read_only: Option<String>,
 }
 
 impl Shared {
     /// Takes a request from the budget: `Ok(None)` if it may start, `Ok(Some(why))`
     /// if it is answered with a refusal.
-    fn reserve_request(&self) -> mlua::Result<Option<String>> {
+    /// `safe`: an HTTP GET or HEAD, which a read-only network still sends.
+    fn reserve_request(&self, safe: bool) -> mlua::Result<Option<String>> {
         let mut b = self.net_budget.borrow_mut();
+        if let (false, Some(why)) = (safe, b.read_only.clone()) {
+            return if b.refuse > 0 {
+                b.refuse -= 1;
+                Ok(Some(why))
+            } else {
+                Err(mlua::Error::RuntimeError(format!(
+                    "{why} : trop de requêtes refusées en attente"
+                )))
+            };
+        }
         if b.start > 0 {
             b.start -= 1;
             Ok(None)
@@ -215,8 +235,6 @@ struct Instance {
     id: u64,
     /// A tick is owed, to draw the key after an event.
     owed: bool,
-    /// `init` ran: false while the script does not load.
-    started: bool,
     /// The key got `press` and not yet `release`.
     held: bool,
 }
@@ -236,12 +254,8 @@ pub struct ScriptHost {
     next_instance: u64,
     /// Keys on the deck's screen; `None` until told, when all count as shown.
     shown: Option<HashSet<(String, Pos)>>,
-    /// Whether presses and releases are only previewed: the deck runs them
-    /// for real, so their network requests are answered here without being
-    /// sent (see [`ScriptHost::set_events_offline`]).
-    events_offline: bool,
-    /// Set while such a press or release runs.
-    in_offline_event: bool,
+    /// Whether requests are sent, or answered here (see [`ScriptHost::set_network`]).
+    network: Network,
     secret_reader: Option<SecretReader>,
     /// Secrets found, by name.
     secrets: HashMap<String, String>,
@@ -283,8 +297,7 @@ impl ScriptHost {
             next_request: 0,
             next_instance: 0,
             shown: None,
-            events_offline: false,
-            in_offline_event: false,
+            network: Network::Online,
             secret_reader: None,
             secrets: HashMap::new(),
             secrets_missing: false,
@@ -459,30 +472,33 @@ impl ScriptHost {
             match self.instances.remove(&k) {
                 Some(mut inst) => {
                     inst.params = b.params.clone();
-                    let mut init = false;
-                    if reloaded.contains(&inst.script) {
-                        // The new code draws the key from its state alone.
-                        inst.errors.clear();
-                        reset_key(&inst.key);
-                        inst.overlay = Appearance::default();
-                        inst.owed = true;
-                        init = !inst.started;
-                    }
-                    if inst.effective != effective {
+                    let reloaded = reloaded.contains(&inst.script);
+                    let new_params = inst.effective != effective;
+                    if new_params {
                         if let Ok(p) = self.lua.to_value(&effective) {
                             let _ = inst.key.raw_set("params", p);
                         }
                         inst.effective = effective;
+                    }
+                    let rebuild = reloaded || new_params;
+                    if rebuild {
+                        // Rebuilt from its state alone by the new code or
+                        // parameters: what the old ones set goes, `init` sets
+                        // its fields again and `tick` draws the key. Answers
+                        // to the old binding's requests are dropped.
                         inst.id = self.new_instance_id();
+                        inst.errors.clear();
+                        reset_key(&inst.key);
+                        inst.overlay = Appearance::default();
                         inst.owed = true;
+                        self.generation += 1;
                     }
                     if set_missing(&mut inst, missing)
                         | set_error(&mut inst, "secrets", secret_error)
                     {
                         self.generation += 1;
                     }
-                    if init {
-                        // Its script did not load until now.
+                    if rebuild {
                         self.call(&mut inst, "init", None);
                     } else {
                         inst.next_tick = self.schedule(&inst, now).0;
@@ -505,7 +521,6 @@ impl ScriptHost {
                         next_tick: None,
                         id: self.new_instance_id(),
                         owed: true,
-                        started: false,
                         held: false,
                     };
                     set_missing(&mut inst, missing);
@@ -563,11 +578,27 @@ impl ScriptHost {
         self.event(layer, pos, "release", visible)
     }
 
-    /// With `true`, requests made by `press` and `release` are not sent: they
-    /// get a failed answer saying the deck sends them. For a preview whose
-    /// presses also go to the daemon, so that a request runs only once.
-    pub fn set_events_offline(&mut self, offline: bool) {
-        self.events_offline = offline;
+    /// Calls off the press of the key at `pos` of `layer`, e.g. because the deck
+    /// went away or the session locked: the key gets `cancel` instead of
+    /// `release`, to forget the press without acting on it. What `cancel`
+    /// asks of the deck is ignored.
+    pub fn cancel(&mut self, layer: &str, pos: Pos, visible: &[String]) -> bool {
+        match self.instances.get_mut(&(layer.to_owned(), pos)) {
+            Some(inst) if inst.held => inst.held = false,
+            _ => return false,
+        }
+        let effects = self.shared.effects.borrow().len();
+        let changed = self.event(layer, pos, "cancel", visible);
+        self.shared.effects.borrow_mut().truncate(effects);
+        changed
+    }
+
+    /// Whether the scripts' requests are sent. Offline, every request, whatever
+    /// asks it (`init`, `tick`, a press, a callback), is answered with a
+    /// failure instead: for a simulation, or a preview of keys that a deck
+    /// runs for real, so that each request is sent only once.
+    pub fn set_network(&mut self, network: Network) {
+        self.network = network;
     }
 
     fn event(&mut self, layer: &str, pos: Pos, name: &str, visible: &[String]) -> bool {
@@ -577,9 +608,7 @@ impl ScriptHost {
         };
         *self.shared.visible.borrow_mut() = visible.to_vec();
         let generation = self.generation;
-        self.in_offline_event = self.events_offline;
         self.call(&mut inst, name, None);
-        self.in_offline_event = false;
         self.instances.insert(k, inst);
         self.generation != generation
     }
@@ -712,6 +741,15 @@ impl ScriptHost {
                 running += 1;
             }
         }
+        if let Network::Offline(why) = &self.network {
+            // Nothing starts; as many as online are answered with the reason.
+            return NetBudget {
+                start: 0,
+                refuse: (net::MAX_PER_KEY + net::MAX_REFUSED).saturating_sub(running + refused),
+                reason: why.clone(),
+                read_only: None,
+            };
+        }
         let mine = net::MAX_PER_KEY.saturating_sub(running);
         let all = net::MAX_IN_FLIGHT.saturating_sub(self.net.in_flight());
         NetBudget {
@@ -725,6 +763,10 @@ impl ScriptHost {
             } else {
                 format!("déjà {} requêtes en cours", net::MAX_IN_FLIGHT)
             },
+            read_only: match &self.network {
+                Network::ReadOnly(why) => Some(why.clone()),
+                _ => None,
+            },
         }
     }
 
@@ -734,16 +776,6 @@ impl ScriptHost {
         for (asked, callback) in asked {
             let id = self.next_request;
             self.next_request += 1;
-            let asked = match asked {
-                Asked::Start(job) if self.in_offline_event => {
-                    const WHY: &str = "aperçu : la requête est envoyée par le deck";
-                    Asked::Refuse(match job {
-                        net::Job::Http { .. } => net::Outcome::http_failed(WHY.into()),
-                        net::Job::Tcp { .. } => net::Outcome::tcp_failed(WHY.into()),
-                    })
-                }
-                other => other,
-            };
             let refused = matches!(asked, Asked::Refuse(_));
             self.waiting.insert(
                 id,
@@ -834,9 +866,6 @@ impl ScriptHost {
             return;
         };
         let module = module.clone();
-        if name == "init" {
-            inst.started = true;
-        }
         let func: Option<Function> = module.raw_get(name).ok().flatten_function();
         let error = func.and_then(|f| {
             self.invoke(inst, |key| match dt {
@@ -1029,25 +1058,43 @@ fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
                     (Value::Nil, Some(f)) => (None, f),
                     _ => return Err(bad("net.http(url, options?, callback) attendu".into())),
                 };
-                let url = url.to_str()?.to_owned();
-                let lower = url.to_ascii_lowercase();
-                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                // Everything is checked on the script's own strings: nothing is
+                // copied out of the VM before the limits apply.
+                let size = url.as_bytes().len();
+                if size > net::MAX_URL {
                     return Err(bad(format!(
-                        "« {url} » : adresse http:// ou https:// attendue"
+                        "adresse trop longue : {size} octets, {} au plus",
+                        net::MAX_URL
                     )));
                 }
-                let mut method = "GET".to_owned();
+                let url = url.to_str()?;
+                let web = |scheme: &str| {
+                    url.get(..scheme.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(scheme))
+                };
+                if !(web("http://") || web("https://")) {
+                    return Err(bad(format!(
+                        "« {} » : adresse http:// ou https:// attendue",
+                        &*url
+                    )));
+                }
+                let mut method = "GET";
                 let mut timeout = net::DEFAULT_TIMEOUT;
+                let mut headers = Vec::new();
+                let mut body = None;
                 if let Some(o) = &options {
-                    if let Some(m) = o.raw_get::<Option<String>>("method")? {
-                        let m = m.to_ascii_uppercase();
-                        if !net::METHODS.contains(&m.as_str()) {
-                            return Err(bad(format!(
-                                "méthode « {m} » : {} attendue",
-                                net::METHODS.join(", ")
-                            )));
-                        }
-                        method = m;
+                    if let Some(m) = o.raw_get::<Option<LuaString>>("method")? {
+                        let m = m.as_bytes();
+                        method = net::METHODS
+                            .into_iter()
+                            .find(|known| known.as_bytes().eq_ignore_ascii_case(&m[..]))
+                            .ok_or_else(|| {
+                                bad(format!(
+                                    "méthode « {} » : {} attendue",
+                                    String::from_utf8_lossy(&m[..m.len().min(16)]),
+                                    net::METHODS.join(", ")
+                                ))
+                            })?;
                     }
                     if let Some(t) = o.raw_get::<Option<f64>>("timeout")? {
                         if t.is_nan() {
@@ -1056,35 +1103,45 @@ fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
                         timeout =
                             Duration::from_secs_f64(t.clamp(0.1, net::MAX_TIMEOUT.as_secs_f64()));
                     }
+                    if let Some(h) = o.raw_get::<Option<Table>>("headers")? {
+                        let mut bytes = 0;
+                        for pair in h.pairs::<LuaString, LuaString>() {
+                            let (k, v) = pair?;
+                            if headers.len() == net::MAX_HEADERS {
+                                return Err(bad(format!("plus de {} en-têtes", net::MAX_HEADERS)));
+                            }
+                            bytes += k.as_bytes().len() + v.as_bytes().len();
+                            if bytes > net::MAX_HEADER_BYTES {
+                                return Err(bad(format!(
+                                    "en-têtes trop longs : plus de {} octets",
+                                    net::MAX_HEADER_BYTES
+                                )));
+                            }
+                            headers.push((k, v));
+                        }
+                    }
+                    if let Some(b) = o.raw_get::<Option<LuaString>>("body")? {
+                        check_sent(&b)?;
+                        body = Some(b);
+                    }
                 }
-                // The limits apply before headers and body are copied.
-                if let Some(why) = s.reserve_request()? {
+                let safe = method == "GET" || method == "HEAD";
+                if let Some(why) = s.reserve_request(safe)? {
                     s.requests
                         .borrow_mut()
                         .push((Asked::Refuse(net::Outcome::http_failed(why)), callback));
                     return Ok(());
                 }
-                let mut headers = Vec::new();
-                let mut body = None;
-                if let Some(o) = options {
-                    if let Some(h) = o.raw_get::<Option<Table>>("headers")? {
-                        for pair in h.pairs::<String, String>() {
-                            if headers.len() == net::MAX_HEADERS {
-                                return Err(bad(format!("plus de {} en-têtes", net::MAX_HEADERS)));
-                            }
-                            headers.push(pair?);
-                        }
-                    }
-                    if let Some(b) = o.raw_get::<Option<LuaString>>("body")? {
-                        body = Some(sent_bytes(&b)?);
-                    }
-                }
+                let headers = headers
+                    .iter()
+                    .map(|(k, v)| Ok((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+                    .collect::<mlua::Result<_>>()?;
                 s.requests.borrow_mut().push((
                     Asked::Start(net::Job::Http {
-                        url,
-                        method,
+                        url: (*url).to_owned(),
+                        method: method.to_owned(),
                         headers,
-                        body,
+                        body: body.map(|b| b.as_bytes().to_vec()),
                         timeout,
                     }),
                     callback,
@@ -1097,13 +1154,22 @@ fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     net_t.raw_set(
         "tcp",
         lua.create_function(
-            move |_, (host, port, data, callback): (String, u16, LuaString, Function)| {
-                let asked = match s.reserve_request()? {
+            move |_, (host, port, data, callback): (LuaString, u16, LuaString, Function)| {
+                let size = host.as_bytes().len();
+                if size > net::MAX_HOST {
+                    return Err(bad(format!(
+                        "nom d'hôte trop long : {size} octets, {} au plus",
+                        net::MAX_HOST
+                    )));
+                }
+                let host = host.to_str()?;
+                check_sent(&data)?;
+                let asked = match s.reserve_request(false)? {
                     Some(why) => Asked::Refuse(net::Outcome::tcp_failed(why)),
                     None => Asked::Start(net::Job::Tcp {
-                        host,
+                        host: (*host).to_owned(),
                         port,
-                        data: sent_bytes(&data)?,
+                        data: data.as_bytes().to_vec(),
                     }),
                 };
                 s.requests.borrow_mut().push((asked, callback));
@@ -1135,17 +1201,16 @@ fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     lua.globals().raw_set("net", net_t)
 }
 
-/// The bytes of a string a script sends, at most [`net::MAX_BODY`].
-fn sent_bytes(s: &LuaString) -> mlua::Result<Vec<u8>> {
-    let bytes = s.as_bytes();
-    if bytes.len() as u64 > net::MAX_BODY {
+/// Checks that a script sends at most [`net::MAX_BODY`] bytes.
+fn check_sent(s: &LuaString) -> mlua::Result<()> {
+    let size = s.as_bytes().len();
+    if size as u64 > net::MAX_BODY {
         return Err(mlua::Error::RuntimeError(format!(
-            "données trop longues : {} octets, {} au plus",
-            bytes.len(),
+            "données trop longues : {size} octets, {} au plus",
             net::MAX_BODY
         )));
     }
-    Ok(bytes.to_vec())
+    Ok(())
 }
 
 /// What a callback receives.
