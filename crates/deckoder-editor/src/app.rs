@@ -15,6 +15,7 @@ use egui::{
 };
 use notify::{RecursiveMode, Watcher};
 
+use crate::code::{self, CodeAction, ScriptUi, Scripts};
 use crate::doc::Document;
 use crate::drop::{Dropped, interpret};
 use crate::live::Live;
@@ -48,6 +49,12 @@ enum Dialog {
     NewGroup {
         name: String,
     },
+    NewScript {
+        name: String,
+        error: Option<String>,
+        /// The button that gets the script.
+        target: Option<(String, Pos)>,
+    },
     Quit,
 }
 
@@ -63,6 +70,7 @@ enum CellAction {
     FillRow(u8, bool),
     Move(Pos, Pos),
     Press(Pos),
+    Release(Pos),
 }
 
 struct Status {
@@ -93,6 +101,11 @@ pub struct EditorApp {
     ignore_fs_until: Instant,
     disk_changed: bool,
     quit_confirmed: bool,
+    scripts: Scripts,
+    /// Name typed for a new script parameter.
+    new_param: String,
+    /// Key held down in test mode.
+    pressed: Option<Pos>,
 }
 
 impl EditorApp {
@@ -135,6 +148,9 @@ impl EditorApp {
             ignore_fs_until: Instant::now(),
             disk_changed: false,
             quit_confirmed: false,
+            scripts: Scripts::default(),
+            new_param: String::new(),
+            pressed: None,
         };
         app.pick_edit_layer();
         if !app.dir.exists() {
@@ -216,12 +232,27 @@ impl EditorApp {
         });
     }
 
+    /// Unsaved changes in the profile or in a script.
+    fn is_dirty(&self) -> bool {
+        self.doc.is_dirty() || self.scripts.is_dirty()
+    }
+
     fn save(&mut self) {
         if self.blocked.is_some() {
             return;
         }
         self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
-        match self.doc.save() {
+        let result = self.doc.save().and_then(|msg| {
+            let n = self.scripts.save(&self.doc.profile)?;
+            Ok(match n {
+                0 => msg,
+                n if msg == "rien à enregistrer" => {
+                    format!("{n} script(s) enregistré(s)")
+                }
+                n => format!("{msg}, {n} script(s)"),
+            })
+        });
+        match result {
             Ok(msg) => {
                 self.disk_changed = false;
                 if self._watcher.is_none() {
@@ -239,6 +270,7 @@ impl EditorApp {
         match open_document(&self.dir) {
             Ok(d) => {
                 self.doc.reload(d.profile);
+                self.scripts.discard_changes(&self.doc.profile);
                 self.blocked = None;
                 self.disk_changed = false;
                 self.pick_edit_layer();
@@ -252,6 +284,7 @@ impl EditorApp {
         match open_document(&dir) {
             Ok(doc) => {
                 self.doc = doc;
+                self.scripts = Scripts::default();
                 self.blocked = None;
                 self.dir = dir;
                 let (tx, rx) = channel();
@@ -282,10 +315,11 @@ impl EditorApp {
         if !changed || Instant::now() < self.ignore_fs_until {
             return;
         }
-        if self.doc.is_dirty() {
+        if self.is_dirty() {
             self.disk_changed = true;
         } else if let Ok(p) = Profile::load(&self.dir) {
             self.doc.reload(p.clone());
+            self.scripts.refresh_from_disk(&p);
             self.engine.reload(p);
             self.blocked = None;
             self.pick_edit_layer();
@@ -311,6 +345,10 @@ impl EditorApp {
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
             self.save();
         }
+        // A text field (the code editor…) keeps Ctrl+Z for itself.
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
         if ctx.input_mut(|i| {
             i.consume_shortcut(&cmd_shift(Key::Z)) || i.consume_shortcut(&cmd(Key::Y))
         }) {
@@ -319,7 +357,7 @@ impl EditorApp {
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
             self.doc.undo();
         }
-        if ctx.egui_wants_keyboard_input() || self.mode != Mode::Edit {
+        if self.mode != Mode::Edit {
             return;
         }
         let Some(pos) = self.selected else { return };
@@ -380,6 +418,12 @@ impl EditorApp {
                         l.buttons.entry(pos).or_default().appearance.icon = Some(icon);
                     });
                     self.info(format!("Icône de la touche {pos} : {}", file.display()));
+                }
+                Ok(Dropped::Script(name)) => {
+                    self.edit_layer_mut("", |l| {
+                        l.buttons.entry(pos).or_default().script = Some(name.clone());
+                    });
+                    self.info(format!("Touche {pos} : script « {name} »"));
                 }
                 Ok(Dropped::Button(b)) => {
                     self.edit_layer_mut("", |l| {
@@ -453,18 +497,23 @@ impl EditorApp {
                 }
             }
             CellAction::Press(p) => self.press(p),
+            CellAction::Release(p) => self.release(p),
         }
     }
 
+    /// Presses a key. With deckoderd running the press goes to it; the preview
+    /// runs it too, so that scripted keys show the same state.
     fn press(&mut self, pos: Pos) {
+        self.sync_engine();
+        self.engine.press(pos);
         if self.live.is_connected() {
+            self.recorder.launched.lock().unwrap().clear();
+            self.recorder.opened.lock().unwrap().clear();
             if self.live.send(&Request::Press { pos }) {
                 self.info(format!("Touche {pos} appuyée sur le deck"));
             }
             return;
         }
-        self.sync_engine();
-        self.engine.press(pos);
         let launched: Vec<String> = self
             .recorder
             .launched
@@ -478,6 +527,14 @@ impl EditorApp {
             self.info(format!("Simulation : lancerait « {p} »"));
         } else if let Some(t) = opened.first() {
             self.info(format!("Simulation : ouvrirait {t}"));
+        }
+    }
+
+    fn release(&mut self, pos: Pos) {
+        self.sync_engine();
+        self.engine.release(pos);
+        if self.live.is_connected() {
+            self.live.send(&Request::Release { pos });
         }
     }
 
@@ -583,7 +640,7 @@ impl EditorApp {
                 }
             }
             ui.separator();
-            if self.doc.is_dirty() {
+            if self.is_dirty() {
                 ui.label(RichText::new("● non enregistré").color(SELECTED));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -624,6 +681,28 @@ impl EditorApp {
                             .color(SELECTED),
                     )
                     .on_hover_text(warnings.join("\n"));
+                }
+                let errors = self.engine.script_errors();
+                if let Some(first) = errors.first() {
+                    ui.separator();
+                    let text: Vec<String> = errors
+                        .iter()
+                        .map(|e| match &e.key {
+                            Some((l, p)) => format!("{l} {p} : {}", e.message),
+                            None => e.message.clone(),
+                        })
+                        .collect();
+                    if ui
+                        .link(
+                            RichText::new(format!("{} erreur(s) de script", errors.len()))
+                                .color(Color32::from_rgb(240, 90, 90)),
+                        )
+                        .on_hover_text(text.join("\n"))
+                        .clicked()
+                    {
+                        let name = first.script.clone();
+                        self.scripts.open(&self.doc.profile, &name);
+                    }
                 }
             });
         });
@@ -833,6 +912,19 @@ impl EditorApp {
         };
 
         let mut b = button.clone();
+        let mut script_names = self.doc.profile.script_names();
+        script_names.extend(self.scripts.names().cloned());
+        script_names.sort();
+        script_names.dedup();
+        let all_errors = self.engine.script_errors();
+        let errors: Vec<&deckoder_engine::ScriptError> = all_errors
+            .iter()
+            .filter(|e| {
+                Some(&e.script) == button.script.as_ref()
+                    && e.key.as_ref().is_none_or(|k| *k == (layer.clone(), pos))
+            })
+            .collect();
+        let mut script_ui = ScriptUi::None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::CollapsingHeader::new("Apparence")
                 .default_open(true)
@@ -849,6 +941,17 @@ impl EditorApp {
                 .show(ui, |ui| {
                     widgets::active_editor(ui, &mut b, &cx);
                 });
+            egui::CollapsingHeader::new("Script")
+                .default_open(b.script.is_some())
+                .show(ui, |ui| {
+                    script_ui = code::script_section(
+                        ui,
+                        &mut b,
+                        &script_names,
+                        &errors,
+                        &mut self.new_param,
+                    );
+                });
             ui.add_space(8.0);
             if ui.button("Supprimer le bouton").clicked() {
                 self.apply(CellAction::Delete(pos));
@@ -861,6 +964,17 @@ impl EditorApp {
         }
         if let Some(e) = status {
             self.error(e);
+        }
+        match script_ui {
+            ScriptUi::None => {}
+            ScriptUi::Open(name) => self.scripts.open(&self.doc.profile, &name),
+            ScriptUi::New => {
+                self.dialog = Some(Dialog::NewScript {
+                    name: String::new(),
+                    error: None,
+                    target: Some((layer, pos)),
+                })
+            }
         }
     }
 
@@ -966,6 +1080,16 @@ impl EditorApp {
                     );
                 }
             }
+            if edit
+                && edited_layer
+                    .as_ref()
+                    .and_then(|l| l.buttons.get(&pos))
+                    .is_some_and(|b| b.script.is_some())
+            {
+                // A dot in the rounded corner, clear of the key's text.
+                let c = pos2(rect.min.x + key * 0.07, rect.min.y + key * 0.07);
+                painter.circle_filled(c, (key * 0.045).max(3.0), ACCENT);
+            }
             if edit && self.selected == Some(pos) {
                 painter.rect_stroke(
                     rect.expand(3.0),
@@ -1037,7 +1161,9 @@ impl EditorApp {
                         actions.push(CellAction::FillRow(pos.row, false));
                     }
                 });
-            } else if resp.clicked() {
+            } else if resp.is_pointer_button_down_on() && self.pressed.is_none() {
+                // Down and up are separate, as on the deck: scripts get both.
+                self.pressed = Some(pos);
                 actions.push(CellAction::Press(pos));
             }
         }
@@ -1087,6 +1213,21 @@ impl EditorApp {
                 }
                 self.drag_from = None;
             }
+        }
+
+        if let Some(p) = self.pressed
+            && !ui.input(|i| i.pointer.any_down())
+        {
+            self.pressed = None;
+            actions.push(CellAction::Release(p));
+        }
+        if let Some(p) = self.pressed {
+            painter.rect_stroke(
+                cell_rect(p),
+                key * 0.18,
+                Stroke::new(3.0, Color32::WHITE),
+                StrokeKind::Inside,
+            );
         }
 
         for a in actions {
@@ -1185,6 +1326,48 @@ impl EditorApp {
                         }
                     });
                 }
+                Dialog::NewScript {
+                    name,
+                    error,
+                    target,
+                } => {
+                    ui.heading("Nouveau script");
+                    ui.text_edit_singleline(name).request_focus();
+                    ui.label(
+                        RichText::new(format!(
+                            "Créé dans {}/<nom>.{} à l'enregistrement",
+                            deckoder_model::SCRIPTS_DIR,
+                            deckoder_model::SCRIPT_EXT
+                        ))
+                        .weak(),
+                    );
+                    if let Some(e) = error {
+                        ui.colored_label(Color32::from_rgb(240, 90, 90), e.as_str());
+                    }
+                    ui.horizontal(|ui| {
+                        let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                        if ui.button("Créer").clicked() || enter {
+                            let n = name.trim().to_owned();
+                            match self.scripts.create(&self.doc.profile, &n) {
+                                Ok(()) => {
+                                    if let Some((layer, pos)) = target.clone() {
+                                        self.edit("", |p| {
+                                            if let Some(l) = p.layers.get_mut(&layer) {
+                                                l.buttons.entry(pos).or_default().script =
+                                                    Some(n.clone());
+                                            }
+                                        });
+                                    }
+                                    keep = false;
+                                }
+                                Err(e) => *error = Some(e),
+                            }
+                        }
+                        if ui.button("Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                }
                 Dialog::NewGroup { name } => {
                     ui.heading("Nouveau groupe exclusif");
                     ui.text_edit_singleline(name).request_focus();
@@ -1213,7 +1396,7 @@ impl EditorApp {
                     ui.horizontal(|ui| {
                         if ui.button("Enregistrer et quitter").clicked() {
                             self.save();
-                            if !self.doc.is_dirty() {
+                            if !self.is_dirty() {
                                 self.quit_confirmed = true;
                                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                             }
@@ -1266,7 +1449,7 @@ impl eframe::App for EditorApp {
         self.poll_files();
         self.poll_live();
         if ctx.input(|i| i.viewport().close_requested())
-            && self.doc.is_dirty()
+            && self.is_dirty()
             && self.blocked.is_none()
             && !self.quit_confirmed
         {
@@ -1311,6 +1494,22 @@ impl eframe::App for EditorApp {
             });
         }
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui));
+        if self.scripts.open.is_some() {
+            let errors = self.engine.script_errors();
+            let log = self.engine.script_log();
+            let action = egui::Panel::bottom("code")
+                .resizable(true)
+                .default_size(340.0)
+                .show(ui, |ui| {
+                    code::code_panel(ui, &mut self.scripts, &errors, &log)
+                })
+                .inner;
+            match action {
+                CodeAction::None => {}
+                CodeAction::Save => self.save(),
+                CodeAction::Close => self.scripts.open = None,
+            }
+        }
         egui::Panel::left("layers")
             .resizable(true)
             .default_size(230.0)
@@ -1321,6 +1520,7 @@ impl eframe::App for EditorApp {
             .resizable(true)
             .default_size(360.0)
             .show(ui, |ui| self.inspector(ui));
+        self.run_scripts(&ctx);
         self.refresh_textures(&ctx);
         let hovered = egui::CentralPanel::default_margins()
             .show(ui, |ui| self.grid_ui(ui))
@@ -1328,8 +1528,21 @@ impl eframe::App for EditorApp {
         self.dropped_files(&ctx, hovered);
         self.dialogs(&ctx);
         self.refresh_textures(&ctx);
-        if self.drag_from.is_some() {
+        if self.drag_from.is_some() || self.pressed.is_some() {
             ctx.request_repaint();
+        }
+    }
+}
+
+impl EditorApp {
+    /// Runs the scripts in the preview: unsaved text first, then due ticks.
+    fn run_scripts(&mut self, ctx: &egui::Context) {
+        self.sync_engine();
+        self.engine.set_script_sources(self.scripts.sources());
+        let now = Instant::now();
+        self.engine.tick(now);
+        if let Some(next) = self.engine.next_tick() {
+            ctx.request_repaint_after(next.saturating_duration_since(now));
         }
     }
 }
@@ -1364,7 +1577,13 @@ fn watch(
 
 #[cfg(feature = "screenshot")]
 impl EditorApp {
-    pub fn select_for_screenshot(&mut self, layer: Option<String>, pos: Option<Pos>, test: bool) {
+    pub fn select_for_screenshot(
+        &mut self,
+        layer: Option<String>,
+        pos: Option<Pos>,
+        test: bool,
+        code: Option<String>,
+    ) {
         if let Some(l) = layer {
             self.edit_layer = Some(l);
             self.show_edit_layer();
@@ -1372,6 +1591,9 @@ impl EditorApp {
         self.selected = pos;
         if test {
             self.mode = Mode::Test;
+        }
+        if let Some(name) = code {
+            self.scripts.open(&self.doc.profile, &name);
         }
     }
 }

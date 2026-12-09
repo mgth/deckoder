@@ -23,6 +23,8 @@ use notify::{EventKind, RecursiveMode, Watcher};
 /// Time the profile must stay unchanged before it is reloaded: an editor saving a
 /// file often writes it in several steps.
 const RELOAD_DELAY: Duration = Duration::from_millis(250);
+/// Longest wait of the main loop.
+const POLL: Duration = Duration::from_millis(50);
 
 #[derive(Parser)]
 #[command(version, about = "Pilote un Stream Deck à partir d'un profil Deckoder")]
@@ -121,6 +123,20 @@ fn load(dir: &PathBuf) -> Result<Profile> {
 
 fn check(dir: PathBuf) -> Result<()> {
     let profile = load(&dir)?;
+    let engine = Engine::new(
+        profile.clone(),
+        Grid::XL,
+        Box::new(RecordingPlatform::default()),
+    );
+    let script_errors = engine.script_errors();
+    for e in &script_errors {
+        match &e.key {
+            Some((layer, pos)) => {
+                tracing::warn!("calque « {layer} », touche {pos} : {}", e.message)
+            }
+            None => tracing::warn!("{}", e.message),
+        }
+    }
     println!(
         "Profil {} : {} calques",
         dir.display(),
@@ -134,11 +150,11 @@ fn check(dir: PathBuf) -> Result<()> {
         };
         println!("  {} : {} touches{start}", layer.name, layer.buttons.len());
     }
-    let warnings = profile.warnings();
-    if warnings.is_empty() {
+    let problems = profile.warnings().len() + script_errors.len();
+    if problems == 0 {
         println!("Aucun problème.");
     } else {
-        println!("{} problème(s), détaillés ci-dessus.", warnings.len());
+        println!("{problems} problème(s), détaillés ci-dessus.");
     }
     Ok(())
 }
@@ -146,8 +162,11 @@ fn check(dir: PathBuf) -> Result<()> {
 fn snapshot(dir: PathBuf, output: PathBuf, presses: &[Pos], grid: Grid) -> Result<()> {
     let profile = load(&dir)?;
     let mut engine = Engine::new(profile, grid, Box::new(RecordingPlatform::default()));
+    engine.tick(Instant::now());
     for &pos in presses {
         engine.press(pos);
+        engine.release(pos);
+        engine.tick(Instant::now());
     }
     engine
         .snapshot()
@@ -208,7 +227,12 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let mut last_stack = stack_notice(&engine);
     let mut reload_at: Option<Instant> = None;
     loop {
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        // Wake up for the next script tick, and at least every 50 ms for the
+        // file watcher.
+        let wait = engine.next_tick().map_or(POLL, |t| {
+            t.saturating_duration_since(Instant::now()).min(POLL)
+        });
+        match rx.recv_timeout(wait) {
             Ok(Event::Device(DeviceEvent::Connected(info))) => {
                 engine.set_grid(Grid {
                     rows: info.rows,
@@ -229,13 +253,14 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.broadcast(&device_notice);
             }
             Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
-            Ok(Event::Device(DeviceEvent::KeyUp(_))) => {}
+            Ok(Event::Device(DeviceEvent::KeyUp(i))) => engine.key_up(i as usize),
             Ok(Event::Ipc(ServerEvent::Connected(id))) => {
                 server.send_to(id, &device_notice);
                 server.send_to(id, &last_stack);
             }
             Ok(Event::Ipc(ServerEvent::Request(_, req))) => match req {
                 Request::Press { pos } => engine.press(pos),
+                Request::Release { pos } => engine.release(pos),
                 Request::Layer { op, layer } => engine.layer_op(op, &layer),
             },
             Err(RecvTimeoutError::Timeout) => {}
@@ -257,11 +282,13 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                         let _ = commands.send(DeviceCommand::SetBrightness(brightness));
                     }
                     engine.reload(profile);
-                    tracing::info!("profil rechargé");
-                    Notice::Profile {
-                        ok: true,
-                        message: "profil rechargé".into(),
-                    }
+                    let errors = engine.script_errors().len();
+                    let message = match errors {
+                        0 => "profil rechargé".to_string(),
+                        n => format!("profil rechargé ; {n} erreur(s) de script"),
+                    };
+                    tracing::info!("{message}");
+                    Notice::Profile { ok: true, message }
                 }
                 Err(e) => {
                     tracing::error!("profil non rechargé, l'ancien reste actif :\n{e}");
@@ -274,6 +301,7 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
             server.broadcast(&notice);
         }
 
+        engine.tick(Instant::now());
         let stack = stack_notice(&engine);
         if stack != last_stack {
             server.broadcast(&stack);

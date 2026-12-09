@@ -1,6 +1,6 @@
 //! `DECKODER_SCREENSHOT=file.png`: captures the window once the layout settled, then
 //! quits. `DECKODER_LAYER`, `DECKODER_SELECT` (`row,col`) and `DECKODER_TEST=1` set
-//! the state shown first; `DECKODER_FRAME` the frame captured (5 by default).
+//! the state shown first, `DECKODER_CODE` the script open in the code panel; `DECKODER_FRAME` the frame captured (5 by default).
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -22,7 +22,8 @@ pub fn step(app: &mut EditorApp, ctx: &egui::Context) {
             .ok()
             .and_then(|s| s.parse().ok());
         let test = std::env::var_os("DECKODER_TEST").is_some();
-        app.select_for_screenshot(layer, pos, test);
+        let code = std::env::var("DECKODER_CODE").ok();
+        app.select_for_screenshot(layer, pos, test, code);
     }
     if n < at {
         ctx.request_repaint();

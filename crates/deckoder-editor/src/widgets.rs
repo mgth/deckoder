@@ -464,7 +464,7 @@ mod tests {
                 mode: LaunchMode::Single,
                 working_dir: None,
             }),
-            active: None,
+            ..Default::default()
         };
         let mut settings = DeckSettings::default();
         let ctx = egui::Context::default();

@@ -16,6 +16,9 @@ use crate::{Appearance, Layer};
 
 pub const DECK_FILE: &str = "deck.toml";
 pub const LAYERS_DIR: &str = "layers";
+pub const SCRIPTS_DIR: &str = "scripts";
+/// Extension of script files.
+pub const SCRIPT_EXT: &str = "luau";
 
 /// Contents of `deck.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -176,10 +179,34 @@ impl Profile {
         }
     }
 
-    /// Problems that do not prevent using the profile: references to layers that do
-    /// not exist.
+    /// Path of the script named `name`.
+    pub fn script_path(&self, name: &str) -> PathBuf {
+        self.dir
+            .join(SCRIPTS_DIR)
+            .join(format!("{name}.{SCRIPT_EXT}"))
+    }
+
+    /// Names of the scripts in `scripts/`, sorted.
+    pub fn script_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.dir.join(SCRIPTS_DIR))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension()? == SCRIPT_EXT)
+                    .then(|| p.file_stem()?.to_str().map(str::to_owned))?
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Problems that do not prevent using the profile: references to layers or
+    /// scripts that do not exist.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        let mut missing = Vec::new();
         let mut check = |name: &str, context: String| {
             if !self.layers.contains_key(name) {
                 out.push(format!("{context} : le calque « {name} » n'existe pas"));
@@ -204,8 +231,16 @@ impl Profile {
                 if let Some(active) = &button.active {
                     check(&active.when, context.clone());
                 }
+                if let Some(script) = &button.script
+                    && !self.script_path(script).is_file()
+                {
+                    missing.push(format!(
+                        "{context} : le script {SCRIPTS_DIR}/{script}.{SCRIPT_EXT} n'existe pas"
+                    ));
+                }
             }
         }
+        out.extend(missing);
         out
     }
 

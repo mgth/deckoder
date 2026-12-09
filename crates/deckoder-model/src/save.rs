@@ -13,7 +13,7 @@ use crate::{DECK_FILE, DeckSettings, LAYERS_DIR, Layer, Profile};
 /// Tables merged entry by entry instead of being replaced as a whole.
 const MERGED_TABLES: [&str; 4] = ["buttons", "groups", "style", "render"];
 /// Button fields written as inline tables (`action = { type = … }`).
-const INLINE_FIELDS: [&str; 2] = ["action", "active"];
+const INLINE_FIELDS: [&str; 3] = ["action", "active", "params"];
 
 /// TOML text of `layer`, merged into `original` (the current file) if given.
 pub fn layer_to_toml(layer: &Layer, original: Option<&str>) -> String {
@@ -203,6 +203,26 @@ text = "Old"
     }
 
     #[test]
+    fn script_params_are_written_inline() {
+        let mut l = Layer::default();
+        let mut b = Button {
+            script: Some("compteur".into()),
+            ..Default::default()
+        };
+        b.params.insert("pas".into(), toml::Value::Integer(5));
+        b.params
+            .insert("titre".into(), toml::Value::String("Tasses".into()));
+        l.buttons.insert(Pos::new(0, 0), b);
+        let text = layer_to_toml(&l, None);
+        assert!(
+            text.contains(r#"params = { pas = 5, titre = "Tasses" }"#),
+            "{text}"
+        );
+        let back: Layer = toml::from_str(&text).unwrap();
+        assert_eq!(back.buttons, l.buttons);
+    }
+
+    #[test]
     fn edits_keep_comments_of_untouched_entries() {
         let mut l = layer(ORIGINAL);
         l.buttons.remove(&Pos::new(1, 1));
@@ -217,7 +237,7 @@ text = "Old"
                     op: LayerOp::Show,
                     layer: "Dev".into(),
                 }),
-                active: None,
+                ..Default::default()
             },
         );
         let out = layer_to_toml(&l, Some(ORIGINAL));

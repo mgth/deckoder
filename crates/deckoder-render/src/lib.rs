@@ -66,6 +66,18 @@ impl Renderer {
 
     /// Draws a key `size` pixels wide. Relative icon paths start at `base_dir`.
     pub fn render(&mut self, a: &Appearance, base_dir: &Path, size: u32) -> Rendered {
+        self.render_marked(a, base_dir, size, false)
+    }
+
+    /// Like [`Renderer::render`]; `marked` adds the red error mark, e.g. for a key
+    /// whose script failed.
+    pub fn render_marked(
+        &mut self,
+        a: &Appearance,
+        base_dir: &Path,
+        size: u32,
+        marked: bool,
+    ) -> Rendered {
         let mut warnings = Vec::new();
         let s = (size.max(1) * SUPERSAMPLE) as f32;
         let mut pix = Pixmap::new(s as u32, s as u32).expect("non-zero key size");
@@ -110,6 +122,9 @@ impl Renderer {
             }
         }
 
+        if marked {
+            draw_error_mark(&mut pix, s);
+        }
         if self.options.corner_radius > 0.0 {
             round_corners(&mut pix, self.options.corner_radius * s);
         }

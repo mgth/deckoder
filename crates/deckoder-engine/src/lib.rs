@@ -9,10 +9,16 @@ use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
+use std::time::Instant;
 
-use deckoder_model::{Action, Appearance, Cell, LayerOp, LayerStack, Pos, Profile};
+use deckoder_model::{
+    Action, Appearance, Cell, LayerOp, LayerStack, Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR,
+    valid_layer_name,
+};
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
+pub use deckoder_script::ScriptError;
+use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
 
 /// Size of the deck being driven.
@@ -48,13 +54,18 @@ pub struct Engine {
     shown: Vec<Option<u64>>,
     /// Program → icon name, found in desktop entries once per program.
     program_icons: RefCell<HashMap<String, Option<String>>>,
+    scripts: ScriptHost,
+    /// Script sources used instead of the files, e.g. an editor's unsaved text.
+    script_sources: HashMap<String, String>,
+    /// Visible layers at the last tick: scripts redraw when they change.
+    ticked_visible: Vec<String>,
 }
 
 impl Engine {
     pub fn new(profile: Profile, grid: Grid, platform: Box<dyn Platform>) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
-        Self {
+        let mut engine = Self {
             profile,
             stack,
             renderer,
@@ -63,7 +74,12 @@ impl Engine {
             cache: HashMap::new(),
             shown: vec![None; grid.key_count()],
             program_icons: RefCell::default(),
-        }
+            scripts: ScriptHost::new(),
+            script_sources: HashMap::new(),
+            ticked_visible: Vec::new(),
+        };
+        engine.sync_scripts();
+        engine
     }
 
     pub fn profile(&self) -> &Profile {
@@ -101,6 +117,7 @@ impl Engine {
         self.profile = profile;
         self.cache.clear();
         self.program_icons.borrow_mut().clear();
+        self.sync_scripts();
         self.invalidate();
     }
 
@@ -113,6 +130,88 @@ impl Engine {
         }
         self.stack.sync_with(&profile);
         self.profile = profile;
+        self.sync_scripts();
+    }
+
+    /// Uses `sources` instead of the script files of the same name (an editor's
+    /// unsaved text); the other scripts are read from the profile.
+    pub fn set_script_sources(&mut self, sources: HashMap<String, String>) {
+        if sources != self.script_sources {
+            self.script_sources = sources;
+            self.sync_scripts();
+        }
+    }
+
+    /// Loads the scripts the buttons use, reloading those whose source changed.
+    pub fn sync_scripts(&mut self) {
+        let bindings: Vec<Binding> = self
+            .profile
+            .layers
+            .values()
+            .flat_map(|l| {
+                l.buttons.iter().filter_map(|(pos, b)| {
+                    Some(Binding {
+                        layer: l.name.clone(),
+                        pos: *pos,
+                        script: b.script.clone()?,
+                        params: b.params.clone(),
+                    })
+                })
+            })
+            .collect();
+        let (profile, sources) = (&self.profile, &self.script_sources);
+        let read = |name: &str| -> Result<String, String> {
+            if !valid_layer_name(name) {
+                return Err(format!("nom de script invalide : « {name} »"));
+            }
+            if let Some(s) = sources.get(name) {
+                return Ok(s.clone());
+            }
+            std::fs::read_to_string(profile.script_path(name))
+                .map_err(|e| format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT} : {e}"))
+        };
+        let visible = self.stack.visible();
+        self.scripts.sync(&bindings, &read, &visible);
+        self.apply_script_effects();
+    }
+
+    /// Runs the script ticks that are due. Returns whether a key may have changed.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let visible = self.stack.visible();
+        if visible != self.ticked_visible {
+            self.scripts.tick_all_soon(now);
+            self.ticked_visible = visible.clone();
+        }
+        let changed = self.scripts.tick(now, &visible);
+        self.apply_script_effects() || changed
+    }
+
+    /// When [`Engine::tick`] has work to do next.
+    pub fn next_tick(&self) -> Option<Instant> {
+        self.scripts.next_deadline()
+    }
+
+    /// Current script problems.
+    pub fn script_errors(&self) -> Vec<ScriptError> {
+        self.scripts.errors()
+    }
+
+    /// Recent `print` output of the scripts.
+    pub fn script_log(&self) -> Vec<String> {
+        self.scripts.log()
+    }
+
+    pub fn clear_script_log(&self) {
+        self.scripts.clear_log();
+    }
+
+    /// Runs the actions scripts asked for; true if there were any.
+    fn apply_script_effects(&mut self) -> bool {
+        let effects = self.scripts.take_effects();
+        for a in &effects {
+            self.run(a);
+        }
+        !effects.is_empty()
     }
 
     pub fn stack_mut(&mut self) -> &mut LayerStack {
@@ -139,8 +238,8 @@ impl Engine {
 
     /// Renders an appearance outside the deck, e.g. for an editor's palette.
     pub fn render(&mut self, appearance: &Appearance) -> RgbaImage {
-        let hash = self.hash(&Some(appearance.clone()));
-        self.image_for(hash, Some(appearance)).clone()
+        let hash = self.hash(&Some(appearance.clone()), false);
+        self.image_for(hash, Some(appearance), false).clone()
     }
 
     /// A key went down, by device index.
@@ -150,17 +249,54 @@ impl Engine {
         }
     }
 
-    /// Runs the action of the key shown at `pos`.
+    /// A key went up, by device index.
+    pub fn key_up(&mut self, index: usize) {
+        if index < self.grid.key_count() {
+            self.release(Pos::from_index(index, self.grid.cols));
+        }
+    }
+
+    /// Runs the action of the key shown at `pos`, then its script's `press`.
     pub fn press(&mut self, pos: Pos) {
-        let action = match self.stack.resolve(&self.profile, pos) {
+        let (action, script_layer) = match self.stack.resolve(&self.profile, pos) {
             Cell::Button { button, layer } => {
                 tracing::debug!("touche {pos} → calque « {} »", layer.name);
-                button.action.clone()
+                (
+                    button.action.clone(),
+                    button.script.as_ref().map(|_| layer.name.clone()),
+                )
             }
-            _ => None,
+            _ => (None, None),
         };
         if let Some(action) = action {
             self.run(&action);
+        }
+        if let Some(layer) = script_layer {
+            let visible = self.stack.visible();
+            self.scripts.press(&layer, pos, &visible);
+            self.apply_script_effects();
+        }
+    }
+
+    /// Calls the `release` of the script of the key shown at `pos`.
+    pub fn release(&mut self, pos: Pos) {
+        if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
+            && button.script.is_some()
+        {
+            let layer = layer.name.clone();
+            let visible = self.stack.visible();
+            self.scripts.release(&layer, pos, &visible);
+            self.apply_script_effects();
+        }
+    }
+
+    /// The script problem of the key shown at `pos`.
+    pub fn script_error(&self, pos: Pos) -> Option<&str> {
+        match self.stack.resolve(&self.profile, pos) {
+            Cell::Button { button, layer } if button.script.is_some() => {
+                self.scripts.error(&layer.name, pos)
+            }
+            _ => None,
         }
     }
 
@@ -201,6 +337,12 @@ impl Engine {
     /// without an icon shows its program's icon, a URL a browser icon.
     pub fn appearance(&self, pos: Pos) -> Option<Appearance> {
         let mut a = self.stack.appearance(&self.profile, pos)?;
+        if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
+            && button.script.is_some()
+            && let Some(over) = self.scripts.overlay(&layer.name, pos)
+        {
+            a = a.overlay(over);
+        }
         if a.icon.is_none()
             && let Cell::Button { button, .. } = self.stack.resolve(&self.profile, pos)
         {
@@ -234,8 +376,9 @@ impl Engine {
     /// Image of the key at `pos`; transparent where nothing covers it.
     pub fn key_image(&mut self, pos: Pos) -> RgbaImage {
         let appearance = self.appearance(pos);
-        let hash = self.hash(&appearance);
-        self.image_for(hash, appearance.as_ref()).clone()
+        let marked = self.script_error(pos).is_some();
+        let hash = self.hash(&appearance, marked);
+        self.image_for(hash, appearance.as_ref(), marked).clone()
     }
 
     /// Keys whose image changed since the last call, by device index.
@@ -244,10 +387,11 @@ impl Engine {
         for i in 0..self.grid.key_count() {
             let pos = Pos::from_index(i, self.grid.cols);
             let appearance = self.appearance(pos);
-            let hash = self.hash(&appearance);
+            let marked = self.script_error(pos).is_some();
+            let hash = self.hash(&appearance, marked);
             if self.shown[i] != Some(hash) {
                 self.shown[i] = Some(hash);
-                out.push((i, self.image_for(hash, appearance.as_ref()).clone()));
+                out.push((i, self.image_for(hash, appearance.as_ref(), marked).clone()));
             }
         }
         out
@@ -276,20 +420,21 @@ impl Engine {
         panel
     }
 
-    fn hash(&self, a: &Option<Appearance>) -> u64 {
+    fn hash(&self, a: &Option<Appearance>, marked: bool) -> u64 {
         let mut h = DefaultHasher::new();
         a.hash(&mut h);
+        marked.hash(&mut h);
         self.grid.key_size.hash(&mut h);
         h.finish()
     }
 
-    fn image_for(&mut self, hash: u64, a: Option<&Appearance>) -> &RgbaImage {
+    fn image_for(&mut self, hash: u64, a: Option<&Appearance>, marked: bool) -> &RgbaImage {
         let size = self.grid.key_size;
         let (renderer, dir) = (&mut self.renderer, &self.profile.dir);
         self.cache.entry(hash).or_insert_with(|| match a {
             None => RgbaImage::new(size, size),
             Some(a) => {
-                let r = renderer.render(a, dir, size);
+                let r = renderer.render_marked(a, dir, size, marked);
                 for w in r.warnings {
                     tracing::warn!("{w}");
                 }
@@ -446,6 +591,66 @@ mod tests {
         e.reload(profile());
         assert!(e.stack().is_visible("Dev"));
         assert_eq!(e.updates().len(), 32);
+    }
+
+    #[test]
+    fn scripted_key_draws_reacts_and_reports_errors() {
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            Button {
+                script: Some("bascule".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let grid = Grid {
+            rows: 4,
+            cols: 8,
+            key_size: 24,
+        };
+        let mut e = Engine::new(p, grid, Box::new(Shared(rec)));
+        let key: Pos = "1,2".parse().unwrap();
+        assert!(
+            e.script_errors()[0]
+                .message
+                .contains("scripts/bascule.luau")
+        );
+        assert!(e.script_error(key).is_some());
+
+        e.set_script_sources(HashMap::from([(
+            "bascule".to_string(),
+            r#"return {
+                tick = function(key)
+                    key.text = if deck.visible("Dev") then "Dev" else "—"
+                end,
+                press = function(key) deck.toggle("Dev"); key.text = "…" end,
+            }"#
+            .to_string(),
+        )]));
+        assert!(e.script_errors().is_empty());
+        e.updates();
+        e.tick(Instant::now());
+        assert_eq!(e.appearance(key).unwrap().text.as_deref(), Some("—"));
+        assert_eq!(e.updates().len(), 1, "only the scripted key changed");
+
+        e.press(key);
+        assert!(e.stack().is_visible("Dev"), "deck.toggle ran");
+        e.tick(Instant::now());
+        assert_eq!(e.appearance(key).unwrap().text.as_deref(), Some("Dev"));
+        // Another key hides Dev: the script redraws.
+        e.press("4,2".parse().unwrap());
+        e.tick(Instant::now());
+        assert_eq!(e.appearance(key).unwrap().text.as_deref(), Some("—"));
+
+        e.set_script_sources(HashMap::from([(
+            "bascule".to_string(),
+            "return { tick = function(key) error('cassé') end }".to_string(),
+        )]));
+        e.updates();
+        e.tick(Instant::now());
+        assert!(e.script_error(key).unwrap().contains("cassé"));
+        assert_eq!(e.updates().len(), 1, "the error mark redraws the key");
     }
 
     #[test]

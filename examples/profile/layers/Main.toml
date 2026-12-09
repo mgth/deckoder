@@ -10,10 +10,21 @@ action = { type = "launch", program = "dolphin", mode = "single" }
 [buttons."1,4"]
 action = { type = "launch", program = "firefox", mode = "toggle" }
 
+[buttons."1,5"]
+script = "compteur"
+params = { titre = "Cafés" }
+
 [buttons."1,6"]
 icon = "weather-few-clouds"
 text = "Météo"
 action = { type = "open", target = "https://meteofrance.com/previsions-meteo-france/neuville/63160" }
+
+# Touches animées par un script Luau (dossier scripts/).
+[buttons."1,7"]
+script = "chrono"
+
+[buttons."1,8"]
+script = "horloge"
 
 [buttons."3,2"]
 icon = "internet-web-browser"

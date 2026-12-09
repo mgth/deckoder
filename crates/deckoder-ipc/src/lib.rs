@@ -25,6 +25,8 @@ use serde::{Deserialize, Serialize};
 pub enum Request {
     /// Press the key at `pos`, as if on the device: its action runs in the daemon.
     Press { pos: Pos },
+    /// Release the key at `pos` (scripts get `release`).
+    Release { pos: Pos },
     /// Change a layer's visibility on the device.
     Layer { op: LayerOp, layer: String },
 }

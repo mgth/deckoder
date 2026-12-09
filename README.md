@@ -4,9 +4,8 @@ Pilote un Stream Deck sans le logiciel d'Elgato, à partir de profils en TOML
 organisés en calques. Successeur en Rust d'Automation (C#).
 
 Un démon (`deckoderd`) possède le deck. Un éditeur egui (`deckoder`) modifie
-les profils et peut piloter le démon. Les comportements écrits en Luau
-viendront à l'étape 3. Déjà là : modèle, compositeur de calques, rendu, accès
-au device, démon avec rechargement à chaud, éditeur et liaison éditeur–démon.
+les profils et peut piloter le démon. Les touches peuvent être animées par des
+scripts Luau, modifiés en direct dans l'éditeur.
 
 ## Démarrer
 
@@ -37,7 +36,11 @@ dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
   déposer une image en fait l'icône (copiée dans `icons/`).
 - **Inspecteur** (à droite) : apparence, action et mise en avant du bouton
   choisi, ou les réglages du deck quand rien n'est sélectionné.
-- **Test** : un clic appuie sur la touche. Si `deckoderd` tourne, l'appui passe
+- **Code** : « Modifier le code » ouvre le script de la touche en bas de la
+  fenêtre. L'aperçu exécute le texte pendant la frappe ; les erreurs sont
+  surlignées et la touche fautive porte un triangle rouge. `print` écrit dans
+  la console du panneau.
+- **Test** : un clic appuie sur la touche (appui et relâchement séparés). Si `deckoderd` tourne, l'appui passe
   par lui et agit vraiment ; sinon l'éditeur simule (les calques changent, rien
   n'est lancé).
 
@@ -52,11 +55,65 @@ l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
 `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock` (JSON, une ligne par message,
 accessible au seul utilisateur).
 
+## Scripts
+
+Un script est un fichier `scripts/<nom>.luau` du profil ; un bouton l'utilise
+avec `script = "<nom>"` et lui passe des `params`. Le script renvoie une table
+de fonctions qui reçoivent la touche, `key` :
+
+```lua
+-- scripts/compteur.luau
+return {
+    every = 1,                      -- secondes entre deux tick (facultatif)
+    init = function(key) key.state.n = key.state.n or 0 end,
+    press = function(key) key.state.n += key.params.pas or 1 end,
+    release = function(key) end,
+    tick = function(key, dt)        -- dessine la touche
+        key.text = key.params.titre .. "\n" .. key.state.n
+    end,
+}
+```
+
+```toml
+[buttons."1,5"]
+script = "compteur"
+params = { titre = "Cafés", pas = 1 }
+```
+
+`tick` est appelé après `init`, après chaque appui ou relâchement, quand les
+calques visibles changent, et toutes les `every` secondes.
+
+| Côté touche | |
+|---|---|
+| `key.text`, `key.icon`, `key.background`, `key.text_color`, `key.icon_scale`, `key.text_size`, `key.bold`, `key.text_position` | apparence, par-dessus celle du bouton |
+| `key.every` | intervalle propre à la touche ; `nil` arrête les tick |
+| `key.state` | données de la touche, conservées quand le script est modifié |
+| `key.params`, `key.pos`, `key.layer` | paramètres du bouton, position, calque |
+
+| `deck` | |
+|---|---|
+| `deck.show(c)`, `deck.hide(c)`, `deck.toggle(c)` | visibilité d'un calque |
+| `deck.back_to(c)` | cache les calques au-dessus de `c` |
+| `deck.visible(c)` | vrai si `c` est visible |
+| `deck.launch(prog, {args…})`, `deck.open(url)` | lance un programme, ouvre une URL |
+| `deck.now()` | secondes écoulées, à virgule |
+
+La bibliothèque standard de Luau est disponible (`string`, `math`, `table`,
+`os.date`, `os.time`…), sans accès aux fichiers. Chaque script a ses propres
+variables globales. Un appel qui dure plus de 250 ms est interrompu, et la
+mémoire de l'ensemble est plafonnée à 64 Mio : un script fautif marque sa
+touche en erreur sans bloquer le deck. Le démon recharge un script modifié sans
+perdre `key.state`.
+
+Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (appui long :
+remise à zéro), `compteur`.
+
 ## Profil
 
 ```text
 deck.toml            luminosité, pile de départ, groupes exclusifs, style par défaut
 layers/<Nom>.toml    un calque par fichier ; le nom du fichier est le nom du calque
+scripts/<nom>.luau   scripts des touches animées
 icons/               fichiers référencés par les calques
 ```
 
@@ -104,7 +161,8 @@ groupes exclusifs (`[groups]` dans `deck.toml`).
 | `deckoder-render` | rendu des touches (resvg, thème d'icônes, texte, coins arrondis) |
 | `deckoder-device` | Stream Deck (elgato-streamdeck), branchement à chaud |
 | `deckoder-platform` | lancement de programmes, icônes des fichiers .desktop |
-| `deckoder-engine` | actions, pile de calques, images à mettre à jour |
+| `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` |
+| `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
 | `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
 | `deckoderd` | le démon |
 | `deckoder-editor` | l'éditeur (`deckoder`) |
@@ -115,5 +173,6 @@ groupes exclusifs (`[groups]` dans `deck.toml`).
   faut le backend KDE. Pour l'instant, Deckoder n'ouvre simplement pas de
   seconde instance.
 - Frappes clavier, audio, règles de focus d'application (`LinkLayer`).
-- Scripts Luau (horloge, chrono…), types de boutons définis en script, LUT et ClearType.
+- Types de boutons définis en script et proposés dans l'éditeur, calques
+  générés par script, LUT et ClearType.
 - Éditer les actions `sequence` dans l'éditeur (affichées, à modifier dans le fichier).

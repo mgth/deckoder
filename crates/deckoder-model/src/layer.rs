@@ -17,6 +17,12 @@ pub struct Button {
     /// highlight the menu entry of the layer currently shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active: Option<ActiveStyle>,
+    /// Luau script driving the key: the stem of a file in `scripts/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<String>,
+    /// Values handed to the script as `key.params`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub params: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -166,7 +172,7 @@ mod tests {
                 action: Some(Action::Open {
                     target: "https://example.org".into(),
                 }),
-                active: None,
+                ..Default::default()
             },
         );
         let text = toml::to_string(&layer).unwrap();

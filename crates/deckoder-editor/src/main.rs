@@ -1,6 +1,7 @@
 //! `deckoder`: the profile editor.
 
 mod app;
+mod code;
 mod doc;
 mod drop;
 mod live;

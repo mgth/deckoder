@@ -9,5 +9,6 @@ license.workspace = true
 deckoder-model.workspace = true
 deckoder-render.workspace = true
 deckoder-platform.workspace = true
+deckoder-script.workspace = true
 image.workspace = true
 tracing.workspace = true

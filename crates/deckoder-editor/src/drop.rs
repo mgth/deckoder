@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use deckoder_model::{Action, Appearance, Button, LaunchMode};
+use deckoder_model::{Action, Appearance, Button, LaunchMode, SCRIPT_EXT, SCRIPTS_DIR};
 
 const IMAGE_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
 pub const ICONS_DIR: &str = "icons";
@@ -14,6 +14,8 @@ pub enum Dropped {
     Button(Box<Button>),
     /// An image: the icon of the key it was dropped on, as written in the profile.
     Icon(String),
+    /// A Luau script, now in `scripts/`: the script of the key it was dropped on.
+    Script(String),
 }
 
 pub fn is_image(path: &Path) -> bool {
@@ -25,6 +27,9 @@ pub fn is_image(path: &Path) -> bool {
 pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
     if is_image(path) {
         return import_icon(path, profile_dir).map(Dropped::Icon);
+    }
+    if path.extension().is_some_and(|e| e == SCRIPT_EXT) {
+        return import_script(path, profile_dir).map(Dropped::Script);
     }
     if path.extension().is_some_and(|e| e == "desktop") {
         let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
@@ -48,12 +53,40 @@ pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
             ..Default::default()
         },
         action: Some(action),
-        active: None,
+        ..Default::default()
     })))
 }
 
 /// Path an icon is written with: relative to the profile when it is inside it,
 /// otherwise copied into its `icons/` directory first.
+/// Copies a script into `scripts/` unless it is already there; returns its name.
+/// A different script of the same name is not overwritten: the copy gets a suffix.
+pub fn import_script(path: &Path, profile_dir: &Path) -> Result<String, String> {
+    let src = std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or("nom de fichier illisible")?;
+    let dir = profile_dir.join(SCRIPTS_DIR);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let mut name = stem.to_owned();
+    let mut n = 2;
+    loop {
+        let dest = dir.join(format!("{name}.{SCRIPT_EXT}"));
+        match std::fs::read(&dest) {
+            Ok(existing) if existing == src => return Ok(name),
+            Ok(_) => {
+                name = format!("{stem}-{n}");
+                n += 1;
+            }
+            Err(_) => {
+                std::fs::write(&dest, &src).map_err(|e| e.to_string())?;
+                return Ok(name);
+            }
+        }
+    }
+}
+
 pub fn import_icon(path: &Path, profile_dir: &Path) -> Result<String, String> {
     let dir = profile_dir
         .canonicalize()
@@ -137,7 +170,7 @@ pub fn desktop_button(text: &str) -> Option<Dropped> {
             mode: LaunchMode::Single,
             working_dir: None,
         }),
-        active: None,
+        ..Default::default()
     })))
 }
 
