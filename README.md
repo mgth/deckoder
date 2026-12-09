@@ -21,6 +21,14 @@ cp -r examples/profile ~/.config/deckoder
 `-p <dossier>` choisit un autre profil. `RUST_LOG=debug` donne plus de détails.
 L'accès USB demande une règle udev pour le vendeur `0fd9` (OpenDeck en installe une).
 
+Pour lancer l'éditeur depuis le menu de KDE, avec son icône :
+
+```bash
+cargo install --locked --path crates/deckoder-editor   # ~/.cargo/bin/deckoder
+install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/deckoder.svg
+install -Dm644 assets/deckoder.desktop ~/.local/share/applications/deckoder.desktop
+```
+
 ## Éditeur
 
 `deckoder [-p <dossier>]` ouvre le profil (par défaut `~/.config/deckoder`). Un

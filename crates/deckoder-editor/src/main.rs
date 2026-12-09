@@ -4,6 +4,7 @@ mod app;
 mod code;
 mod doc;
 mod drop;
+mod icon;
 mod live;
 #[cfg(feature = "screenshot")]
 mod screenshot;
@@ -34,13 +35,19 @@ fn main() -> eframe::Result {
         .init();
     let cli = Cli::parse();
     let dir = cli.profile.unwrap_or_else(default_profile_dir);
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Deckoder")
+        .with_app_id("deckoder")
+        .with_inner_size([1400.0, 760.0])
+        .with_min_inner_size([900.0, 520.0])
+        .with_drag_and_drop(true);
+    // On X11 the window carries the icon; on Wayland the compositor takes it
+    // from deckoder.desktop, found through the app id.
+    if let Some(icon) = icon::rgba(128) {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Deckoder")
-            .with_app_id("deckoder")
-            .with_inner_size([1400.0, 760.0])
-            .with_min_inner_size([900.0, 520.0])
-            .with_drag_and_drop(true),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(

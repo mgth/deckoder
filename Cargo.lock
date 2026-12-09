@@ -691,6 +691,7 @@ dependencies = [
  "egui",
  "image",
  "notify",
+ "resvg",
  "rfd",
  "tempfile",
  "toml",
