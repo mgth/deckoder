@@ -19,8 +19,8 @@ pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};
 pub use layer::{ActiveStyle, Button, Layer};
 pub use profile::{
-    DECK_FILE, DeckSettings, FileError, KeyboardSettings, LAYERS_DIR, LoadError, Profile,
-    RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,
+    ClearTypeOptions, DECK_FILE, DeckSettings, FileError, KeyboardSettings, LAYERS_DIR, LoadError,
+    Profile, RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,
 };
 pub use save::{layer_to_toml, settings_to_toml};
 pub use stack::{Cell, LayerStack};

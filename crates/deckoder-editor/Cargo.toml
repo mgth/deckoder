@@ -16,6 +16,7 @@ screenshot = []
 [dependencies]
 deckoder-model.workspace = true
 deckoder-engine.workspace = true
+deckoder-script.workspace = true
 deckoder-platform.workspace = true
 deckoder-ipc.workspace = true
 eframe.workspace = true

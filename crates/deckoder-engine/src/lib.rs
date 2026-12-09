@@ -14,8 +14,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use deckoder_model::{
-    Action, Appearance, Cell, LayerOp, LayerStack, Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR,
-    WindowInfo, valid_layer_name,
+    Action, Appearance, Cell, LAYERS_DIR, Layer, LayerOp, LayerStack, Pos, Profile, SCRIPT_EXT,
+    SCRIPTS_DIR, WindowInfo, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -45,7 +45,10 @@ impl Grid {
 }
 
 pub struct Engine {
+    /// The profile with its generated layers filled in.
     profile: Profile,
+    /// The profile as it was handed over, generated layers empty.
+    given: Profile,
     stack: LayerStack,
     renderer: Renderer,
     platform: Arc<dyn Platform>,
@@ -68,6 +71,13 @@ pub struct Engine {
     focus_shown: BTreeSet<String>,
     /// The session is locked: keys do nothing, and nothing is launched or typed.
     locked: bool,
+    /// Keys are rendered for the deck's screen (LUT, ClearType).
+    device_colors: bool,
+    /// Why the colour correction could not be loaded.
+    color_errors: Vec<String>,
+    /// Generated layers by name: the source and grid they were made from, and
+    /// the layer or why there is none.
+    generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
 }
 
 impl Engine {
@@ -79,6 +89,7 @@ impl Engine {
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let mut engine = Self {
+            given: profile.clone(),
             profile,
             stack,
             renderer,
@@ -93,13 +104,22 @@ impl Engine {
             window: None,
             focus_shown: BTreeSet::new(),
             locked: false,
+            device_colors: false,
+            color_errors: Vec::new(),
+            generated: HashMap::new(),
         };
         engine.sync_scripts();
         engine
     }
 
+    /// The profile in use, generated layers included.
     pub fn profile(&self) -> &Profile {
         &self.profile
+    }
+
+    /// Whether `p` is the profile last handed to the engine.
+    pub fn uses_profile(&self, p: &Profile) -> bool {
+        self.given == *p
     }
 
     pub fn stack(&self) -> &LayerStack {
@@ -113,7 +133,32 @@ impl Engine {
     /// Switches to another deck geometry; every key is redrawn.
     pub fn set_grid(&mut self, grid: Grid) {
         self.grid = grid;
+        self.sync_scripts();
         self.invalidate();
+    }
+
+    /// Renders keys for the deck's screen, with the profile's LUT and ClearType
+    /// (the daemon), or for a monitor (the editor). Every key is redrawn.
+    pub fn set_device_colors(&mut self, on: bool) {
+        self.device_colors = on;
+        self.load_colors();
+        self.cache.clear();
+        self.invalidate();
+    }
+
+    fn load_colors(&mut self) {
+        let dir = self.profile.dir.clone();
+        self.color_errors = self
+            .renderer
+            .set_device_colors(self.device_colors.then_some(dir.as_path()));
+        for e in &self.color_errors {
+            tracing::warn!("{e}");
+        }
+    }
+
+    /// Problems with the LUT or the ClearType pattern.
+    pub fn color_errors(&self) -> &[String] {
+        &self.color_errors
     }
 
     /// Forces every key to be handed out again by [`Engine::updates`].
@@ -130,8 +175,12 @@ impl Engine {
             self.renderer.clear_cache();
         }
         self.stack.sync_with(&profile);
+        self.given = profile.clone();
         self.profile = profile;
+        self.load_colors();
         self.cache.clear();
+        // Generators may list files that changed.
+        self.generated.clear();
         self.program_icons.borrow_mut().clear();
         self.sync_scripts();
         self.apply_focus_rules();
@@ -141,12 +190,17 @@ impl Engine {
     /// Replaces the profile after an edit made in memory: rendered images stay
     /// cached, since the files they come from did not change.
     pub fn set_profile(&mut self, profile: Profile) {
-        if profile.settings.render != self.profile.settings.render {
+        let render_changed = profile.settings.render != self.profile.settings.render;
+        if render_changed {
             self.renderer = Renderer::new(profile.settings.render.clone());
             self.cache.clear();
         }
         self.stack.sync_with(&profile);
+        self.given = profile.clone();
         self.profile = profile;
+        if render_changed {
+            self.load_colors();
+        }
         self.sync_scripts();
         self.apply_focus_rules();
     }
@@ -231,8 +285,74 @@ impl Engine {
         }
     }
 
+    /// Fills the generated layers by running their scripts (`layers/<name>.luau`),
+    /// again only when the source or the grid changed.
+    fn generate_layers(&mut self) {
+        let names: Vec<String> = self
+            .profile
+            .layers
+            .values()
+            .filter(|l| l.generated)
+            .map(|l| l.name.clone())
+            .collect();
+        self.generated.retain(|n, _| names.contains(n));
+        for name in names {
+            let key = format!("{LAYERS_DIR}/{name}");
+            let source = match self.script_sources.get(&key) {
+                Some(s) => Ok(s.clone()),
+                None => std::fs::read_to_string(self.profile.layer_script_path(&name))
+                    .map_err(|e| format!("{key}.{SCRIPT_EXT} : {e}")),
+            };
+            let source = match source {
+                Ok(s) => s,
+                Err(e) => {
+                    self.generated
+                        .insert(name.clone(), (String::new(), self.grid, Err(e)));
+                    continue;
+                }
+            };
+            let fresh = self
+                .generated
+                .get(&name)
+                .is_none_or(|(s, g, _)| *s != source || *g != self.grid);
+            if fresh {
+                let result = deckoder_script::generate_layer(
+                    &name,
+                    &source,
+                    &self.profile.dir,
+                    self.grid.rows,
+                    self.grid.cols,
+                );
+                match &result {
+                    Ok(l) => {
+                        tracing::debug!("calque « {name} » généré : {} touches", l.buttons.len())
+                    }
+                    Err(e) => tracing::warn!("{e}"),
+                }
+                self.generated
+                    .insert(name.clone(), (source, self.grid, result));
+            }
+            let content = match &self.generated[&name].2 {
+                Ok(l) => l.clone(),
+                Err(_) => Layer {
+                    name: name.clone(),
+                    generated: true,
+                    ..Default::default()
+                },
+            };
+            self.profile.layers.insert(name, content);
+        }
+    }
+
+    /// The button type a script declares, once a button uses it.
+    pub fn button_type(&self, script: &str) -> Option<&deckoder_script::ButtonType> {
+        self.scripts.button_type(script)
+    }
+
     /// Loads the scripts the buttons use, reloading those whose source changed.
+    /// Generated layers are made first: their buttons may use scripts too.
     pub fn sync_scripts(&mut self) {
+        self.generate_layers();
         let bindings: Vec<Binding> = self
             .profile
             .layers
@@ -282,7 +402,20 @@ impl Engine {
 
     /// Current script problems.
     pub fn script_errors(&self) -> Vec<ScriptError> {
-        self.scripts.errors()
+        let mut out: Vec<ScriptError> = self
+            .generated
+            .iter()
+            .filter_map(|(name, (_, _, r))| {
+                Some(ScriptError {
+                    script: format!("{LAYERS_DIR}/{name}"),
+                    key: None,
+                    message: r.as_ref().err()?.clone(),
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.script.cmp(&b.script));
+        out.extend(self.scripts.errors());
+        out
     }
 
     /// Recent `print` output of the scripts.
@@ -726,6 +859,41 @@ mod tests {
         e.reload(profile());
         assert!(e.stack().is_visible("Dev"));
         assert_eq!(e.updates().len(), 32);
+    }
+
+    #[test]
+    fn generated_layers_come_from_their_script() {
+        let mut p = profile();
+        p.layers.insert(
+            "Pavé".into(),
+            Layer {
+                name: "Pavé".into(),
+                generated: true,
+                ..Default::default()
+            },
+        );
+        p.settings.stack.push("Pavé".into());
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        assert!(e.script_errors()[0].script == "layers/Pavé", "file missing");
+        e.set_script_sources(HashMap::from([(
+            "layers/Pavé".to_string(),
+            r#"local b = {}
+            for c = 1, layer.cols do
+                b[pos(2, c)] = { text = tostring(c), action = { type = "keys", keys = tostring(c % 10) } }
+            end
+            return { buttons = b }"#
+                .to_string(),
+        )]));
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert_eq!(e.profile().layers["Pavé"].buttons.len(), 8);
+        e.press("2,3".parse().unwrap());
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["3"]);
+        // An edit of the profile in memory keeps the generated content.
+        let mut p2 = e.profile().clone();
+        p2.layers.get_mut("Pavé").unwrap().buttons.clear();
+        e.set_profile(p2);
+        assert_eq!(e.profile().layers["Pavé"].buttons.len(), 8);
     }
 
     #[test]

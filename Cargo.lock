@@ -688,6 +688,7 @@ dependencies = [
  "deckoder-ipc",
  "deckoder-model",
  "deckoder-platform",
+ "deckoder-script",
  "eframe",
  "egui",
  "image",
@@ -764,6 +765,7 @@ version = "0.1.0"
 dependencies = [
  "deckoder-model",
  "mlua",
+ "tempfile",
  "toml",
  "tracing",
 ]

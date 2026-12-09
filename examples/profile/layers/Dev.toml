@@ -19,6 +19,11 @@ action = { type = "launch", program = "code", args = ["~/dev/deckoder"] }
 text = "Spatial"
 action = { type = "launch", program = "code", args = ["~/dev/spatial-renderer"] }
 
+# Bouton d'un type défini en script (scripts/raccourci.luau).
+[buttons."2,6"]
+script = "raccourci"
+params = { touches = "ctrl+shift+p", titre = "Palette" }
+
 [buttons."2,7"]
 action = { type = "launch", program = "kate", mode = "single" }
 

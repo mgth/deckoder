@@ -100,14 +100,27 @@ impl Document {
     pub fn save(&mut self) -> std::io::Result<String> {
         let mut written = 0;
         for (name, layer) in &self.profile.layers {
-            if self.saved.layers.get(name) != Some(layer) {
+            let before = self.saved.layers.get(name);
+            if before != Some(layer) && !layer.generated {
                 self.profile.save_layer(name)?;
                 written += 1;
+                // A generated layer converted to a written one: its script
+                // would make the profile ambiguous; keep it aside.
+                if before.is_some_and(|l| l.generated) {
+                    let script = self.profile.layer_script_path(name);
+                    let mut bak = script.clone().into_os_string();
+                    bak.push(".bak");
+                    match std::fs::rename(&script, &bak) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
             }
         }
         let mut removed = 0;
-        for name in self.saved.layers.keys() {
-            if !self.profile.layers.contains_key(name) {
+        for (name, layer) in &self.saved.layers {
+            if !self.profile.layers.contains_key(name) && !layer.generated {
                 match std::fs::remove_file(self.profile.layer_path(name)) {
                     Ok(()) => removed += 1,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -244,5 +257,27 @@ mod tests {
         assert_eq!(d.save().unwrap(), "1 fichier(s) de calque supprimé(s)");
         assert!(!tmp.path().join("layers/Dev.toml").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    #[test]
+    fn converted_generated_layer_is_written_and_its_script_kept_aside() {
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Gen.luau"), "return {}\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        assert!(d.profile.layers["Gen"].generated);
+        // Saving never writes a generated layer.
+        assert_eq!(d.save().unwrap(), "rien à enregistrer");
+        d.edit("", |p| {
+            let l = p.layers.get_mut("Gen").unwrap();
+            l.generated = false;
+            l.buttons.insert(Pos::new(0, 0), Button::default());
+        });
+        d.save().unwrap();
+        assert!(tmp.path().join("layers/Gen.toml").exists());
+        assert!(!tmp.path().join("layers/Gen.luau").exists());
+        assert!(tmp.path().join("layers/Gen.luau.bak").exists());
+        let p = Profile::load(tmp.path()).unwrap();
+        assert!(!p.layers["Gen"].generated);
+        assert_eq!(p.layers["Gen"].buttons.len(), 1);
     }
 }

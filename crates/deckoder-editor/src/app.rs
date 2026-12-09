@@ -23,7 +23,7 @@ use crate::widgets::{self, Context as WContext};
 
 /// Size keys are rendered at in the editor; the device uses its own size.
 const PREVIEW_KEY_SIZE: u32 = 144;
-const ACCENT: Color32 = Color32::from_rgb(90, 150, 255);
+pub const ACCENT: Color32 = Color32::from_rgb(90, 150, 255);
 const SELECTED: Color32 = Color32::from_rgb(255, 196, 60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +36,8 @@ enum Dialog {
     NewLayer {
         name: String,
         error: Option<String>,
+        /// Made by a script rather than written.
+        generated: bool,
     },
     RenameLayer {
         old: String,
@@ -209,9 +211,44 @@ impl EditorApp {
     }
 
     fn sync_engine(&mut self) {
-        if self.engine.profile() != &self.doc.profile {
+        if !self.engine.uses_profile(&self.doc.profile) {
             self.engine.set_profile(self.doc.profile.clone());
         }
+    }
+
+    /// A layer as the deck shows it: a generated layer's content comes from the
+    /// engine, which runs its script.
+    fn layer_view(&self, name: &str) -> Option<&deckoder_model::Layer> {
+        let l = self.doc.profile.layers.get(name)?;
+        if l.generated {
+            self.engine.profile().layers.get(name)
+        } else {
+            Some(l)
+        }
+    }
+
+    fn is_generated(&self, name: &str) -> bool {
+        self.doc
+            .profile
+            .layers
+            .get(name)
+            .is_some_and(|l| l.generated)
+    }
+
+    /// Replaces a generated layer by a written copy of what it shows now. Saving
+    /// writes `layers/<name>.toml` and keeps the script as `<name>.luau.bak`.
+    fn convert_layer(&mut self, name: &str) {
+        let Some(mut layer) = self.engine.profile().layers.get(name).cloned() else {
+            return;
+        };
+        layer.generated = false;
+        let n = name.to_owned();
+        self.edit(&format!("convert {name}"), |p| {
+            p.layers.insert(n, layer);
+        });
+        self.info(format!(
+            "« {name} » est maintenant un calque écrit : enregistrer crée layers/{name}.toml et garde le script en {name}.luau.bak"
+        ));
     }
 
     fn edit(&mut self, key: &str, f: impl FnOnce(&mut Profile)) {
@@ -225,6 +262,12 @@ impl EditorApp {
         let Some(name) = self.edit_layer.clone() else {
             return;
         };
+        if self.is_generated(&name) {
+            self.info(format!(
+                "« {name} » est généré par layers/{name}.luau : modifiez le script, ou convertissez le calque"
+            ));
+            return;
+        }
         self.edit(key, |p| {
             if let Some(l) = p.layers.get_mut(&name) {
                 f(l);
@@ -539,10 +582,7 @@ impl EditorApp {
     }
 
     fn edited_button(&self, pos: Pos) -> Option<&Button> {
-        self.doc
-            .profile
-            .layers
-            .get(self.edit_layer.as_ref()?)?
+        self.layer_view(self.edit_layer.as_ref()?)?
             .buttons
             .get(&pos)
     }
@@ -754,6 +794,10 @@ impl EditorApp {
                 if self.doc.profile.settings.stack.contains(&name) {
                     ui.label(RichText::new("démarrage").small().weak());
                 }
+                if self.is_generated(&name) {
+                    ui.label(RichText::new("généré").small().color(ACCENT))
+                        .on_hover_text(format!("Touches produites par layers/{name}.luau"));
+                }
             });
         }
         ui.add_space(6.0);
@@ -762,9 +806,12 @@ impl EditorApp {
                 self.dialog = Some(Dialog::NewLayer {
                     name: String::new(),
                     error: None,
+                    generated: false,
                 });
             }
-            if let Some(name) = self.edit_layer.clone() {
+            if let Some(name) = self.edit_layer.clone()
+                && !self.is_generated(&name)
+            {
                 if ui.button("Renommer").clicked() {
                     self.dialog = Some(Dialog::RenameLayer {
                         old: name.clone(),
@@ -798,7 +845,27 @@ impl EditorApp {
                 }
             });
         }
-        if let Some(layer) = self.doc.profile.layers.get(&name) {
+        if self.is_generated(&name) {
+            let count = self.layer_view(&name).map_or(0, |l| l.buttons.len());
+            ui.label(
+                RichText::new(format!(
+                    "Généré par layers/{name}.luau : {count} touche(s). Ses touches, son fond et ses applications viennent du script."
+                ))
+                .weak(),
+            );
+            // One under the other: side by side they would widen the panel.
+            if ui.button("Modifier le script").clicked() {
+                self.scripts
+                    .open(&self.doc.profile, &code::layer_script(&name));
+            }
+            if ui
+                .button("Convertir en calque écrit")
+                .on_hover_text("Fige les touches actuelles dans un fichier TOML modifiable ici")
+                .clicked()
+            {
+                self.convert_layer(&name);
+            }
+        } else if let Some(layer) = self.doc.profile.layers.get(&name) {
             let old = layer.background;
             let focus = layer.focus.clone();
             let summary = format!(
@@ -883,6 +950,56 @@ impl EditorApp {
         ui.label(RichText::new(format!("Calque « {layer} »")).color(ACCENT));
         ui.add_space(4.0);
 
+        if self.is_generated(&layer) {
+            ui.label(
+                RichText::new(format!(
+                    "Ce calque est généré par layers/{layer}.luau : ses touches se modifient dans le script."
+                ))
+                .weak(),
+            );
+            if let Some(b) = self.edited_button(pos) {
+                ui.add_space(4.0);
+                egui::Grid::new("generated-key")
+                    .num_columns(2)
+                    .show(ui, |ui| {
+                        let row = |ui: &mut Ui, k: &str, v: String| {
+                            ui.label(k);
+                            ui.label(RichText::new(v).monospace());
+                            ui.end_row();
+                        };
+                        if let Some(t) = &b.appearance.text {
+                            row(ui, "Texte", t.replace('\n', " ⏎ "));
+                        }
+                        if let Some(i) = &b.appearance.icon {
+                            row(ui, "Icône", i.clone());
+                        }
+                        if let Some(a) = &b.action {
+                            row(
+                                ui,
+                                "Action",
+                                toml::Value::try_from(a)
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_default(),
+                            );
+                        }
+                        if let Some(sc) = &b.script {
+                            row(ui, "Script", sc.clone());
+                        }
+                    });
+            }
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui.button("Modifier le script").clicked() {
+                    self.scripts
+                        .open(&self.doc.profile, &code::layer_script(&layer));
+                }
+                if ui.button("Convertir en calque écrit").clicked() {
+                    self.convert_layer(&layer);
+                }
+            });
+            return;
+        }
+
         let Some(button) = self.edited_button(pos).cloned() else {
             match self.engine.layer_at(pos) {
                 Some(other) if other != layer => {
@@ -895,6 +1012,41 @@ impl EditorApp {
             ui.add_space(6.0);
             if ui.button("Créer un bouton ici").clicked() {
                 self.apply(CellAction::Create(pos));
+            }
+            let profile = self.doc.profile.clone();
+            let typed: Vec<(String, deckoder_script::ButtonType)> = profile
+                .script_names()
+                .into_iter()
+                .filter_map(|n| {
+                    let t = self.scripts.button_type(&profile, &n)?;
+                    Some((n, t))
+                })
+                .collect();
+            if !typed.is_empty() {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Ou un bouton d'un type défini en script :").strong());
+                for (name, t) in typed {
+                    let label = if t.label.is_empty() {
+                        name.clone()
+                    } else {
+                        t.label.clone()
+                    };
+                    let mut r = ui.button(label);
+                    if !t.description.is_empty() {
+                        r = r.on_hover_text(&t.description);
+                    }
+                    if r.clicked() {
+                        self.edit_layer_mut("", |l| {
+                            l.buttons.insert(
+                                pos,
+                                Button {
+                                    script: Some(name),
+                                    ..Default::default()
+                                },
+                            );
+                        });
+                    }
+                }
             }
             let filled = self
                 .doc
@@ -928,6 +1080,10 @@ impl EditorApp {
                     && e.key.as_ref().is_none_or(|k| *k == (layer.clone(), pos))
             })
             .collect();
+        let btype = button
+            .script
+            .as_ref()
+            .and_then(|n| self.scripts.button_type(&self.doc.profile, n));
         let mut script_ui = ScriptUi::None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::CollapsingHeader::new("Apparence")
@@ -945,17 +1101,23 @@ impl EditorApp {
                 .show(ui, |ui| {
                     widgets::active_editor(ui, &mut b, &cx);
                 });
-            egui::CollapsingHeader::new("Script")
-                .default_open(b.script.is_some())
-                .show(ui, |ui| {
-                    script_ui = code::script_section(
-                        ui,
-                        &mut b,
-                        &script_names,
-                        &errors,
-                        &mut self.new_param,
-                    );
-                });
+            egui::CollapsingHeader::new(match &btype {
+                Some(t) if !t.label.is_empty() => format!("Script : {}", t.label),
+                _ => "Script".to_string(),
+            })
+            .id_salt("script-section")
+            .default_open(b.script.is_some())
+            .show(ui, |ui| {
+                script_ui = code::script_section(
+                    ui,
+                    &mut b,
+                    &script_names,
+                    btype.as_ref(),
+                    &layers,
+                    &errors,
+                    &mut self.new_param,
+                );
+            });
             ui.add_space(8.0);
             if ui.button("Supprimer le bouton").clicked() {
                 self.apply(CellAction::Delete(pos));
@@ -1017,10 +1179,7 @@ impl EditorApp {
 
         let edit = self.mode == Mode::Edit;
         let edited = self.edit_layer.clone();
-        let edited_layer = edited
-            .as_ref()
-            .and_then(|n| self.doc.profile.layers.get(n))
-            .cloned();
+        let edited_layer = edited.as_ref().and_then(|n| self.layer_view(n)).cloned();
         let pointer = ui.input(|i| i.pointer.hover_pos());
         let mut hovered = None;
         let mut actions = Vec::new();
@@ -1248,10 +1407,16 @@ impl EditorApp {
         egui::Modal::new(egui::Id::unique("deckoder-dialog")).show(ctx, |ui| {
             ui.set_width(340.0);
             match &mut dialog {
-                Dialog::NewLayer { name, error } => {
+                Dialog::NewLayer {
+                    name,
+                    error,
+                    generated,
+                } => {
                     ui.heading("Nouveau calque");
                     let r = ui.text_edit_singleline(name);
                     r.request_focus();
+                    ui.checkbox(generated, "Généré par un script Luau")
+                        .on_hover_text("Les touches viennent d'un script layers/<nom>.luau : boucles, listes de fichiers…");
                     if let Some(e) = error {
                         ui.colored_label(Color32::from_rgb(240, 90, 90), e.as_str());
                     }
@@ -1262,6 +1427,13 @@ impl EditorApp {
                             match p.add_layer(name.trim()) {
                                 Ok(()) => {
                                     let n = name.trim().to_owned();
+                                    if *generated {
+                                        if let Some(l) = p.layers.get_mut(&n) {
+                                            l.generated = true;
+                                        }
+                                        self.scripts
+                                            .open(&self.doc.profile, &code::layer_script(&n));
+                                    }
                                     self.edit("", |prof| *prof = p);
                                     self.edit_layer = Some(n);
                                     self.show_edit_layer();

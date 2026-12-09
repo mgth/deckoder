@@ -1,11 +1,36 @@
 //! Scripts in the editor: unsaved text, the code panel, the inspector section.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 
 use deckoder_engine::ScriptError;
-use deckoder_model::{Button, Profile, SCRIPT_EXT, SCRIPTS_DIR, valid_layer_name};
+use deckoder_model::{Button, LAYERS_DIR, Profile, SCRIPT_EXT, SCRIPTS_DIR, valid_layer_name};
+use deckoder_script::{ButtonType, ParamKind, ParamSpec};
 use egui::text::{LayoutJob, TextFormat};
 use egui::{Color32, FontId, RichText, TextEdit, Ui};
+
+/// Name under which the generator of layer `layer` is opened: `layers/<layer>`.
+pub fn layer_script(layer: &str) -> String {
+    format!("{LAYERS_DIR}/{layer}")
+}
+
+/// File of a script: `scripts/<name>.luau`, or `layers/<layer>.luau` for a
+/// layer generator.
+pub fn script_file(profile: &Profile, name: &str) -> PathBuf {
+    match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
+        Some(layer) => profile.layer_script_path(layer),
+        None => profile.script_path(name),
+    }
+}
+
+/// The file, relative to the profile, as error messages name it.
+pub fn script_display(name: &str) -> String {
+    if name.starts_with(&format!("{LAYERS_DIR}/")) {
+        format!("{name}.{SCRIPT_EXT}")
+    } else {
+        format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT}")
+    }
+}
 
 /// The scripts opened in the editor, with their unsaved text.
 #[derive(Default)]
@@ -13,6 +38,8 @@ pub struct Scripts {
     buffers: BTreeMap<String, Buffer>,
     /// Script shown in the code panel.
     pub open: Option<String>,
+    /// Button types by script, with the source they were read from.
+    types: HashMap<String, (String, Option<ButtonType>)>,
 }
 
 struct Buffer {
@@ -31,13 +58,17 @@ impl Scripts {
     /// Shows `name` in the code panel, reading it from the profile if needed.
     pub fn open(&mut self, profile: &Profile, name: &str) {
         if !self.buffers.contains_key(name) {
-            let buffer = match std::fs::read_to_string(profile.script_path(name)) {
+            let buffer = match std::fs::read_to_string(script_file(profile, name)) {
                 Ok(text) => Buffer {
                     saved: Some(text.clone()),
                     text,
                 },
                 Err(_) => Buffer {
-                    text: template(name),
+                    text: if name.starts_with(&format!("{LAYERS_DIR}/")) {
+                        LAYER_TEMPLATE.to_owned()
+                    } else {
+                        template(name)
+                    },
                     saved: None,
                 },
             };
@@ -51,7 +82,7 @@ impl Scripts {
         if !valid_layer_name(name) || name.contains('.') {
             return Err("nom invalide : lettres, chiffres, tirets".into());
         }
-        if self.buffers.contains_key(name) || profile.script_path(name).exists() {
+        if self.buffers.contains_key(name) || script_file(profile, name).exists() {
             return Err(format!("le script « {name} » existe déjà"));
         }
         self.open(profile, name);
@@ -71,8 +102,31 @@ impl Scripts {
         self.buffers.values().any(Buffer::is_dirty)
     }
 
+    /// Names of the button scripts opened (not the layer generators).
     pub fn names(&self) -> impl Iterator<Item = &String> {
-        self.buffers.keys()
+        self.buffers.keys().filter(|n| !n.contains('/'))
+    }
+
+    /// The text of a script: unsaved, or on disk.
+    fn source(&self, profile: &Profile, name: &str) -> Option<String> {
+        match self.buffers.get(name) {
+            Some(b) => Some(b.text.clone()),
+            None => std::fs::read_to_string(script_file(profile, name)).ok(),
+        }
+    }
+
+    /// The button type `name` declares (`button = { … }`), if any. Read again
+    /// only when the text changes.
+    pub fn button_type(&mut self, profile: &Profile, name: &str) -> Option<ButtonType> {
+        let source = self.source(profile, name)?;
+        if let Some((s, t)) = self.types.get(name)
+            && *s == source
+        {
+            return t.clone();
+        }
+        let t = deckoder_script::describe(name, &source).ok().flatten();
+        self.types.insert(name.to_owned(), (source, t.clone()));
+        t
     }
 
     /// Writes the changed scripts; returns how many.
@@ -82,7 +136,7 @@ impl Scripts {
             if !b.is_dirty() {
                 continue;
             }
-            let path = profile.script_path(name);
+            let path = script_file(profile, name);
             std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
             let tmp = path.with_extension(format!("{SCRIPT_EXT}.tmp"));
             std::fs::write(&tmp, &b.text)?;
@@ -96,7 +150,7 @@ impl Scripts {
     /// Takes the files as they are on disk, dropping unsaved text.
     pub fn discard_changes(&mut self, profile: &Profile) {
         self.buffers.retain(
-            |name, b| match std::fs::read_to_string(profile.script_path(name)) {
+            |name, b| match std::fs::read_to_string(script_file(profile, name)) {
                 Ok(text) => {
                     b.saved = Some(text.clone());
                     b.text = text;
@@ -118,7 +172,7 @@ impl Scripts {
     pub fn refresh_from_disk(&mut self, profile: &Profile) {
         for (name, b) in &mut self.buffers {
             if !b.is_dirty()
-                && let Ok(text) = std::fs::read_to_string(profile.script_path(name))
+                && let Ok(text) = std::fs::read_to_string(script_file(profile, name))
             {
                 b.saved = Some(text.clone());
                 b.text = text;
@@ -126,6 +180,50 @@ impl Scripts {
         }
     }
 }
+
+const LAYER_HELP: &str = r##"return {
+  fill = { "2,1-3,8" },     -- cases couvertes
+  background = "#101820",   -- fond des cases
+  focus = { "kate" },       -- applications liées
+  buttons = {
+    [pos(2, 1)] = {
+      text = "…", icon = "…",
+      action = { type = "keys",
+                 keys = "ctrl+c" },
+      script = "horloge",
+      params = { … },
+    },
+  },
+}
+Le script tourne au chargement
+du profil, et à chaque frappe
+dans l'éditeur.
+
+pos(ligne, col) → "ligne,col"
+layer.name  layer.rows  layer.cols
+fs.list("dossier")  noms triés
+fs.exists("chemin")
+(relatifs au profil)
+print(…) → journal du démon"##;
+
+/// Text of a new layer generator.
+const LAYER_TEMPLATE: &str = r#"-- Calque généré : ce script décrit les touches du calque.
+-- pos(ligne, colonne) donne la clé "ligne,colonne" ; layer.rows, layer.cols ;
+-- fs.list("dossier") liste un dossier du profil.
+
+local buttons = {}
+for c = 1, layer.cols do
+    buttons[pos(2, c)] = {
+        text = tostring(c),
+        action = { type = "type", text = tostring(c % 10) },
+    }
+end
+
+return {
+    fill = { "2,1-2," .. layer.cols },
+    buttons = buttons,
+}
+"#;
 
 /// Text of a new script.
 pub fn template(name: &str) -> String {
@@ -209,7 +307,7 @@ pub fn code_panel(
     };
     let mut action = CodeAction::None;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT}")).strong());
+        ui.label(RichText::new(script_display(&name)).strong());
         if buffer.saved.is_none() {
             ui.label(RichText::new("● nouveau").color(Color32::from_rgb(255, 196, 60)));
         } else if buffer.is_dirty() {
@@ -239,7 +337,7 @@ pub fn code_panel(
     let mine: Vec<&ScriptError> = errors.iter().filter(|e| e.script == name).collect();
     let mut error_lines = Vec::new();
     for e in &mine {
-        let marker = format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT}:");
+        let marker = format!("{}:", script_display(&name));
         if let Some(rest) = e.message.split(&marker).nth(1)
             && let Some(n) = rest.split(':').next().and_then(|n| n.parse::<usize>().ok())
         {
@@ -283,7 +381,12 @@ pub fn code_panel(
                 .show(ui, |ui| {
                     egui::ScrollArea::both().id_salt("help").show(ui, |ui| {
                         ui.add(
-                            egui::Label::new(RichText::new(HELP).monospace().size(11.5)).extend(),
+                            egui::Label::new(
+                                RichText::new(if name.contains('/') { LAYER_HELP } else { HELP })
+                                    .monospace()
+                                    .size(11.5),
+                            )
+                            .extend(),
                         );
                     });
                 });
@@ -323,6 +426,8 @@ pub fn script_section(
     ui: &mut Ui,
     button: &mut Button,
     names: &[String],
+    btype: Option<&ButtonType>,
+    layers: &[String],
     errors: &[&ScriptError],
     new_param: &mut String,
 ) -> ScriptUi {
@@ -350,18 +455,43 @@ pub fn script_section(
         return out;
     };
     if ui.button("Modifier le code").clicked() {
-        out = ScriptUi::Open(script);
+        out = ScriptUi::Open(script.clone());
     }
     for e in errors {
         ui.colored_label(Color32::from_rgb(240, 90, 90), &e.message);
     }
 
+    if let Some(t) = btype {
+        ui.add_space(4.0);
+        let title = if t.label.is_empty() {
+            script.as_str()
+        } else {
+            &t.label
+        };
+        ui.label(RichText::new(title).strong().color(crate::app::ACCENT));
+        if !t.description.is_empty() {
+            ui.label(RichText::new(&t.description).weak());
+        }
+        for spec in &t.params {
+            param_field(ui, &mut button.params, spec, layers);
+        }
+    }
+
     ui.add_space(4.0);
-    ui.label(RichText::new("Paramètres (key.params)").strong());
+    let typed = |k: &str| btype.is_some_and(|t| t.params.iter().any(|p| p.name == k));
+    ui.label(
+        RichText::new(if btype.is_some() {
+            "Autres paramètres"
+        } else {
+            "Paramètres (key.params)"
+        })
+        .strong(),
+    );
     let mut remove = None;
     let entries: Vec<(String, toml::Value)> = button
         .params
         .iter()
+        .filter(|(k, _)| !typed(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     for (k, v) in entries {
@@ -408,6 +538,127 @@ pub fn script_section(
         }
     });
     out
+}
+
+/// One parameter of a button type, with the widget its kind calls for. An
+/// empty optional field removes the parameter (its default applies).
+fn param_field(
+    ui: &mut Ui,
+    params: &mut BTreeMap<String, toml::Value>,
+    spec: &ParamSpec,
+    layers: &[String],
+) {
+    let missing = spec.required() && !params.contains_key(&spec.name);
+    ui.horizontal(|ui| {
+        let label = ui.add_sized([96.0, 18.0], egui::Label::new(spec.label()));
+        let mut tip = format!("key.params.{} ({})", spec.name, spec.kind.name());
+        if !spec.help.is_empty() {
+            tip = format!("{}\n{tip}", spec.help);
+        }
+        label.on_hover_text(tip);
+        let current = params.get(&spec.name).cloned();
+        let default_text = spec.default.as_ref().map(value_text).unwrap_or_default();
+        match spec.kind {
+            ParamKind::Bool => {
+                let mut on = current
+                    .as_ref()
+                    .or(spec.default.as_ref())
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                if ui.checkbox(&mut on, "").changed() {
+                    params.insert(spec.name.clone(), toml::Value::Boolean(on));
+                }
+            }
+            ParamKind::Number => {
+                let as_f64 = |v: &toml::Value| v.as_float().or(v.as_integer().map(|i| i as f64));
+                let integer = current
+                    .as_ref()
+                    .or(spec.default.as_ref())
+                    .is_some_and(toml::Value::is_integer);
+                let mut n = current
+                    .as_ref()
+                    .or(spec.default.as_ref())
+                    .and_then(as_f64)
+                    .unwrap_or(0.0);
+                let speed = if integer { 1.0 } else { 0.01 };
+                if ui.add(egui::DragValue::new(&mut n).speed(speed)).changed() {
+                    let v = if integer {
+                        toml::Value::Integer(n.round() as i64)
+                    } else {
+                        toml::Value::Float(n)
+                    };
+                    params.insert(spec.name.clone(), v);
+                }
+                if current.is_some()
+                    && spec.default.is_some()
+                    && ui
+                        .small_button("↺")
+                        .on_hover_text("Valeur par défaut")
+                        .clicked()
+                {
+                    params.remove(&spec.name);
+                }
+            }
+            ParamKind::Layer => {
+                let mut v = current
+                    .as_ref()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let before = v.clone();
+                egui::ComboBox::from_id_salt(("param-layer", &spec.name))
+                    .selected_text(if v.is_empty() {
+                        default_text.as_str()
+                    } else {
+                        v.as_str()
+                    })
+                    .width(150.0)
+                    .show_ui(ui, |ui| {
+                        for l in layers {
+                            ui.selectable_value(&mut v, l.clone(), l);
+                        }
+                    });
+                if v != before {
+                    params.insert(spec.name.clone(), toml::Value::String(v));
+                }
+            }
+            _ => {
+                let mut text = current.as_ref().map(value_text).unwrap_or_default();
+                let hint = match spec.kind {
+                    _ if !default_text.is_empty() => default_text.clone(),
+                    ParamKind::Icon => "fichier ou nom d'icône".into(),
+                    ParamKind::Color => "#rrggbb".into(),
+                    ParamKind::Keys => "ctrl+shift+t".into(),
+                    ParamKind::Program => "firefox, ~/bin/outil…".into(),
+                    _ if spec.optional => "facultatif".into(),
+                    _ => String::new(),
+                };
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut text)
+                            .hint_text(hint)
+                            .desired_width(ui.available_width()),
+                    )
+                    .changed()
+                {
+                    if text.is_empty() && !spec.required() {
+                        params.remove(&spec.name);
+                    } else {
+                        params.insert(spec.name.clone(), toml::Value::String(text));
+                    }
+                }
+            }
+        }
+    });
+    if missing {
+        ui.horizontal(|ui| {
+            ui.add_sized([96.0, 14.0], egui::Label::new(""));
+            ui.label(
+                RichText::new("obligatoire")
+                    .small()
+                    .color(Color32::from_rgb(240, 90, 90)),
+            );
+        });
+    }
 }
 
 fn value_text(v: &toml::Value) -> String {
@@ -549,6 +800,14 @@ mod tests {
             .insert("titre".into(), toml::Value::String("Cafés".into()));
         button.params.insert("pas".into(), toml::Value::Integer(1));
         let names = vec!["compteur".to_string(), "horloge".to_string()];
+        let layers = vec!["Main".to_string()];
+        // A typed script: its form lays out a field of every kind.
+        let src = r#"return { button = { label = "Essai", params = {
+            { name = "titre", kind = "text" }, { name = "pas", kind = "number" },
+            { name = "fond", kind = "color?" }, { name = "calque", kind = "layer" },
+            { name = "gras", kind = "bool" }, { name = "touches", kind = "keys", default = "ctrl+c" },
+        } } }"#;
+        let btype = deckoder_script::describe("compteur", src).unwrap().unwrap();
         let mut new_param = String::new();
         let ctx = egui::Context::default();
         let mut widths = Vec::new();
@@ -565,7 +824,15 @@ mod tests {
                     .resizable(true)
                     .default_size(360.0)
                     .show(ui, |ui| {
-                        script_section(ui, &mut button, &names, &[], &mut new_param);
+                        script_section(
+                            ui,
+                            &mut button,
+                            &names,
+                            Some(&btype),
+                            &layers,
+                            &[],
+                            &mut new_param,
+                        );
                     });
                 widths.push(r.response.rect.width());
             });

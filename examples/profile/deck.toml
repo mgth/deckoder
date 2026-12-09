@@ -18,3 +18,10 @@ text_size = 0.17
 
 [render]
 corner_radius = 0.18
+# Correction de l'écran du Stream Deck XL, appliquée par le démon (pas dans
+# l'aperçu de l'éditeur) : calibration ArgyllCMS d'Automation, puis rendu
+# sous-pixel. La LUT a été mesurée avec le ClearType : garder les deux ensemble.
+lut = "color/streamdeck-xl.cube"
+
+[render.cleartype]
+blur = 1.0

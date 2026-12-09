@@ -114,14 +114,66 @@ Les scripts sont relancés (`tick`) quand la fenêtre active change.
 Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (appui long :
 remise à zéro), `compteur`, `volume` (appui : couper, appui long : niveau fixe).
 
+### Types de boutons
+
+Un script qui déclare une table `button` devient un type de bouton : l'éditeur
+le propose quand on sélectionne une case vide, et remplace la liste brute des
+paramètres par un formulaire.
+
+```lua
+return {
+    button = {
+        label = "Site web",
+        description = "Ouvre une adresse dans le navigateur",
+        params = {
+            { name = "url", kind = "text", label = "Adresse" },
+            { name = "titre", kind = "text?" },                       -- ? : facultatif
+            { name = "icone", kind = "icon", default = "internet-web-browser" },
+        },
+    },
+    tick = function(key) key.icon = key.params.icone; key.text = key.params.titre end,
+    press = function(key) deck.open(key.params.url) end,
+}
+```
+
+Les `kind` : `text`, `number`, `bool`, `icon`, `layer`, `color`, `keys`,
+`program`. `key.params` reçoit les valeurs par défaut que le bouton ne fixe pas ;
+un paramètre obligatoire absent met la touche en erreur. Exemples : `site`
+(Net, 2,7) et `raccourci` (Dev, 2,6).
+
+### Calques générés
+
+`layers/<Nom>.luau` à la place de `layers/<Nom>.toml` : le script décrit le
+calque, avec des boucles ou à partir des fichiers d'un dossier. Il tourne au
+chargement du profil (et à chaque frappe quand on le modifie dans l'éditeur),
+dans un bac à sable à part.
+
+```lua
+local buttons = {}
+for c = 1, layer.cols do
+    buttons[pos(2, c)] = { text = tostring(c), action = { type = "type", text = tostring(c % 10) } }
+end
+return { fill = { "2,1-2," .. layer.cols }, buttons = buttons }
+```
+
+`pos(ligne, colonne)` donne la clé `"ligne,colonne"`, `layer` vaut `name`,
+`rows`, `cols`, et `fs.list(dossier)` / `fs.exists(chemin)` lisent le profil
+(chemins relatifs, sans `..`). Les boutons ont les mêmes champs que dans un
+fichier TOML, `script` et `params` compris. L'éditeur affiche un calque généré
+en lecture seule ; « Convertir en calque écrit » le fige en TOML (le script est
+gardé en `<Nom>.luau.bak` à l'enregistrement). Exemple : `Pavé`, un pavé
+numérique ouvert par la touche 1,1 de Main.
+
 ## Profil
 
 ```text
 deck.toml            luminosité, pile de départ, groupes exclusifs, style par défaut,
                      luminosité au verrouillage, disposition du clavier
 layers/<Nom>.toml    un calque par fichier ; le nom du fichier est le nom du calque
+layers/<Nom>.luau    un calque généré par script
 scripts/<nom>.luau   scripts des touches animées
 icons/               fichiers référencés par les calques
+color/               LUT de calibration de l'écran du deck
 ```
 
 Les positions s'écrivent `"ligne,colonne"`, numérotées à partir de 1, comme
@@ -174,6 +226,26 @@ applications a le focus, et le cache quand elle le perd (sauf s'il était déjà
 affiché avant). Les noms sont des classes de fenêtre ou des entrées de bureau ;
 `kate` vaut aussi pour `org.kde.kate`.
 
+### Couleurs de l'écran
+
+Comme Automation, le démon peut corriger les couleurs pour l'écran du deck :
+une LUT 3D (`.cube`, par exemple issue d'une calibration ArgyllCMS) appliquée
+au rendu suréchantillonné ×3, puis un rendu sous-pixel (« ClearType ») qui
+prélève chaque couleur à l'endroit de son sous-pixel.
+
+```toml
+[render]
+lut = "color/streamdeck-xl.cube"   # relatif au profil
+[render.cleartype]
+blur = 1.0                         # flou du motif, en pixels ×3
+# kernel = "color/motif.png"       # motif ×3 ; par défaut, celui du XL
+```
+
+L'éditeur garde un aperçu en couleurs d'écran de PC ; `deckoderd snapshot
+--device-colors` montre le rendu envoyé au deck. La LUT d'exemple est la
+calibration d'Automation, mesurée avec le ClearType : les deux vont ensemble
+(sans la LUT, le motif du XL tire le blanc vers le jaune).
+
 ## Bureau KDE
 
 Sous Plasma 6 (Wayland), le démon :
@@ -206,10 +278,10 @@ instance.
 | Crate | Rôle |
 |---|---|
 | `deckoder-model` | profil, calques, boutons, actions, compositeur |
-| `deckoder-render` | rendu des touches (resvg, thème d'icônes, texte, coins arrondis) |
+| `deckoder-render` | rendu des touches (resvg, thème d'icônes, texte, coins arrondis), LUT et ClearType |
 | `deckoder-device` | Stream Deck (elgato-streamdeck), branchement à chaud |
 | `deckoder-platform` | programmes, fenêtres (KWin), clavier virtuel (uinput, xkbcommon), volume (wpctl), verrouillage |
-| `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` |
+| `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck`, types de boutons, calques générés |
 | `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
 | `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
 | `deckoderd` | le démon |
@@ -217,6 +289,6 @@ instance.
 
 ## Pas encore là
 
-- Types de boutons définis en script et proposés dans l'éditeur, calques
-  générés par script, LUT et ClearType.
+- Fichier de définitions `.d.luau` de l'API pour l'autocomplétion de luau-lsp.
+- Accès réseau depuis les scripts (l'exemple FreeCAD d'Automation passait par TCP).
 - Éditer les actions `sequence` dans l'éditeur (affichées, à modifier dans le fichier).

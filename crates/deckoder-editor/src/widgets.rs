@@ -592,6 +592,41 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
                 .desired_width(ui.available_width()),
         );
     });
+    row(ui, "LUT", |ui| {
+        ui.add(
+            TextEdit::singleline(&mut s.render.lut)
+                .hint_text("aucune (fichier .cube)")
+                .desired_width(ui.available_width()),
+        )
+        .on_hover_text(
+            "Correction de couleur de l'écran du deck, relative au profil.\n\
+             Appliquée par le démon seulement : l'aperçu reste en couleurs d'écran de PC.",
+        );
+    });
+    row(ui, "ClearType", |ui| {
+        let mut on = s.render.cleartype.is_some();
+        if ui
+            .checkbox(&mut on, "")
+            .on_hover_text("Rendu sous-pixel accordé à l'écran du Stream Deck XL ; démon seulement")
+            .changed()
+        {
+            s.render.cleartype = on.then(Default::default);
+        }
+        if let Some(ct) = &mut s.render.cleartype {
+            ui.label("flou");
+            ui.add(
+                egui::DragValue::new(&mut ct.blur)
+                    .range(0.0..=4.0)
+                    .speed(0.05),
+            );
+            ui.add(
+                TextEdit::singleline(&mut ct.kernel)
+                    .hint_text("motif XL")
+                    .desired_width(ui.available_width()),
+            )
+            .on_hover_text("Image du motif sous-pixel à l'échelle ×3 ; vide : celui du XL");
+        }
+    });
     row(ui, "Coins", |ui| {
         ui.add(Slider::new(&mut s.render.corner_radius, 0.0..=0.5).fixed_decimals(2));
     });

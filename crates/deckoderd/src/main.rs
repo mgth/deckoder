@@ -62,6 +62,9 @@ enum Cmd {
         cols: u8,
         #[arg(long, default_value_t = 96)]
         key_size: u32,
+        /// Apply the deck's colour correction (LUT, ClearType), as on the device.
+        #[arg(long)]
+        device_colors: bool,
     },
 }
 
@@ -87,6 +90,7 @@ fn main() -> Result<()> {
             rows,
             cols,
             key_size,
+            device_colors,
         } => snapshot(
             dir,
             output,
@@ -96,6 +100,7 @@ fn main() -> Result<()> {
                 cols,
                 key_size,
             },
+            device_colors,
         ),
     }
 }
@@ -125,11 +130,13 @@ fn load(dir: &PathBuf) -> Result<Profile> {
 
 fn check(dir: PathBuf) -> Result<()> {
     let profile = load(&dir)?;
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         profile.clone(),
         Grid::XL,
         Box::new(RecordingPlatform::default()),
     );
+    engine.set_device_colors(true);
+    let color_errors = engine.color_errors().len();
     let script_errors = engine.script_errors();
     for e in &script_errors {
         match &e.key {
@@ -144,15 +151,20 @@ fn check(dir: PathBuf) -> Result<()> {
         dir.display(),
         profile.layers.len()
     );
-    for layer in profile.layers.values() {
+    for layer in engine.profile().layers.values() {
         let start = if profile.settings.stack.contains(&layer.name) {
             " (visible au démarrage)"
         } else {
             ""
         };
-        println!("  {} : {} touches{start}", layer.name, layer.buttons.len());
+        let generated = if layer.generated { ", généré" } else { "" };
+        println!(
+            "  {} : {} touches{generated}{start}",
+            layer.name,
+            layer.buttons.len()
+        );
     }
-    let problems = profile.warnings().len() + script_errors.len();
+    let problems = profile.warnings().len() + script_errors.len() + color_errors;
     if problems == 0 {
         println!("Aucun problème.");
     } else {
@@ -161,9 +173,18 @@ fn check(dir: PathBuf) -> Result<()> {
     Ok(())
 }
 
-fn snapshot(dir: PathBuf, output: PathBuf, presses: &[Pos], grid: Grid) -> Result<()> {
+fn snapshot(
+    dir: PathBuf,
+    output: PathBuf,
+    presses: &[Pos],
+    grid: Grid,
+    device_colors: bool,
+) -> Result<()> {
     let profile = load(&dir)?;
     let mut engine = Engine::new(profile, grid, Box::new(RecordingPlatform::default()));
+    if device_colors {
+        engine.set_device_colors(true);
+    }
     engine.tick(Instant::now());
     for &pos in presses {
         engine.press(pos);
@@ -240,6 +261,7 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
     let platform = Arc::new(SystemPlatform::new(kwin, layout));
     let mut engine = Engine::new(profile, Grid::XL, Box::new(platform.clone()));
+    engine.set_device_colors(true);
 
     let (fs_tx, fs_rx) = channel();
     let mut watcher = notify::recommended_watcher(fs_tx).context("surveillance des fichiers")?;

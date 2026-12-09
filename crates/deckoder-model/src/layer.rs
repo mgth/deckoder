@@ -41,6 +41,10 @@ pub struct Layer {
     /// Name of the layer: the stem of its file name. Not stored in the file.
     #[serde(skip)]
     pub name: String,
+    /// Produced by a script (`layers/<name>.luau`) rather than written in a
+    /// TOML file: its content comes from the engine, and it is never saved.
+    #[serde(skip)]
+    pub generated: bool,
     /// Zones this layer covers (Automation's `Fill`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fill: Vec<Zone>,

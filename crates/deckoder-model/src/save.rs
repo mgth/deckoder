@@ -54,7 +54,7 @@ impl Profile {
 
     /// Writes one layer file, keeping the comments of the current file.
     pub fn save_layer(&self, name: &str) -> std::io::Result<()> {
-        let Some(layer) = self.layers.get(name) else {
+        let Some(layer) = self.layers.get(name).filter(|l| !l.generated) else {
             return Ok(());
         };
         let path = self.layer_path(name);
@@ -294,7 +294,7 @@ text = "Old"
         let p = Profile::load(&dir).unwrap();
         let deck = std::fs::read_to_string(p.settings_path()).unwrap();
         assert_eq!(settings_to_toml(&p.settings, Some(&deck)), deck);
-        for (name, layer) in &p.layers {
+        for (name, layer) in p.layers.iter().filter(|(_, l)| !l.generated) {
             let text = std::fs::read_to_string(p.layer_path(name)).unwrap();
             assert_eq!(layer_to_toml(layer, Some(&text)), text, "layer {name}");
         }

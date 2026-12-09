@@ -199,6 +199,7 @@ mod tests {
             fill: fill.iter().map(|z| z.parse().unwrap()).collect(),
             background: None,
             focus: vec![],
+            generated: false,
             buttons: buttons
                 .iter()
                 .map(|p| {

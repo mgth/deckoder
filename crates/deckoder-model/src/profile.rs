@@ -70,6 +70,34 @@ pub struct RenderOptions {
     pub icon_theme: String,
     /// Font families tried in order for labels.
     pub fonts: Vec<String>,
+    /// Colour correction of the deck's screen: a 3D LUT (`.cube`), relative to
+    /// the profile. Applied by the daemon only, not in the editor's preview.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub lut: String,
+    /// Subpixel rendering matched to the deck's screen; daemon only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cleartype: Option<ClearTypeOptions>,
+}
+
+/// Subpixel pattern of the screen, and how much to blur it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClearTypeOptions {
+    /// Image of the pattern at 3× supersampling, relative to the profile; empty
+    /// for the Stream Deck XL's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub kernel: String,
+    /// Gaussian blur of the pattern, in supersampled pixels.
+    pub blur: f32,
+}
+
+impl Default for ClearTypeOptions {
+    fn default() -> Self {
+        Self {
+            kernel: String::new(),
+            blur: 1.0,
+        }
+    }
 }
 
 impl Default for RenderOptions {
@@ -82,6 +110,8 @@ impl Default for RenderOptions {
                 "DejaVu Sans".into(),
                 "sans-serif".into(),
             ],
+            lut: String::new(),
+            cleartype: None,
         }
     }
 }
@@ -154,7 +184,10 @@ impl Profile {
         let mut paths: Vec<PathBuf> = match std::fs::read_dir(&layers_dir) {
             Ok(rd) => rd
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .filter(|p| {
+                    p.extension()
+                        .is_some_and(|x| x == "toml" || x == SCRIPT_EXT)
+                })
                 .collect(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
@@ -165,11 +198,33 @@ impl Profile {
                 Vec::new()
             }
         };
-        paths.sort();
+        // Written layers first, so that a generator with the same name is the
+        // one reported.
+        paths.sort_by_key(|p| (p.extension().is_some_and(|x| x == SCRIPT_EXT), p.clone()));
         for path in paths {
             let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
                 continue;
             };
+            if path.extension().is_some_and(|x| x == SCRIPT_EXT) {
+                if layers.contains_key(&name) {
+                    errors.push(FileError {
+                        path,
+                        message: format!(
+                            "le calque « {name} » est à la fois écrit ({name}.toml) et généré ({name}.{SCRIPT_EXT}) : garder un seul des deux"
+                        ),
+                    });
+                } else {
+                    layers.insert(
+                        name.clone(),
+                        Layer {
+                            name,
+                            generated: true,
+                            ..Default::default()
+                        },
+                    );
+                }
+                continue;
+            }
             let parsed = std::fs::read_to_string(&path)
                 .map_err(|e| e.to_string())
                 .and_then(|t| toml::from_str::<Layer>(&t).map_err(|e| e.to_string()));
@@ -191,6 +246,13 @@ impl Profile {
         } else {
             Err(LoadError(errors))
         }
+    }
+
+    /// Path of the script that generates the layer `name`.
+    pub fn layer_script_path(&self, name: &str) -> PathBuf {
+        self.dir
+            .join(LAYERS_DIR)
+            .join(format!("{name}.{SCRIPT_EXT}"))
     }
 
     /// Path of the script named `name`.
@@ -308,5 +370,18 @@ mod tests {
         write(tmp.path(), "layers/B.toml", "fill = []\n");
         let err = Profile::load(tmp.path()).unwrap_err();
         assert_eq!(err.0.len(), 2, "{err}");
+    }
+
+    #[test]
+    fn layer_scripts_are_generated_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "deck.toml", "stack = [\"Pavé\"]\n");
+        write(tmp.path(), "layers/Pavé.luau", "return {}\n");
+        let p = Profile::load(tmp.path()).unwrap();
+        assert!(p.layers["Pavé"].generated);
+        assert!(p.warnings().is_empty(), "{:?}", p.warnings());
+        write(tmp.path(), "layers/Pavé.toml", "fill = []\n");
+        let err = Profile::load(tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("à la fois écrit"), "{err}");
     }
 }

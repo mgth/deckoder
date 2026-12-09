@@ -22,6 +22,12 @@
 //! Every call runs under a time budget and the whole VM under a memory limit: a
 //! faulty script marks its key in error, it never blocks the deck.
 
+mod generate;
+mod types;
+
+pub use generate::generate_layer;
+pub use types::{ButtonType, ParamKind, ParamSpec};
+
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
@@ -85,11 +91,16 @@ struct Module {
     source: String,
     /// The table the script returned, or why there is none.
     table: Result<Table, String>,
+    /// The button type the script declares.
+    button: Option<ButtonType>,
 }
 
 struct Instance {
     script: String,
+    /// The button's own parameters.
     params: BTreeMap<String, toml::Value>,
+    /// What `key.params` holds: the button's parameters and the type's defaults.
+    effective: BTreeMap<String, toml::Value>,
     key: Table,
     overlay: Appearance,
     /// Last failure of each function (`key` for an invalid appearance field). An
@@ -161,12 +172,26 @@ impl ScriptHost {
             }
             let module = match source {
                 Ok(src) => {
-                    let table = self.compile(name, &src);
-                    Module { source: src, table }
+                    let (table, button) = match self.compile(name, &src) {
+                        Ok(t) => match types::read(&self.lua, &t) {
+                            Ok(b) => (Ok(t), b),
+                            Err(e) => (
+                                Err(format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT} : {e}")),
+                                None,
+                            ),
+                        },
+                        Err(e) => (Err(e), None),
+                    };
+                    Module {
+                        source: src,
+                        table,
+                        button,
+                    }
                 }
                 Err(e) => Module {
                     source: String::new(),
                     table: Err(e),
+                    button: None,
                 },
             };
             if let Err(e) = &module.table {
@@ -189,31 +214,40 @@ impl ScriptHost {
         }
         *self.shared.visible.borrow_mut() = visible.to_vec();
         for (k, b) in wanted {
+            let (effective, missing) = self.complete(&b.script, &b.params);
             match self.instances.get_mut(&k) {
                 Some(inst) => {
-                    if inst.params != b.params {
-                        inst.params = b.params.clone();
-                        if let Ok(p) = self.lua.to_value(&b.params) {
-                            let _ = inst.key.raw_set("params", p);
-                        }
-                        inst.next_tick = Some(now);
-                    }
+                    inst.params = b.params.clone();
                     if reloaded.contains(&inst.script) {
                         inst.errors.clear();
                         inst.next_tick = Some(now);
                     }
+                    if inst.effective != effective {
+                        if let Ok(p) = self.lua.to_value(&effective) {
+                            let _ = inst.key.raw_set("params", p);
+                        }
+                        inst.effective = effective;
+                        inst.next_tick = Some(now);
+                    }
+                    if set_missing(inst, missing) {
+                        self.generation += 1;
+                    }
                 }
                 None => {
-                    let Ok(key) = self.new_key(b) else { continue };
+                    let Ok(key) = self.new_key(b, &effective) else {
+                        continue;
+                    };
                     let mut inst = Instance {
                         script: b.script.clone(),
                         params: b.params.clone(),
+                        effective,
                         key,
                         overlay: Appearance::default(),
                         errors: BTreeMap::new(),
                         last_tick: now,
                         next_tick: Some(now),
                     };
+                    set_missing(&mut inst, missing);
                     self.call(&mut inst, "init", None);
                     self.instances.insert(k, inst);
                     self.generation += 1;
@@ -376,10 +410,27 @@ impl ScriptHost {
         }
     }
 
-    fn new_key(&self, b: &Binding) -> mlua::Result<Table> {
+    /// The button type `script` declares, once the script is loaded.
+    pub fn button_type(&self, script: &str) -> Option<&ButtonType> {
+        self.modules.get(script)?.button.as_ref()
+    }
+
+    /// Parameters with the type's defaults, and the required ones missing.
+    fn complete(
+        &self,
+        script: &str,
+        params: &BTreeMap<String, toml::Value>,
+    ) -> (BTreeMap<String, toml::Value>, Vec<String>) {
+        match self.button_type(script) {
+            Some(t) => t.complete(params),
+            None => (params.clone(), Vec::new()),
+        }
+    }
+
+    fn new_key(&self, b: &Binding, params: &BTreeMap<String, toml::Value>) -> mlua::Result<Table> {
         let key = self.lua.create_table()?;
         key.raw_set("state", self.lua.create_table()?)?;
-        key.raw_set("params", self.lua.to_value(&b.params)?)?;
+        key.raw_set("params", self.lua.to_value(params)?)?;
         key.raw_set("pos", b.pos.to_string())?;
         key.raw_set("layer", b.layer.as_str())?;
         Ok(key)
@@ -448,6 +499,34 @@ impl ScriptHost {
             (true, ..) => Some(now),
         };
     }
+}
+
+/// Records the required parameters a key misses as its `params` error. Returns
+/// whether that changed.
+fn set_missing(inst: &mut Instance, missing: Vec<String>) -> bool {
+    let error = match missing.as_slice() {
+        [] => None,
+        [one] => Some(format!("paramètre « {one} » manquant")),
+        many => Some(format!("paramètres manquants : {}", many.join(", "))),
+    };
+    let before = inst.errors.get("params").cloned();
+    match &error {
+        Some(e) => {
+            inst.errors.insert("params".into(), e.clone());
+        }
+        None => {
+            inst.errors.remove("params");
+        }
+    }
+    before != error
+}
+
+/// The button type a script declares, without running anything but its top
+/// level: for the editor's palette.
+pub fn describe(name: &str, source: &str) -> Result<Option<ButtonType>, String> {
+    let host = ScriptHost::new();
+    let table = host.compile(name, source)?;
+    types::read(&host.lua, &table).map_err(|e| format!("{SCRIPTS_DIR}/{name}.{SCRIPT_EXT} : {e}"))
 }
 
 impl Default for ScriptHost {

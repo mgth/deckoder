@@ -5,6 +5,8 @@
 //! (transparent outside the rounded corners): the device composes it onto black, an
 //! editor onto its own background.
 
+pub mod color;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,6 +40,9 @@ pub struct Renderer {
     fonts: usvg::FontdbResolver,
     /// Loaded icons by resolved path; `None` for files that failed to load.
     icons: HashMap<PathBuf, Option<Rc<Icon>>>,
+    /// Colour correction for the deck's screen, when rendering for it.
+    lut: Option<color::Lut>,
+    cleartype: Option<color::ClearType>,
 }
 
 impl Renderer {
@@ -52,7 +57,43 @@ impl Renderer {
             icon_theme,
             fonts: usvg::FontdbResolver::system(),
             icons: HashMap::new(),
+            lut: None,
+            cleartype: None,
         }
+    }
+
+    /// Renders for the deck's screen (with the profile's LUT and ClearType,
+    /// relative to `base_dir`), or for a monitor with `None`. Returns what could
+    /// not be loaded.
+    pub fn set_device_colors(&mut self, base_dir: Option<&Path>) -> Vec<String> {
+        self.lut = None;
+        self.cleartype = None;
+        let Some(dir) = base_dir else {
+            return Vec::new();
+        };
+        let mut errors = Vec::new();
+        if !self.options.lut.is_empty() {
+            match color::Lut::load(&dir.join(&self.options.lut)) {
+                Ok(l) => self.lut = Some(l),
+                Err(e) => errors.push(e),
+            }
+        }
+        if let Some(ct) = &self.options.cleartype {
+            if ct.kernel.is_empty() {
+                self.cleartype = Some(color::ClearType::xl(ct.blur));
+            } else {
+                match color::ClearType::load(&dir.join(&ct.kernel), ct.blur) {
+                    Ok(c) => self.cleartype = Some(c),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        errors
+    }
+
+    /// Whether keys are rendered for the deck's screen.
+    pub fn device_colors(&self) -> bool {
+        self.lut.is_some() || self.cleartype.is_some()
     }
 
     pub fn options(&self) -> &RenderOptions {
@@ -125,14 +166,18 @@ impl Renderer {
         if marked {
             draw_error_mark(&mut pix, s);
         }
+        if let Some(lut) = &self.lut {
+            lut.apply(pix.data_mut());
+        }
         if self.options.corner_radius > 0.0 {
             round_corners(&mut pix, self.options.corner_radius * s);
         }
 
-        Rendered {
-            image: downscale(pix, size),
-            warnings,
-        }
+        let image = match &mut self.cleartype {
+            Some(ct) => ct.downscale(pix.data(), s as usize, SUPERSAMPLE as usize),
+            None => downscale(pix, size),
+        };
+        Rendered { image, warnings }
     }
 
     fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Icon>, String> {

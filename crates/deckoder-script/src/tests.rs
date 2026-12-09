@@ -283,3 +283,58 @@ fn desktop_api_queues_actions_and_reads_state() {
     h.press("Main", Pos::new(0, 0), &[]);
     assert!(h.error("Main", Pos::new(0, 0)).unwrap().contains("fort"));
 }
+
+const SITE: &str = r#"
+return {
+    button = {
+        label = "Site web",
+        params = {
+            { name = "url", kind = "text", label = "Adresse" },
+            { name = "titre", kind = "text?" },
+            { name = "taille", kind = "number", default = 0.3 },
+        },
+    },
+    tick = function(key)
+        key.text = (key.params.titre or key.params.url or "?") .. " " .. key.params.taille
+    end,
+    press = function(key) deck.open(key.params.url) end,
+}
+"#;
+
+#[test]
+fn button_types_fill_defaults_and_require_params() {
+    let mut h = ScriptHost::new();
+    let mut b = binding("site");
+    let src = SITE.to_owned();
+    let read = move |_: &str| Ok(src.clone());
+    h.sync(&[b.clone()], &read, &[]);
+    h.tick(Instant::now(), &[]);
+    let t = h.button_type("site").unwrap();
+    assert_eq!(t.label, "Site web");
+    assert_eq!(t.params.len(), 3);
+    assert!(t.params[0].required() && !t.params[1].required() && !t.params[2].required());
+    assert_eq!(t.params[1].kind, ParamKind::Text);
+    assert!(
+        h.error("Main", Pos::new(0, 0))
+            .unwrap()
+            .contains("« url » manquant"),
+        "{:?}",
+        h.error("Main", Pos::new(0, 0))
+    );
+    b.params
+        .insert("url".into(), toml::Value::String("https://kde.org".into()));
+    h.sync(&[b], &read, &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+    assert_eq!(text(&h).as_deref(), Some("https://kde.org 0.3"));
+}
+
+#[test]
+fn describe_reads_the_type_and_its_mistakes() {
+    let t = describe("site", SITE).unwrap().unwrap();
+    assert_eq!(t.params[2].default, Some(toml::Value::Float(0.3)));
+    assert_eq!(describe("c", COUNTER).unwrap(), None);
+    let bad = r#"return { button = { params = { { name = "x", kind = "texte" } } } }"#;
+    let e = describe("b", bad).unwrap_err();
+    assert!(e.contains("texte") && e.contains("scripts/b.luau"), "{e}");
+}
