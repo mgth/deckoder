@@ -254,13 +254,18 @@ return {
     },
 
     every = 1,
-    -- Cachée : en pause, ou au rythme de `intervalle_cache` (voir tick).
+    -- Cachée : en pause, ou au rythme de `intervalle_cache` (voir init).
     every_hidden = false,
+
+    -- Relancé quand les paramètres changent : la cadence cachée suit
+    -- `intervalle_cache` dès le départ, avant la première décision.
+    init = function(key)
+        local cache = key.params.intervalle_cache or 0
+        key.every_hidden = if cache > 0 then cache else false
+    end,
 
     tick = function(key)
         local p, s = key.params, key.state
-        -- 0 ou vide : en pause.
-        key.every_hidden = if (p.intervalle_cache or 0) > 0 then p.intervalle_cache else false
         local hote = string.gsub(p.hote, "/+$", "")
         -- Une réponse arrive toujours en moins de 10 s ; au-delà, elle s'est perdue
         -- (script rechargé entre-temps).

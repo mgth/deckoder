@@ -90,6 +90,11 @@ impl Default for Favicons {
 
 impl Favicons {
     /// Icons kept in `dir`; `None` looks for no icon.
+    /// Where the icons are stored, if anywhere.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     pub fn new(dir: Option<PathBuf>) -> Self {
         let (tx, rx) = channel();
         Self {
@@ -239,15 +244,19 @@ pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
 
 /// The icons to try for the site at `home`, given its page as it answered
 /// (address reached, HTML): at most [`MAX_CANDIDATES`] the page declares, then
-/// `/favicon.ico`. A site reached over https never gets its icon over http.
+/// `/favicon.ico`. A site reached over https, asked for or after a redirect,
+/// never gets its icon over http.
 fn candidates(home: &Uri, page: Option<(&Uri, &str)>) -> Vec<String> {
     let secure = |u: &str| {
         u.get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     };
-    let https = secure(&home.to_string());
-    let mut out: Vec<String> = Vec::new();
     let base = page.map_or(home, |(uri, _)| uri);
+    let https = [home, base].iter().any(|u| {
+        u.scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"))
+    });
+    let mut out: Vec<String> = Vec::new();
     if let Some((uri, html)) = page {
         for c in icon_links(html).iter().filter_map(|h| join(uri, h)) {
             if out.len() == MAX_CANDIDATES {
@@ -412,9 +421,13 @@ fn attributes(tag: &str) -> Vec<(String, String)> {
     out
 }
 
-/// `href` made absolute against the page at `base`; only web addresses.
+/// `href` made absolute against the page at `base`, as RFC 3986 (section 5.2)
+/// resolves references: only `.` and `..` segments are removed, so empty
+/// segments stay, and a lone query keeps the page's path. Only web addresses;
+/// the fragment, never sent, is dropped.
 pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
     let href = href.trim();
+    let href = href.split_once('#').map_or(href, |(h, _)| h);
     if is_web_url(href) {
         return Some(href.to_owned());
     }
@@ -424,7 +437,7 @@ pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
         return is_web_url(&url).then_some(url);
     }
     if href
-        .split(['/', '?', '#'])
+        .split(['/', '?'])
         .next()
         .is_some_and(|first| first.contains(':'))
     {
@@ -432,39 +445,59 @@ pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
         return None;
     }
     let authority = base.authority()?;
-    let (path, query) = match href.find(['?', '#']) {
-        Some(i) => (&href[..i], &href[i..]),
-        None => (href, ""),
+    let (path, query) = match href.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (href, None),
     };
-    let full = if path.starts_with('/') {
-        path.to_owned()
+    let (path, query) = if path.is_empty() {
+        (base.path().to_owned(), query.or(base.query()))
+    } else if path.starts_with('/') {
+        (remove_dot_segments(path), query)
     } else {
+        // Merged with the page's directory.
         let page = base.path();
         let dir = &page[..page.rfind('/').map_or(0, |i| i + 1)];
         let dir = if dir.is_empty() { "/" } else { dir };
-        format!("{dir}{path}")
+        (remove_dot_segments(&format!("{dir}{path}")), query)
     };
-    // Resolve `.` and `..`.
-    let mut segs: Vec<&str> = Vec::new();
-    let parts: Vec<&str> = full.split('/').collect();
-    for (i, s) in parts.iter().enumerate() {
-        match *s {
-            "." => {}
-            ".." => {
-                segs.pop();
-            }
-            "" if i > 0 && i + 1 < parts.len() => {}
-            s => segs.push(s),
+    let query = query.map(|q| format!("?{q}")).unwrap_or_default();
+    Some(format!("{scheme}://{authority}{path}{query}"))
+}
+
+/// RFC 3986, section 5.2.4: `path` without its `.` and `..` segments.
+fn remove_dot_segments(path: &str) -> String {
+    fn pop(out: &mut String) {
+        out.truncate(out.rfind('/').unwrap_or(0));
+    }
+    let mut input = path;
+    let mut out = String::new();
+    while !input.is_empty() {
+        if let Some(rest) = input
+            .strip_prefix("../")
+            .or_else(|| input.strip_prefix("./"))
+        {
+            input = rest;
+        } else if input.starts_with("/./") {
+            input = &input[2..];
+        } else if input == "/." {
+            input = "/";
+        } else if input.starts_with("/../") {
+            input = &input[3..];
+            pop(&mut out);
+        } else if input == "/.." {
+            input = "/";
+            pop(&mut out);
+        } else if input == "." || input == ".." {
+            input = "";
+        } else {
+            // The first segment, with its leading slash.
+            let start = usize::from(input.starts_with('/'));
+            let end = input[start..].find('/').map_or(input.len(), |i| i + start);
+            out.push_str(&input[..end]);
+            input = &input[end..];
         }
     }
-    let mut path = segs.join("/");
-    if !path.starts_with('/') {
-        path.insert(0, '/');
-    }
-    if matches!(parts.last(), Some(&".") | Some(&"..")) {
-        path.push('/');
-    }
-    Some(format!("{scheme}://{authority}{path}{query}"))
+    out
 }
 
 #[cfg(test)]
@@ -532,6 +565,62 @@ mod tests {
         assert_eq!(j("javascript:alert(1)"), None);
         let root: Uri = "http://ex.org".parse().unwrap();
         assert_eq!(join(&root, "i.ico").as_deref(), Some("http://ex.org/i.ico"));
+    }
+
+    /// A redirect goes where it says: a lone query keeps the path, empty
+    /// segments stay (RFC 3986, section 5.4).
+    #[test]
+    fn references_keep_the_exact_path() {
+        let api: Uri = "http://ex.org/api/items?page=1".parse().unwrap();
+        assert_eq!(
+            join(&api, "?page=2").as_deref(),
+            Some("http://ex.org/api/items?page=2")
+        );
+        assert_eq!(
+            join(&api, "").as_deref(),
+            Some("http://ex.org/api/items?page=1")
+        );
+        assert_eq!(
+            join(&api, "#haut").as_deref(),
+            Some("http://ex.org/api/items?page=1")
+        );
+        assert_eq!(join(&api, "/a//b").as_deref(), Some("http://ex.org/a//b"));
+        assert_eq!(
+            join(&api, "x//y/../z").as_deref(),
+            Some("http://ex.org/api/x//z")
+        );
+        // The examples of the RFC.
+        let base: Uri = "http://a/b/c/d;p?q".parse().unwrap();
+        for (r, t) in [
+            ("g", "http://a/b/c/g"),
+            ("./g", "http://a/b/c/g"),
+            ("g/", "http://a/b/c/g/"),
+            ("/g", "http://a/g"),
+            ("?y", "http://a/b/c/d;p?y"),
+            ("g?y", "http://a/b/c/g?y"),
+            ("#s", "http://a/b/c/d;p?q"),
+            (";x", "http://a/b/c/;x"),
+            ("", "http://a/b/c/d;p?q"),
+            (".", "http://a/b/c/"),
+            ("./", "http://a/b/c/"),
+            ("..", "http://a/b/"),
+            ("../g", "http://a/b/g"),
+            ("../..", "http://a/"),
+            ("../../g", "http://a/g"),
+            ("../../../g", "http://a/g"),
+            ("/./g", "http://a/g"),
+            ("/../g", "http://a/g"),
+            ("g.", "http://a/b/c/g."),
+            ("..g", "http://a/b/c/..g"),
+            ("./../g", "http://a/b/g"),
+            ("./g/.", "http://a/b/c/g/"),
+            ("g/./h", "http://a/b/c/g/h"),
+            ("g/../h", "http://a/b/c/h"),
+            ("g;x=1/../y", "http://a/b/c/y"),
+            ("g?y/./x", "http://a/b/c/g?y/./x"),
+        ] {
+            assert_eq!(join(&base, r).as_deref(), Some(t), "{r}");
+        }
     }
 
     fn png(size: u32) -> Vec<u8> {
@@ -645,6 +734,12 @@ mod tests {
             <link rel="icon" href="//cdn.ex.org/b.png">"#;
         assert_eq!(
             candidates(&home, Some((&home, html))),
+            ["https://cdn.ex.org/b.png", "https://ex.org/favicon.ico"]
+        );
+        // Asked over http, the site answered over https: its page decides.
+        let http: Uri = "http://ex.org/".parse().unwrap();
+        assert_eq!(
+            candidates(&http, Some((&home, html))),
             ["https://cdn.ex.org/b.png", "https://ex.org/favicon.ico"]
         );
     }

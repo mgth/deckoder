@@ -1,7 +1,7 @@
 //! Scripts in the editor: unsaved text, the code panel, the inspector section.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use deckoder_engine::ScriptError;
 use deckoder_model::{Button, LAYERS_DIR, Profile, SCRIPT_EXT, SCRIPTS_DIR, valid_layer_name};
@@ -18,12 +18,50 @@ pub fn layer_script(layer: &str) -> String {
 
 /// File of a script: `scripts/<name>.luau`, or `layers/<layer>.luau` for a
 /// layer generator. The name is checked as the engine checks it: a simple file
-/// name, so that the path stays in the directory of its kind.
+/// name, so that the path stays in the directory of its kind. On disk, neither
+/// that directory nor an existing file may lead out of it through a symbolic
+/// link (an imported profile could hold one).
 pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
-    match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
-        Some(layer) if valid_layer_name(layer) => Ok(profile.layer_script_path(layer)),
-        None if valid_layer_name(name) => Ok(profile.script_path(name)),
-        _ => Err(format!("nom de script invalide : « {name} »")),
+    let path = match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
+        Some(layer) if valid_layer_name(layer) => profile.layer_script_path(layer),
+        None if valid_layer_name(name) => profile.script_path(name),
+        _ => return Err(format!("nom de script invalide : « {name} »")),
+    };
+    confined(&profile.dir, &path).map_err(|e| format!("{} : {e}", script_display(name)))?;
+    Ok(path)
+}
+
+/// Checks that `path`, a file of a directory of the profile `root`, stays in
+/// that directory once symbolic links are followed. What does not exist yet is
+/// accepted: the editor creates it there.
+pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
+    let outside = || "lien symbolique vers l'extérieur du profil, refusé".to_owned();
+    let (Some(dir), Some(kind)) = (path.parent(), path.parent().and_then(Path::file_name)) else {
+        return Err(outside());
+    };
+    let Some(root) = resolve(root)? else {
+        return Ok(());
+    };
+    let expected = root.join(kind);
+    match resolve(dir)? {
+        Some(d) if d == expected => {}
+        Some(_) => return Err(outside()),
+        None => return Ok(()),
+    }
+    match resolve(path)? {
+        Some(f) if f.parent() == Some(expected.as_path()) => Ok(()),
+        Some(_) => Err(outside()),
+        None => Ok(()),
+    }
+}
+
+/// Where `p` leads once symbolic links are followed; `None` if nothing is
+/// there. A link that leads nowhere is an error, not an absent file.
+fn resolve(p: &Path) -> Result<Option<PathBuf>, String> {
+    match std::fs::symlink_metadata(p) {
+        Ok(_) => p.canonicalize().map(Some).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 
@@ -613,6 +651,7 @@ fn param_field(
                 if ui.checkbox(&mut on, "").changed() {
                     params.insert(spec.name.clone(), toml::Value::Boolean(on));
                 }
+                reset_button(ui, params, spec);
                 clear_button(ui, params, spec);
             }
             ParamKind::Number => {
@@ -635,15 +674,7 @@ fn param_field(
                     };
                     params.insert(spec.name.clone(), v);
                 }
-                if current.is_some()
-                    && spec.default.is_some()
-                    && ui
-                        .small_button("↺")
-                        .on_hover_text("Valeur par défaut")
-                        .clicked()
-                {
-                    params.remove(&spec.name);
-                }
+                reset_button(ui, params, spec);
                 clear_button(ui, params, spec);
             }
             ParamKind::Secret => {
@@ -747,6 +778,20 @@ fn param_field(
                     .color(Color32::from_rgb(240, 90, 90)),
             );
         });
+    }
+}
+
+/// Removes a parameter set over its declared default, which then applies
+/// again, its later changes in the script included.
+fn reset_button(ui: &mut Ui, params: &mut BTreeMap<String, toml::Value>, spec: &ParamSpec) {
+    if spec.default.is_some()
+        && params.contains_key(&spec.name)
+        && ui
+            .small_button("↺")
+            .on_hover_text("Valeur par défaut")
+            .clicked()
+    {
+        params.remove(&spec.name);
     }
 }
 
@@ -1141,6 +1186,63 @@ mod tests {
         assert_eq!(s.save(&profile).unwrap(), 0);
     }
 
+    /// A directory or a file of the profile that is a symbolic link out of it
+    /// is neither read nor written; links that stay inside are followed.
+    #[test]
+    fn script_links_out_of_the_profile_are_refused() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("ailleurs");
+        std::fs::create_dir_all(&outside).unwrap();
+        let theirs = r#"return { button = { label = "Hors profil" } }"#;
+        std::fs::write(outside.join("x.luau"), theirs).unwrap();
+        std::fs::write(outside.join("Pavé.luau"), theirs).unwrap();
+
+        // The directories themselves are links.
+        let linked = tmp.path().join("lié");
+        std::fs::create_dir_all(&linked).unwrap();
+        symlink(&outside, linked.join("scripts")).unwrap();
+        symlink(&outside, linked.join("layers")).unwrap();
+        let profile = empty_profile(&linked);
+        let mut s = Scripts::default();
+        for name in ["x", "layers/Pavé", "neuf"] {
+            assert!(script_file(&profile, name).is_err(), "{name}");
+            assert!(s.open(&profile, name).is_err(), "{name}");
+            assert!(s.button_type(&profile, name).is_none(), "{name}");
+        }
+
+        // A file that is a link out, or a link that leads nowhere.
+        let dir = tmp.path().join("profil");
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("scripts/horloge.luau"), "return {}\n").unwrap();
+        symlink(outside.join("x.luau"), dir.join("scripts/x.luau")).unwrap();
+        symlink(outside.join("absent.luau"), dir.join("scripts/mort.luau")).unwrap();
+        symlink("horloge.luau", dir.join("scripts/alias.luau")).unwrap();
+        let profile = empty_profile(&dir);
+        for name in ["x", "mort"] {
+            assert!(script_file(&profile, name).is_err(), "{name}");
+        }
+        assert!(script_file(&profile, "alias").is_ok());
+        // Reached through a link to the profile itself: still inside.
+        symlink(&dir, tmp.path().join("raccourci")).unwrap();
+        assert!(script_file(&empty_profile(&tmp.path().join("raccourci")), "horloge").is_ok());
+
+        // A script opened before its directory became a link is not written
+        // there.
+        let later = tmp.path().join("plus-tard");
+        std::fs::create_dir_all(&later).unwrap();
+        let profile = empty_profile(&later);
+        let mut s = Scripts::default();
+        s.create(&profile, "y").unwrap();
+        symlink(&outside, later.join("scripts")).unwrap();
+        assert!(s.save(&profile).is_err());
+        assert!(!outside.join("y.luau").exists());
+        assert_eq!(
+            std::fs::read_to_string(outside.join("x.luau")).unwrap(),
+            theirs
+        );
+    }
+
     /// A value typed or shown for one secret is dropped when the name or the
     /// button changes, so that it cannot be stored under another name.
     #[test]
@@ -1231,6 +1333,35 @@ mod tests {
         assert!(!params.contains_key("intervalle_cache"), "{params:?}");
         assert!(!params.contains_key("calque"), "{params:?}");
         assert_eq!(params["cible"].as_str(), Some("Main"));
+    }
+
+    /// A boolean or a number set over its declared default can be reset to it.
+    #[test]
+    fn overridden_defaults_can_be_reset() {
+        let src = r#"return { button = { params = {
+            { name = "gras", kind = "bool", default = true },
+            { name = "pas", kind = "number", default = 1 },
+        } } }"#;
+        let t = deckoder_script::describe("compteur", src).unwrap().unwrap();
+        let mut params = BTreeMap::from([
+            ("gras".to_string(), toml::Value::Boolean(false)),
+            ("pas".to_string(), toml::Value::Integer(5)),
+        ]);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        let mut f = |ui: &mut Ui| {
+            for spec in &t.params {
+                param_field(ui, "Main 1,1", &mut params, spec, &[]);
+            }
+        };
+        frame(&ctx, vec![], &mut f);
+        let reset = |i: &egui::WidgetInfo| i.label.as_deref() == Some("↺");
+        assert!(click(&ctx, reset, &mut f));
+        assert!(click(&ctx, reset, &mut f));
+        // Both at their default: no reset left.
+        assert!(!click(&ctx, reset, &mut f));
+        drop(f);
+        assert!(params.is_empty(), "{params:?}");
     }
 
     #[test]

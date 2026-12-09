@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
-use deckoder_engine::{Engine, Grid, favicon};
+use deckoder_engine::{Engine, Grid, Network, favicon};
 use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
 use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
+use deckoder_render::Renderer;
 use notify::{EventKind, RecursiveMode, Watcher};
 
 /// Time the profile must stay unchanged before it is reloaded: an editor saving a
@@ -29,6 +30,9 @@ use notify::{EventKind, RecursiveMode, Watcher};
 const RELOAD_DELAY: Duration = Duration::from_millis(250);
 /// Longest wait of the main loop.
 const POLL: Duration = Duration::from_millis(50);
+/// The answer of the scripts' requests in `check` and `snapshot`.
+const SIMULATION: &str = "simulation hors ligne : aucune requête n'est envoyée";
+const SIMULATION_READS: &str = "simulation : seules les lectures (GET, HEAD) sont envoyées";
 
 #[derive(Parser)]
 #[command(version, about = "Pilote un Stream Deck à partir d'un profil Deckoder")]
@@ -163,9 +167,17 @@ fn load(dir: &Path) -> Result<Profile> {
 }
 
 /// Problems of the profile as the deck runs it: an engine that records actions
-/// instead of running them generates the layers and ticks the scripts once.
+/// instead of running them generates the layers, ticks the scripts once, and
+/// the keys of the first screen are drawn.
 fn find_problems(profile: Profile) -> (Engine, Vec<String>) {
-    let mut engine = Engine::new(profile, Grid::XL, Box::new(RecordingPlatform::default()));
+    // A simulation: its scripts reach no network, from their `init` on.
+    let platform = Box::new(RecordingPlatform::default());
+    let mut engine = Engine::with_network(
+        profile,
+        Grid::XL,
+        platform,
+        Network::Offline(SIMULATION.into()),
+    );
     engine.set_device_colors(true);
     engine.tick(Instant::now());
     // The profile with its generated layers.
@@ -175,41 +187,68 @@ fn find_problems(profile: Profile) -> (Engine, Vec<String>) {
         Some((layer, pos)) => format!("calque « {layer} », touche {pos} : {}", e.message),
         None => format!("{} : {}", e.script, e.message),
     }));
+    // What the deck would show: icons that cannot be found or read, fonts…
+    // (The engine only logs them as it draws.)
+    let grid = engine.grid();
+    let profile = engine.profile();
+    let mut renderer = Renderer::new(profile.settings.render.clone());
+    for i in 0..grid.key_count() {
+        let pos = Pos::from_index(i, grid.cols);
+        if let Some(a) = engine.appearance(pos) {
+            let drawn = renderer.render(&a, &profile.dir, grid.key_size);
+            out.extend(
+                drawn
+                    .warnings
+                    .into_iter()
+                    .map(|w| format!("touche {pos} : {w}")),
+            );
+        }
+    }
     (engine, out)
 }
 
 /// Prints the layers and the problems of the profile; true if there are none.
 fn check(dir: PathBuf) -> Result<bool> {
     let profile = open(&dir)?;
-    let stack = profile.settings.stack.clone();
     let (engine, problems) = find_problems(profile);
     for p in &problems {
         tracing::warn!("{p}");
     }
-    println!(
+    for line in report(&dir, &engine, &problems) {
+        println!("{line}");
+    }
+    Ok(problems.is_empty())
+}
+
+/// What `check` prints: the layers as the daemon starts with them, then the
+/// count of problems.
+fn report(dir: &Path, engine: &Engine, problems: &[String]) -> Vec<String> {
+    let layers = &engine.profile().layers;
+    let mut out = vec![format!(
         "Profil {} : {} calques",
         dir.display(),
-        engine.profile().layers.len()
-    );
-    for layer in engine.profile().layers.values() {
-        let start = if stack.contains(&layer.name) {
+        layers.len()
+    )];
+    for layer in layers.values() {
+        // The stack as built, exclusive groups applied.
+        let start = if engine.stack().is_visible(&layer.name) {
             " (visible au démarrage)"
         } else {
             ""
         };
         let generated = if layer.generated { ", généré" } else { "" };
-        println!(
+        out.push(format!(
             "  {} : {} touches{generated}{start}",
             layer.name,
             layer.buttons.len()
-        );
+        ));
     }
-    if problems.is_empty() {
-        println!("Aucun problème.");
+    out.push(if problems.is_empty() {
+        "Aucun problème.".into()
     } else {
-        println!("{} problème(s), détaillés ci-dessus.", problems.len());
-    }
-    Ok(problems.is_empty())
+        format!("{} problème(s), détaillés ci-dessus.", problems.len())
+    });
+    out
 }
 
 fn snapshot(
@@ -220,13 +259,20 @@ fn snapshot(
     device_colors: bool,
 ) -> Result<()> {
     let profile = load(&dir)?;
-    let mut engine = Engine::new(profile, grid, Box::new(RecordingPlatform::default()));
+    // A simulation: from their `init` on, its scripts only send safe reads
+    // (GET, HEAD), so that the image shows live data while nothing that acts
+    // goes out next to the deck's own requests.
+    let platform = Box::new(RecordingPlatform::default());
+    let mut engine = Engine::with_network(
+        profile,
+        grid,
+        platform,
+        Network::ReadOnly(SIMULATION_READS.into()),
+    );
     if device_colors {
         engine.set_device_colors(true);
     }
     engine.tick(Instant::now());
-    // A simulated press, like the editor's: its requests are not sent.
-    engine.set_script_events_offline(true);
     for &pos in presses {
         engine.press(pos);
         engine.release(pos);
@@ -271,7 +317,9 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     // One daemon at a time, decided before anything acts on the desktop.
     let socket = deckoder_ipc::socket_path();
     let instance = InstanceLock::acquire(&socket).map_err(|e| match e {
-        deckoder_ipc::BindError::Locked(_) => anyhow::anyhow!("{e} : rien n'a été lancé"),
+        deckoder_ipc::BindError::Locked(_) | deckoder_ipc::BindError::AlreadyRunning(_) => {
+            anyhow::anyhow!("{e} : rien n'a été lancé")
+        }
         e => anyhow::anyhow!("répertoire d'exécution : {e}"),
     })?;
     let profile = load(&dir)?;
@@ -300,10 +348,8 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     forward(win_rx, tx.clone(), Event::Window);
     // The lock state is known before the scripts start and the deck lights up.
     let (lock_tx, lock_rx) = channel();
-    let locked = deckoder_platform::session::watch_lock(lock_tx).unwrap_or_else(|e| {
-        tracing::warn!("{e} ; le verrouillage de session ne sera pas suivi");
-        false
-    });
+    // Unknown (no session bus yet…) counts as locked until known.
+    let locked = deckoder_platform::session::watch_lock(lock_tx);
     forward(lock_rx, tx.clone(), Event::Locked);
 
     let layout = Layout::detect(&keyboard);
@@ -545,5 +591,59 @@ mod tests {
         write(clean.path(), "deck.toml", "stack = [\"Main\"]\n");
         write(clean.path(), "layers/Main.toml", "fill = [\"1,1\"]\n");
         assert!(check(clean.path().to_path_buf()).unwrap());
+    }
+
+    /// `check` draws the first screen: a visible key whose icon is missing is a
+    /// problem, as on the deck; the same icon on a hidden layer is not drawn.
+    #[test]
+    fn check_draws_the_first_screen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nicon = \"icons/absente.svg\"\n",
+        );
+        write(
+            dir,
+            "layers/Cache.toml",
+            "[buttons.\"1,2\"]\nicon = \"icons/autre.svg\"\n",
+        );
+        let (_, problems) = find_problems(open(dir).unwrap());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("1,1") && problems[0].contains("absente.svg"),
+            "{problems:?}"
+        );
+        assert!(!check(dir.to_path_buf()).unwrap());
+    }
+
+    /// Two layers of an exclusive group in the start-up stack: only the one the
+    /// daemon shows is announced as visible.
+    #[test]
+    fn check_reports_the_stack_as_built() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(
+            dir,
+            "deck.toml",
+            "stack = [\"Main\", \"A\", \"B\"]\n\n[groups]\nmenu = [\"A\", \"B\"]\n",
+        );
+        for name in ["Main", "A", "B"] {
+            write(dir, &format!("layers/{name}.toml"), "fill = [\"1,1\"]\n");
+        }
+        let (engine, problems) = find_problems(open(dir).unwrap());
+        assert!(problems.is_empty(), "{problems:?}");
+        let lines = report(dir, &engine, &problems);
+        let visible = |name: &str| {
+            lines
+                .iter()
+                .find(|l| l.starts_with(&format!("  {name} :")))
+                .unwrap()
+                .contains("visible au démarrage")
+        };
+        assert!(visible("Main") && visible("B"), "{lines:?}");
+        assert!(!visible("A"), "{lines:?}");
     }
 }

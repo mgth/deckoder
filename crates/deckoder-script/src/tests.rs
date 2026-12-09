@@ -25,7 +25,7 @@ fn text(h: &ScriptHost) -> Option<String> {
 
 const COUNTER: &str = r#"
 return {
-    init = function(key) key.state.n = key.params.from or 0 end,
+    init = function(key) key.state.n = key.state.n or key.params.from or 0 end,
     tick = function(key) key.text = tostring(key.state.n) end,
     press = function(key) key.state.n += 1 end,
 }
@@ -1121,13 +1121,15 @@ fn answers_for_an_older_binding_are_dropped() {
             let Ok(mut s) = s else { return };
             let mut got = Vec::new();
             let _ = s.read_to_end(&mut got);
-            let _ = s.write_all(b"ancien");
+            let _ = s.write_all(&got);
         }
     });
+    // The server sends back what it got: the parameter of the binding.
     let src = format!(
         r#"return {{
             init = function(key)
-                net.tcp("127.0.0.1", {port}, "", function(key, r) key.state.got = r.data end)
+                net.tcp("127.0.0.1", {port}, key.params.hote or "ancien",
+                    function(key, r) key.state.got = r.data end)
             end,
             tick = function(key) key.text = key.state.got or "…" end,
         }}"#
@@ -1148,10 +1150,9 @@ fn answers_for_an_older_binding_are_dropped() {
             b.script = "t".into();
             h.sync(&[b], &|_| Ok(other.into()), &[]);
         }
-        h.tick(Instant::now(), &[]);
-        assert!(h.waiting.is_empty(), "{change}");
-        h.tick(Instant::now(), &[]);
-        assert_ne!(text(&h).as_deref(), Some("ancien"), "{change}");
+        let shown = tick_until_changed(&mut h, Some("…"));
+        let expected = if change == "params" { "autre" } else { "neuf" };
+        assert_eq!(shown.as_deref(), Some(expected), "{change}");
     }
 }
 
@@ -1220,7 +1221,8 @@ fn reloading_resets_what_the_script_set() {
     assert_eq!(h.next_deadline(), None, "the old pace is gone");
 }
 
-/// A script that did not load gets its `init` once it does, and only then.
+/// A script that did not load gets its `init` once it does, and only then;
+/// each reload runs it again, on the same state.
 #[test]
 fn a_fixed_script_gets_its_init() {
     let mut h = host_with("return {");
@@ -1230,10 +1232,144 @@ fn a_fixed_script_gets_its_init() {
     h.sync(&[binding("s")], &|_| Ok(fixed.into()), &[]);
     h.tick(Instant::now(), &[]);
     assert_eq!(text(&h).as_deref(), Some("1"));
+    h.sync(&[binding("s")], &|_| Ok(fixed.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("1"), "unchanged: no init");
     let edited = fixed.replace("tostring(key.state.n)", "'n' .. key.state.n");
     h.sync(&[binding("s")], &move |_| Ok(edited.clone()), &[]);
     h.tick(Instant::now(), &[]);
-    assert_eq!(text(&h).as_deref(), Some("n1"), "init once");
+    assert_eq!(text(&h).as_deref(), Some("n2"), "init again, state kept");
+}
+
+/// What `init` set comes back after a reload, as the new code sets it: an
+/// edit that changes nothing leaves the key as it was.
+#[test]
+fn reloading_runs_init_again() {
+    let src = "return {
+        init = function(key) key.text = 'étiquette'; key.every = 5 end,
+        tick = function(key) key.icon = 'star' end,
+    }";
+    let mut h = host_with(src);
+    h.tick(Instant::now(), &[]);
+    let before = (
+        h.overlay("Main", Pos::new(0, 0)).cloned(),
+        h.next_deadline(),
+    );
+    assert_eq!(
+        before.0.as_ref().unwrap().text.as_deref(),
+        Some("étiquette")
+    );
+    assert!(before.1.is_some());
+    let edited = format!("-- commentaire\n{src}");
+    h.sync(&[binding("s")], &move |_| Ok(edited.clone()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.overlay("Main", Pos::new(0, 0)).cloned(), before.0);
+    let next = h.next_deadline().expect("its pace again");
+    assert!(next > Instant::now() + Duration::from_secs(4), "every = 5");
+}
+
+/// New parameters rebuild the key too: `init` derives its fields from them,
+/// even while the key is hidden and paused.
+#[test]
+fn new_params_run_init_again() {
+    let src = "return {
+        every_hidden = false,
+        init = function(key)
+            key.every_hidden = if key.params.cache then key.params.cache else false
+        end,
+        tick = function(key) key.text = 'x' end,
+    }";
+    let mut h = ScriptHost::new();
+    h.set_shown(HashSet::new(), Instant::now());
+    h.sync(&[binding("s")], &|_| Ok(src.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_deadline(), None, "paused");
+    let mut b = binding("s");
+    b.params.insert("cache".into(), toml::Value::Integer(30));
+    h.sync(&[b], &|_| Ok(src.into()), &[]);
+    assert!(h.next_deadline().is_some(), "its hidden pace");
+    h.sync(&[binding("s")], &|_| Ok(src.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_deadline(), None, "paused again");
+}
+
+/// The Proxmox example keeps its hidden pace from the start: a key hidden at
+/// startup with `intervalle_cache` has a deadline, one without has none.
+#[test]
+fn pve_hidden_pace_holds_from_the_start() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    for (cache, paced) in [(Some(30), true), (None, false)] {
+        let mut h = ScriptHost::new();
+        h.set_network(Network::Offline("essai".into()));
+        h.set_shown(HashSet::new(), Instant::now());
+        let mut b = binding("pve");
+        b.params
+            .insert("hote".into(), "https://pve.invalid:8006".into());
+        if let Some(c) = cache {
+            b.params
+                .insert("intervalle_cache".into(), toml::Value::Integer(c));
+        }
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        h.tick(Instant::now(), &[]);
+        assert_eq!(h.next_deadline().is_some(), paced, "{cache:?}");
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+}
+
+/// A press called off gets `cancel`, not `release`: nothing it would have
+/// done happens, and what `cancel` asks is ignored.
+#[test]
+fn cancelled_presses_do_not_act() {
+    let src = "return {
+        press = function(key) key.state.down = true end,
+        release = function(key) deck.set_volume('toggle_mute') end,
+        cancel = function(key) key.state.down = nil; deck.launch('x') end,
+        tick = function(key) key.text = if key.state.down then 'tenue' else 'libre' end,
+    }";
+    let mut h = host_with(src);
+    let at = Pos::new(0, 0);
+    h.press("Main", at, &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("tenue"));
+    h.cancel("Main", at, &[]);
+    assert!(h.take_effects().is_empty());
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("libre"));
+    assert!(!h.release("Main", at, &[]), "nothing held any more");
+    h.cancel("Main", at, &[]);
+    assert!(h.take_effects().is_empty());
+}
+
+/// The examples that act on release forget a press called off.
+#[test]
+fn example_keys_forget_cancelled_presses() {
+    for (name, src) in [
+        (
+            "compteur",
+            include_str!("../../../examples/profile/scripts/compteur.luau"),
+        ),
+        (
+            "chrono",
+            include_str!("../../../examples/profile/scripts/chrono.luau"),
+        ),
+        (
+            "volume",
+            include_str!("../../../examples/profile/scripts/volume.luau"),
+        ),
+    ] {
+        let mut h = ScriptHost::new();
+        h.sync(&[binding(name)], &|_| Ok(src.into()), &[]);
+        h.tick(Instant::now(), &[]);
+        let before = text(&h);
+        h.press("Main", Pos::new(0, 0), &[]);
+        h.cancel("Main", Pos::new(0, 0), &[]);
+        // Past the long press of the counter and the chrono.
+        std::thread::sleep(Duration::from_millis(1100));
+        h.tick(Instant::now(), &[]);
+        assert_eq!(text(&h), before, "{name}");
+        assert!(h.take_effects().is_empty(), "{name}");
+        assert!(h.errors().is_empty(), "{name}: {:?}", h.errors());
+    }
 }
 
 /// Only the key that got the press gets the release.
@@ -1273,29 +1409,150 @@ fn example_keypad_fits_every_grid() {
     }
 }
 
-/// A preview whose presses also go to the deck answers their requests itself:
-/// only the deck sends them. Ticks still use the network.
+/// Offline, nothing is sent, whatever asks: `init`, a tick due to a press, a
+/// callback that tries again. Each gets the failure, with its reason.
 #[test]
-fn previewed_presses_do_not_send_requests() {
-    let src = r#"return {
-        press = function(key)
-            net.http("http://127.0.0.1:9/", function(key, r) key.text = r.error end)
+fn offline_hosts_send_nothing() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let src = format!(
+        r#"local function ask(key, why)
+            net.http("http://127.0.0.1:{port}/" .. why, function(key, r)
+                key.state.n = (key.state.n or 0) + 1
+                key.state.error = r.error
+                -- Tries again once, from the callback.
+                if key.state.n == 1 then ask(key, "encore") end
+            end)
+        end
+        return {{
+            init = function(key) ask(key, "init") end,
+            press = function(key) key.state.pressed = true end,
+            tick = function(key)
+                if key.state.pressed then key.state.pressed = false; ask(key, "tick") end
+                key.text = (key.state.n or 0) .. " " .. (key.state.error or "")
+            end,
+        }}"#
+    );
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("aperçu".into()));
+    h.sync(&[binding("s")], &move |_| Ok(src.clone()), &[]);
+    h.press("Main", Pos::new(0, 0), &[]);
+    for _ in 0..5 {
+        h.tick(Instant::now(), &[]);
+    }
+    assert_eq!(text(&h).as_deref(), Some("3 aperçu"));
+    assert!(h.waiting.is_empty());
+    assert!(listener.accept().is_err(), "nothing reached the server");
+}
+
+/// An answer asked by the old source of a script is dropped once the new one
+/// is in, even under the same name.
+#[test]
+fn answers_for_an_older_source_are_dropped() {
+    let old = "return {
+        init = function(key)
+            net.tcp('127.0.0.1', 9, '', function(key) key.state.got = 'ancien' end)
         end,
-    }"#;
-    let mut h = host_with(src);
-    h.set_events_offline(true);
-    h.press("Main", Pos::new(0, 0), &["Main".into()]);
+        tick = function(key) key.text = key.state.got or 'neuf' end,
+    }";
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("hors ligne".into()));
+    h.sync(&[binding("s")], &|_| Ok(old.into()), &[]);
+    assert_eq!(h.waiting.len(), 1, "answered at the next tick");
+    let new = "return { tick = function(key) key.text = key.state.got or 'neuf' end }";
+    h.sync(&[binding("s")], &|_| Ok(new.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    h.tick(Instant::now(), &[]);
+    assert!(h.waiting.is_empty());
+    assert_eq!(text(&h).as_deref(), Some("neuf"));
+}
+
+/// Headers are bounded in bytes too, and addresses and host names in length,
+/// before anything is copied: a large string reused as many values is an error.
+#[test]
+fn request_metadata_is_bounded() {
+    for (call, why) in [
+        (
+            "local h = {} for i = 1, 60 do h['x-' .. i] = big end
+             net.http('http://127.0.0.1:9/', { headers = h }, function() end)",
+            "en-têtes trop longs",
+        ),
+        (
+            "net.http('http://127.0.0.1:9/' .. big, function() end)",
+            "adresse trop longue",
+        ),
+        (
+            "net.tcp(big, 9, '', function() end)",
+            "nom d'hôte trop long",
+        ),
+        (
+            "net.http('http://127.0.0.1:9/', { method = big }, function() end)",
+            "méthode",
+        ),
+    ] {
+        let mut h = host_with(&format!(
+            "return {{ press = function(key)
+                local big = string.rep('x', 1000000)
+                {call}
+            end }}"
+        ));
+        h.press("Main", Pos::new(0, 0), &[]);
+        let e = h
+            .error("Main", Pos::new(0, 0))
+            .unwrap_or_default()
+            .to_owned();
+        assert!(e.contains(why), "{call}: {e}");
+        assert!(h.waiting.is_empty(), "{call}");
+    }
+    // Within the limits, headers go out as they are.
+    let mut h = host_with(
+        "return { press = function(key)
+            net.http('http://127.0.0.1:9/', { method = 'post', headers = { ['X-A'] = 1 } },
+                function() end)
+        end }",
+    );
+    h.set_network(Network::Offline("hors ligne".into()));
+    h.press("Main", Pos::new(0, 0), &[]);
+    assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+    assert_eq!(h.waiting.len(), 1);
+}
+
+/// A read-only network still sends safe reads (GET, HEAD) and answers the
+/// rest itself: what a preview needs while the deck sends the commands.
+#[test]
+fn read_only_hosts_send_only_reads() {
+    let port = fake_pve();
+    let src = format!(
+        r#"return {{
+            init = function(key)
+                local base = "http://127.0.0.1:{port}/"
+                net.http(base, function(key, r) key.state.get = r.error or tostring(r.status) end)
+                net.http(base, {{ method = "POST", body = "x" }}, function(key, r)
+                    key.state.post = r.error or tostring(r.status)
+                end)
+            end,
+            press = function(key)
+                net.tcp("127.0.0.1", {port}, "x", function(key, r) key.state.tcp = r.error or "envoyé" end)
+            end,
+            tick = function(key)
+                key.text = tostring(key.state.get) .. "|" .. tostring(key.state.post) .. "|" .. tostring(key.state.tcp)
+            end,
+        }}"#
+    );
+    let mut h = ScriptHost::new();
+    h.set_network(Network::ReadOnly("lecture seule".into()));
+    h.sync(&[binding("s")], &move |_| Ok(src.clone()), &[]);
+    h.press("Main", Pos::new(0, 0), &[]);
     let t0 = Instant::now();
     loop {
-        h.tick(Instant::now(), &["Main".into()]);
-        let text = h
-            .overlay("Main", Pos::new(0, 0))
-            .and_then(|a| a.text.clone());
-        if let Some(t) = text {
-            assert!(t.contains("envoyée par le deck"), "{t}");
+        h.tick(Instant::now(), &[]);
+        let t = text(&h).unwrap_or_else(|| "nil".into());
+        if !t.contains("nil") {
+            assert_eq!(t, "200|lecture seule|lecture seule");
             break;
         }
-        assert!(t0.elapsed() < Duration::from_secs(5), "no answer");
+        assert!(t0.elapsed() < Duration::from_secs(5), "{t}");
         std::thread::sleep(Duration::from_millis(5));
     }
 }

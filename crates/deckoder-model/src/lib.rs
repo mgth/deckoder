@@ -18,7 +18,7 @@ pub use action::{Action, LaunchMode, LayerOp, MAX_WAIT_SECONDS, Typed, is_web_ur
 pub use appearance::{Appearance, Color, ParseColorError, TextPosition};
 pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};
-pub use layer::{ActiveStyle, Button, Layer};
+pub use layer::{ActiveStyle, Button, Layer, UnknownKeys};
 pub use profile::{
     ClearTypeOptions, DECK_FILE, DeckSettings, FileError, KeyboardSettings, LAYERS_DIR, LoadError,
     MAX_CLEARTYPE_BLUR, Profile, RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,

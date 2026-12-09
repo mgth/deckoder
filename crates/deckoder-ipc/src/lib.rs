@@ -143,7 +143,8 @@ pub struct InstanceLock {
 
 impl InstanceLock {
     /// Takes the lock of the daemon listening on `socket`; fails at once if
-    /// another process has it.
+    /// another process has it, or if a daemon answers on the socket without it
+    /// (one started before the lock existed, still running across an upgrade).
     pub fn acquire(socket: &Path) -> Result<InstanceLock, BindError> {
         let dir = prepare_dir(socket).map_err(BindError::Io)?;
         let path = dir.join("deckoderd.lock");
@@ -160,6 +161,10 @@ impl InstanceLock {
             Ok(()) => {}
             Err(TryLockError::WouldBlock) => return Err(BindError::Locked(path)),
             Err(TryLockError::Error(e)) => return Err(BindError::Io(e)),
+        }
+        // Under the lock, so that no daemon can start listening meanwhile.
+        if UnixStream::connect(socket).is_ok() {
+            return Err(BindError::AlreadyRunning(socket.into()));
         }
         // For a person looking: which process holds it.
         let _ = file
@@ -185,7 +190,8 @@ impl Server {
     ) -> Result<Server, BindError> {
         let dir = prepare_dir(path).map_err(BindError::Io)?;
         assert_eq!(dir, lock.dir.as_path(), "lock taken for another socket");
-        // A daemon from before the lock existed.
+        // A daemon from before the lock existed, started since the lock was
+        // taken; `acquire` already looked once.
         if UnixStream::connect(path).is_ok() {
             return Err(BindError::AlreadyRunning(path.into()));
         }
@@ -436,6 +442,29 @@ mod tests {
         let server = Server::start(&path, &lock, channel().0, |e: ServerEvent| e).unwrap();
         assert!(UnixStream::connect(&path).is_ok());
         drop(server);
+    }
+
+    /// A daemon from before the lock existed listens without holding it: the
+    /// new one finds it when taking the lock, before anything else starts, and
+    /// leaves the lock free.
+    #[test]
+    fn lockless_daemon_is_found_by_the_lock() {
+        let tmp = runtime_dir();
+        let path = tmp.path().join("d/s.sock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let old = UnixListener::bind(&path).unwrap();
+        assert!(matches!(
+            InstanceLock::acquire(&path),
+            Err(BindError::AlreadyRunning(_))
+        ));
+        drop(old);
+        let lock = InstanceLock::acquire(&path).unwrap();
+        drop(Server::start(&path, &lock, channel().0, |e: ServerEvent| e).unwrap());
     }
 
     /// No socket in a directory others can enter or that is not the user's.

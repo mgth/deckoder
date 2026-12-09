@@ -21,6 +21,11 @@ return {
         end
     end,
 
+    -- Appui interrompu (deck débranché, session verrouillée) : rien ne change.
+    cancel = function(key)
+        key.state.down = nil
+    end,
+
     tick = function(key)
         local level, muted = deck.volume(device(key))
         local label = if key.params.micro then "Micro" else "Son"
