@@ -236,8 +236,17 @@ impl Platform for RecordingPlatform {
 
 /// Starts `cmd` in its own process group so that it outlives the daemon, and reaps it
 /// from a thread so that it does not stay a zombie.
-fn spawn_detached(mut cmd: Command, name: &str) -> Result<(), PlatformError> {
+///
+/// Under systemd the daemon is a service, and anything it starts would belong to the
+/// service's control group: stopping the service would kill it. The program then gets
+/// its own scope, `app-deckoder-<name>-<n>.scope`, as KDE's launcher does.
+fn spawn_detached(cmd: Command, name: &str) -> Result<(), PlatformError> {
     use std::os::unix::process::CommandExt;
+    let mut cmd = if std::env::var_os("INVOCATION_ID").is_some() && has_systemd_run() {
+        in_scope(&cmd, &scope_name(name))
+    } else {
+        cmd
+    };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -250,6 +259,53 @@ fn spawn_detached(mut cmd: Command, name: &str) -> Result<(), PlatformError> {
         let _ = child.wait();
     });
     Ok(())
+}
+
+fn has_systemd_run() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path).any(|d| d.join("systemd-run").is_file())
+        })
+    })
+}
+
+/// `app-deckoder-<name>-<n>.scope`, `name` reduced to the characters a unit name
+/// keeps as they are (`-` separates the fields, so it becomes `_` too).
+fn scope_name(program: &str) -> String {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let base = Path::new(program)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let base: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("app-deckoder-{base}-{}{n}.scope", std::process::id())
+}
+
+/// `cmd` run by `systemd-run --scope`, which moves itself into a new scope and then
+/// executes the program: same process, same environment and directory.
+fn in_scope(cmd: &Command, unit: &str) -> Command {
+    let mut out = Command::new("systemd-run");
+    out.args(["--user", "--scope", "--quiet", "--collect"])
+        .arg(format!("--unit={unit}"))
+        .arg("--")
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    if let Some(dir) = cmd.get_current_dir() {
+        out.current_dir(dir);
+    }
+    out
 }
 
 /// Expands a leading `~/` and `$VAR` / `${VAR}` references.
@@ -493,6 +549,42 @@ impl FromBytesCompat for std::ffi::OsStr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn programs_get_their_own_scope_under_systemd() {
+        let name = scope_name("~/bin/my-tool v2");
+        assert!(name.starts_with("app-deckoder-my_tool_v2-"), "{name}");
+        assert!(name.ends_with(".scope"));
+        assert_ne!(
+            name,
+            scope_name("~/bin/my-tool v2"),
+            "each launch has its own scope"
+        );
+
+        let mut cmd = Command::new("code");
+        cmd.args(["-n", "~/dev"]).current_dir("/srv");
+        let scoped = in_scope(&cmd, "app-deckoder-code-1.scope");
+        assert_eq!(scoped.get_program(), "systemd-run");
+        let args: Vec<_> = scoped
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--unit=app-deckoder-code-1.scope",
+                "--",
+                "code",
+                "-n",
+                "~/dev"
+            ]
+        );
+        assert_eq!(scoped.get_current_dir(), Some(Path::new("/srv")));
+    }
 
     #[test]
     fn expands_home_and_vars() {

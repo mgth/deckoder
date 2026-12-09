@@ -13,7 +13,7 @@ mod save;
 mod stack;
 mod system;
 
-pub use action::{Action, LaunchMode, LayerOp};
+pub use action::{Action, LaunchMode, LayerOp, MAX_WAIT_SECONDS};
 pub use appearance::{Appearance, Color, ParseColorError, TextPosition};
 pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};

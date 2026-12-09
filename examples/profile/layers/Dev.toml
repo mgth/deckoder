@@ -19,6 +19,20 @@ action = { type = "launch", program = "code", args = ["~/dev/deckoder"] }
 text = "Spatial"
 action = { type = "launch", program = "code", args = ["~/dev/spatial-renderer"] }
 
+# Séquence : ouvre un terminal, attend qu'il soit prêt, puis lance la compilation.
+[buttons."2,5"]
+text = "Build"
+icon = "run-build"
+
+[buttons."2,5".action]
+type = "sequence"
+actions = [
+    { type = "launch", program = "konsole", args = ["--workdir", "~/dev/deckoder"] },
+    { type = "wait", seconds = 1.0 },
+    { type = "type", text = "cargo build" },
+    { type = "keys", keys = "Return" },
+]
+
 # Bouton d'un type défini en script (scripts/raccourci.luau).
 [buttons."2,6"]
 script = "raccourci"

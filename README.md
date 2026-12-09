@@ -29,6 +29,24 @@ install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/de
 install -Dm644 assets/deckoder.desktop ~/.local/share/applications/deckoder.desktop
 ```
 
+### Démarrage automatique
+
+Le démon peut tourner en service utilisateur systemd, lancé avec la session
+graphique et relancé s'il s'arrête sur une erreur :
+
+```bash
+cargo install --locked --path crates/deckoderd          # ~/.cargo/bin/deckoderd
+install -Dm644 assets/deckoderd.service ~/.config/systemd/user/deckoderd.service
+systemctl --user daemon-reload
+systemctl --user enable --now deckoderd
+journalctl --user -u deckoderd -f                       # son journal
+```
+
+Arrêter d'abord un démon lancé à la main : un seul peut tenir le deck. Les
+programmes lancés par le deck reçoivent chacun leur scope systemd
+(`app-deckoder-<programme>-….scope`), comme ceux du lanceur de KDE :
+`systemctl --user restart deckoderd` ne les ferme pas.
+
 ## Éditeur
 
 `deckoder [-p <dossier>]` ouvre le profil (par défaut `~/.config/deckoder`). Un
@@ -120,7 +138,52 @@ perdre `key.state`.
 Les scripts sont relancés (`tick`) quand la fenêtre active change.
 
 Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (appui long :
-remise à zéro), `compteur`, `volume` (appui : couper, appui long : niveau fixe).
+remise à zéro), `compteur`, `volume` (appui : couper, appui long : niveau fixe),
+`meteo` (réseau, ci-dessous).
+
+### Réseau
+
+`net` interroge le réseau sans bloquer le deck : l'appel rend la main tout de
+suite, et la fonction de rappel reçoit plus tard la touche et la réponse. La
+touche est redessinée (`tick`) juste après.
+
+```lua
+net.http("https://api.open-meteo.com/v1/forecast?latitude=45.74&longitude=3.44&current=temperature_2m",
+    function(key, r)
+        if r.status == 200 then
+            key.state.temp = net.json_decode(r.body).current.temperature_2m
+        end
+    end)
+
+net.http(url, { method = "POST", headers = { ["Content-Type"] = "application/json" },
+                body = net.json_encode({ on = true }), timeout = 5 }, function(key, r) … end)
+
+net.tcp("localhost", 12345, "commande\n", function(key, r) print(r.data, r.error) end)
+```
+
+Une réponse HTTP donne `status` (0 sans réponse), `body`, `headers` (noms en
+minuscules) et `error` ; une réponse TCP donne `data` et `error`. `net.tcp`
+envoie les données, ferme son côté de la connexion et lit jusqu'à ce que le
+serveur ferme (5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
+tout, 1 Mio par réponse, 30 s par requête (10 s par défaut). `json_decode`
+donne `nil` pour `null`.
+
+https utilise TLS 1.3 seulement, avec l'échange de clés hybride post-quantique
+X25519MLKEM768 en premier : voir [docs/crypto.md](docs/crypto.md).
+
+### Autocomplétion
+
+`deckoderd luau-defs -o ~/.config/deckoder/deckoder.d.luau` écrit les
+définitions de l'API (`deck`, `key`, `net`, et `pos`, `layer`, `fs` pour les
+calques générés) pour [luau-lsp](https://github.com/JohnnyMorganz/luau-lsp).
+Dans Code-OSS, avec l'extension Luau :
+
+```json
+"luau-lsp.types.definitionFiles": ["~/.config/deckoder/deckoder.d.luau"]
+```
+
+Les types `ButtonScript` et `LayerDescription` décrivent ce que renvoient un
+script de touche et un générateur de calque : `return { … } :: ButtonScript`.
 
 ### Types de boutons
 
@@ -215,6 +278,22 @@ thème), `icon_scale`, `text` (`\n` pour plusieurs lignes), `text_position`
 | `type` | `text` | tape un texte |
 | `volume` | `change` (`"+5%"`, `"-5%"`, `"50%"`, `"mute"`, `"unmute"`, `"toggle_mute"`), `device` (`output`, `input`) | volume par défaut (PipeWire) |
 | `sequence` | `actions` | enchaîne plusieurs actions |
+| `wait` | `seconds` | dans une séquence, attend avant l'action suivante (10 min au plus) ; le deck reste utilisable |
+
+Une séquence s'écrit en table, une action par ligne :
+
+```toml
+[buttons."2,5".action]
+type = "sequence"
+actions = [
+    { type = "launch", program = "konsole" },
+    { type = "wait", seconds = 1.0 },
+    { type = "type", text = "cargo build" },
+    { type = "keys", keys = "Return" },
+]
+```
+
+L'éditeur la modifie étape par étape : type, champs, ordre (↑ ↓) et suppression.
 
 Les touches se nomment comme dans XKB (`a`, `F5`, `Return`, `Escape`, `Delete`,
 `Prior`, `XF86AudioMute`…), avec les modificateurs `ctrl`, `shift`, `alt`,
@@ -289,7 +368,7 @@ instance.
 | `deckoder-render` | rendu des touches (resvg, thème d'icônes, texte, coins arrondis), LUT et ClearType |
 | `deckoder-device` | Stream Deck (elgato-streamdeck), branchement à chaud |
 | `deckoder-platform` | programmes, fenêtres (KWin), clavier virtuel (uinput, xkbcommon), volume (wpctl), verrouillage |
-| `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck`, types de boutons, calques générés |
+| `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` et `net`, types de boutons, calques générés |
 | `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
 | `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
 | `deckoderd` | le démon |
@@ -297,6 +376,5 @@ instance.
 
 ## Pas encore là
 
-- Fichier de définitions `.d.luau` de l'API pour l'autocomplétion de luau-lsp.
-- Accès réseau depuis les scripts (l'exemple FreeCAD d'Automation passait par TCP).
-- Éditer les actions `sequence` dans l'éditeur (affichées, à modifier dans le fichier).
+- Vérifier les définitions `.d.luau` avec luau-lsp lui-même (elles sont
+  confrontées à l'API réelle par les tests, pas encore à l'analyseur).

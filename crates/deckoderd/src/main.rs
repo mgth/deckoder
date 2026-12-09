@@ -5,6 +5,7 @@
 //! deckoderd check                      load the profile and list its problems
 //! deckoderd snapshot -o deck.png       render the deck to an image, no device needed
 //!           [--press 4,2 --press …]    after simulating these presses (dry run)
+//! deckoderd luau-defs [-o file]        type definitions of the script API, for luau-lsp
 //! ```
 
 use std::path::PathBuf;
@@ -66,6 +67,12 @@ enum Cmd {
         #[arg(long)]
         device_colors: bool,
     },
+    /// Write the type definitions of the script API, for luau-lsp.
+    LuauDefs {
+        /// File to write (default: standard output).
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -74,6 +81,8 @@ fn main() -> Result<()> {
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
         )
         .with_target(false)
+        // No colour codes in the journal when run as a service.
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .init();
 
     let cli = Cli::parse();
@@ -84,6 +93,16 @@ fn main() -> Result<()> {
     match cli.command.unwrap_or(Cmd::Run { no_device: false }) {
         Cmd::Run { no_device } => run(dir, no_device),
         Cmd::Check => check(dir),
+        Cmd::LuauDefs { output: None } => {
+            print!("{}", deckoder_script::LUAU_DEFINITIONS);
+            Ok(())
+        }
+        Cmd::LuauDefs { output: Some(path) } => {
+            std::fs::write(&path, deckoder_script::LUAU_DEFINITIONS)
+                .with_context(|| format!("écriture de {}", path.display()))?;
+            println!("définitions écrites dans {}", path.display());
+            Ok(())
+        }
         Cmd::Snapshot {
             output,
             press,

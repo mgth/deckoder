@@ -20,9 +20,10 @@ action = { type = "launch", program = "firefox", mode = "toggle" }
 script = "compteur"
 params = { titre = "Cafés" }
 
+# Type de bouton défini en script (scripts/meteo.luau) qui interroge le réseau.
 [buttons."1,6"]
-icon = "weather-few-clouds"
-text = "Météo"
+script = "meteo"
+params = { latitude = 45.74, longitude = 3.44 }
 action = { type = "open", target = "https://meteofrance.com/previsions-meteo-france/neuville/63160" }
 
 # Touches animées par un script Luau (dossier scripts/).

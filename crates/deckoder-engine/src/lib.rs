@@ -11,11 +11,11 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, Cell, LAYERS_DIR, Layer, LayerOp, LayerStack, Pos, Profile, SCRIPT_EXT,
-    SCRIPTS_DIR, WindowInfo, valid_layer_name,
+    Action, Appearance, Cell, LAYERS_DIR, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS, Pos,
+    Profile, SCRIPT_EXT, SCRIPTS_DIR, WindowInfo, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -78,6 +78,8 @@ pub struct Engine {
     /// Generated layers by name: the source and grid they were made from, and
     /// the layer or why there is none.
     generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
+    /// The rest of sequences paused by a `wait`, and when to resume them.
+    waiting: Vec<(Instant, Vec<Action>)>,
 }
 
 impl Engine {
@@ -107,6 +109,7 @@ impl Engine {
             device_colors: false,
             color_errors: Vec::new(),
             generated: HashMap::new(),
+            waiting: Vec::new(),
         };
         engine.sync_scripts();
         engine
@@ -392,12 +395,40 @@ impl Engine {
             self.ticked_visible = visible.clone();
         }
         let changed = self.scripts.tick(now, &visible);
-        self.apply_script_effects() || changed
+        let resumed = self.resume_sequences(now);
+        self.apply_script_effects() || changed || resumed
+    }
+
+    /// Runs the sequences whose `wait` is over; true if there were any.
+    fn resume_sequences(&mut self, now: Instant) -> bool {
+        let (due, later) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition::<Vec<_>, _>(|(at, _)| *at <= now);
+        self.waiting = later;
+        let any = !due.is_empty();
+        for (_, steps) in due {
+            self.run_steps(steps, now);
+        }
+        any
+    }
+
+    /// Runs `steps` in order, until a `wait` puts the rest aside.
+    fn run_steps(&mut self, steps: Vec<Action>, now: Instant) {
+        let mut steps = steps.into_iter();
+        while let Some(action) = steps.next() {
+            if let Action::Wait { seconds } = action {
+                let wait = Duration::from_secs_f64(seconds.clamp(0.0, MAX_WAIT_SECONDS));
+                self.waiting.push((now + wait, steps.collect()));
+                return;
+            }
+            self.run(&action);
+        }
     }
 
     /// When [`Engine::tick`] has work to do next.
     pub fn next_tick(&self) -> Option<Instant> {
-        self.scripts.next_deadline()
+        let waits = self.waiting.iter().map(|(at, _)| *at);
+        self.scripts.next_deadline().into_iter().chain(waits).min()
     }
 
     /// Current script problems.
@@ -532,7 +563,10 @@ impl Engine {
         if self.locked
             && !matches!(
                 action,
-                Action::Layer { .. } | Action::UnstackTo { .. } | Action::Volume { .. }
+                Action::Layer { .. }
+                    | Action::UnstackTo { .. }
+                    | Action::Volume { .. }
+                    | Action::Wait { .. }
             )
         {
             tracing::info!("session verrouillée : action ignorée");
@@ -577,11 +611,8 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Sequence { actions } => {
-                for a in actions {
-                    self.run(a);
-                }
-            }
+            Action::Sequence { actions } => self.run_steps(actions.clone(), Instant::now()),
+            Action::Wait { .. } => {}
         }
     }
 
@@ -1018,6 +1049,37 @@ mod tests {
         e.press("1,2".parse().unwrap());
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c"]);
         assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sequences_wait_without_blocking() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            button(Action::Sequence {
+                actions: vec![
+                    Action::Keys {
+                        keys: "ctrl+c".into(),
+                    },
+                    Action::Wait { seconds: 0.5 },
+                    Action::Keys {
+                        keys: "ctrl+v".into(),
+                    },
+                ],
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        let t0 = Instant::now();
+        e.press("1,2".parse().unwrap());
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c"]);
+        let resume = e.next_tick().expect("the rest is scheduled");
+        assert!(resume >= t0 + Duration::from_millis(500));
+        e.tick(resume - Duration::from_millis(10));
+        assert_eq!(rec.keys.lock().unwrap().len(), 1, "not yet");
+        assert!(e.tick(resume));
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
+        assert_eq!(e.next_tick(), None);
     }
 
     #[test]

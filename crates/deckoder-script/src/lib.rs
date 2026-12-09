@@ -23,10 +23,14 @@
 //! faulty script marks its key in error, it never blocks the deck.
 
 mod generate;
+mod net;
 mod types;
 
 pub use generate::generate_layer;
 pub use types::{ButtonType, ParamKind, ParamSpec};
+
+/// Type definitions of the scripting API for luau-lsp (`deckoderd luau-defs`).
+pub const LUAU_DEFINITIONS: &str = include_str!("../../../assets/deckoder.d.luau");
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -47,6 +51,8 @@ const MEMORY_LIMIT: usize = 64 << 20;
 const MIN_EVERY: f64 = 0.02;
 /// Lines of `print` output kept for the editor.
 const LOG_LINES: usize = 200;
+/// How often answers to network requests are looked for.
+const NET_POLL: Duration = Duration::from_millis(50);
 
 /// A button that uses a script.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,6 +88,8 @@ struct Shared {
     /// The window that has the focus.
     window: RefCell<Option<WindowInfo>>,
     volume: RefCell<Option<VolumeQuery>>,
+    /// Network requests asked for during the current call, with their callback.
+    requests: RefCell<Vec<(net::Job, Function)>>,
 }
 
 /// Reads the volume (level, muted) of a device, for `deck.volume`.
@@ -96,6 +104,8 @@ struct Module {
 }
 
 struct Instance {
+    /// Layer and position of the key.
+    at: (String, Pos),
     script: String,
     /// The button's own parameters.
     params: BTreeMap<String, toml::Value>,
@@ -117,6 +127,10 @@ pub struct ScriptHost {
     instances: BTreeMap<(String, Pos), Instance>,
     /// Bumped when an overlay or an error changes.
     generation: u64,
+    net: net::Net,
+    /// Requests in flight: the key that made them and its callback.
+    waiting: HashMap<u64, ((String, Pos), Function)>,
+    next_request: u64,
 }
 
 impl ScriptHost {
@@ -141,6 +155,9 @@ impl ScriptHost {
             modules: HashMap::new(),
             instances: BTreeMap::new(),
             generation: 0,
+            net: net::Net::new(),
+            waiting: HashMap::new(),
+            next_request: 0,
         }
     }
 
@@ -238,6 +255,7 @@ impl ScriptHost {
                         continue;
                     };
                     let mut inst = Instance {
+                        at: k.clone(),
                         script: b.script.clone(),
                         params: b.params.clone(),
                         effective,
@@ -260,6 +278,7 @@ impl ScriptHost {
     pub fn tick(&mut self, now: Instant, visible: &[String]) -> bool {
         let generation = self.generation;
         *self.shared.visible.borrow_mut() = visible.to_vec();
+        self.deliver();
         let due: Vec<(String, Pos)> = self
             .instances
             .iter()
@@ -373,7 +392,68 @@ impl ScriptHost {
 
     /// When the next tick is due.
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.instances.values().filter_map(|i| i.next_tick).min()
+        // Answers are collected by `tick`: look again soon while some are awaited.
+        let answers = (!self.waiting.is_empty()).then(|| Instant::now() + NET_POLL);
+        self.instances
+            .values()
+            .filter_map(|i| i.next_tick)
+            .chain(answers)
+            .min()
+    }
+
+    /// Calls the callbacks of the requests that got their answer.
+    fn deliver(&mut self) {
+        for (id, outcome) in self.net.poll() {
+            let Some((at, callback)) = self.waiting.remove(&id) else {
+                continue;
+            };
+            // The key may have gone, or changed script, in the meantime.
+            let Some(mut inst) = self.instances.remove(&at) else {
+                continue;
+            };
+            let module = self
+                .modules
+                .get(&inst.script)
+                .and_then(|m| m.table.clone().ok());
+            if let Some(module) = module {
+                let error = match outcome_table(&self.lua, outcome) {
+                    Ok(answer) => self.invoke(&inst, |key| callback.call::<()>((key, answer))),
+                    Err(e) => Some(e.to_string()),
+                };
+                self.after_call(&mut inst, &module, "net", error);
+            }
+            self.instances.insert(at, inst);
+        }
+    }
+
+    /// Starts the requests the current call asked for, on behalf of `inst`.
+    fn dispatch_requests(&mut self, inst: &Instance) {
+        let asked = std::mem::take(&mut *self.shared.requests.borrow_mut());
+        for (job, callback) in asked {
+            let id = self.next_request;
+            self.next_request += 1;
+            let mine = self
+                .waiting
+                .values()
+                .filter(|(at, _)| *at == inst.at)
+                .count();
+            let refused = if mine >= net::MAX_PER_KEY {
+                Some(format!(
+                    "déjà {} requêtes en cours pour cette touche",
+                    net::MAX_PER_KEY
+                ))
+            } else if self.net.in_flight() >= net::MAX_IN_FLIGHT {
+                Some(format!("déjà {} requêtes en cours", net::MAX_IN_FLIGHT))
+            } else {
+                None
+            };
+            self.waiting.insert(id, (inst.at.clone(), callback));
+            match refused {
+                // Answered like a failed request, at the next tick.
+                Some(e) => self.net.refuse(id, net::Outcome::failed(&job, e)),
+                None => self.net.start(id, job),
+            }
+        }
     }
 
     /// Recent `print` output, oldest first.
@@ -445,19 +525,39 @@ impl ScriptHost {
         };
         let module = module.clone();
         let func: Option<Function> = module.raw_get(name).ok().flatten_function();
-        let mut error = None;
-        if let Some(f) = func {
-            *self.shared.current.borrow_mut() = inst.script.clone();
-            self.shared.deadline.set(Some(Instant::now() + CALL_BUDGET));
-            let r = match dt {
-                Some(dt) => f.call::<()>((inst.key.clone(), dt)),
-                None => f.call::<()>(inst.key.clone()),
-            };
-            self.shared.deadline.set(None);
-            if let Err(e) = r {
-                error = Some(short_error(&e));
-            }
-        }
+        let error = func.and_then(|f| {
+            self.invoke(inst, |key| match dt {
+                Some(dt) => f.call::<()>((key, dt)),
+                None => f.call::<()>(key),
+            })
+        });
+        self.after_call(inst, &module, name, error);
+    }
+
+    /// Runs `f` with the key of `inst`, within the time budget; starts the network
+    /// requests it made. Returns its error.
+    fn invoke(
+        &mut self,
+        inst: &Instance,
+        f: impl FnOnce(Table) -> mlua::Result<()>,
+    ) -> Option<String> {
+        *self.shared.current.borrow_mut() = inst.script.clone();
+        self.shared.deadline.set(Some(Instant::now() + CALL_BUDGET));
+        let r = f(inst.key.clone());
+        self.shared.deadline.set(None);
+        self.dispatch_requests(inst);
+        r.err().map(|e| short_error(&e))
+    }
+
+    /// Reads back the key after a call of `name` that ended with `error`, and
+    /// schedules the next tick.
+    fn after_call(
+        &mut self,
+        inst: &mut Instance,
+        module: &Table,
+        name: &str,
+        error: Option<String>,
+    ) {
         let (overlay, bad_field) = read_overlay(&inst.key);
         let before = inst.errors.clone();
         for (slot, e) in [(name, error), ("key", bad_field)] {
@@ -481,8 +581,9 @@ impl ScriptHost {
             self.generation += 1;
         }
         inst.overlay = overlay;
-        // Scheduling: `tick` draws the key. It runs right after `init`, `press` and
-        // `release`, then every `every` seconds if the script sets it.
+        // Scheduling: `tick` draws the key. It runs right after `init`, `press`,
+        // `release` and a network answer, then every `every` seconds if the
+        // script sets it.
         let has_tick = matches!(module.raw_get::<Value>("tick"), Ok(Value::Function(_)));
         let every = inst
             .key
@@ -555,6 +656,131 @@ impl FlattenFunction for Option<Value> {
             _ => None,
         }
     }
+}
+
+/// The `net` table: requests run elsewhere, their callback comes later.
+fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
+    let bad = |m: String| mlua::Error::RuntimeError(m);
+    let net_t = lua.create_table()?;
+    let s = shared.clone();
+    net_t.raw_set(
+        "http",
+        lua.create_function(
+            move |_, (url, options, callback): (String, Value, Option<Function>)| {
+                // net.http(url, callback) leaves the options out.
+                let (options, callback) = match (options, callback) {
+                    (Value::Function(f), None) => (None, f),
+                    (Value::Table(t), Some(f)) => (Some(t), f),
+                    (Value::Nil, Some(f)) => (None, f),
+                    _ => return Err(bad("net.http(url, options?, callback) attendu".into())),
+                };
+                let lower = url.to_ascii_lowercase();
+                if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+                    return Err(bad(format!(
+                        "« {url} » : adresse http:// ou https:// attendue"
+                    )));
+                }
+                let mut method = "GET".to_owned();
+                let mut headers = Vec::new();
+                let mut body = None;
+                let mut timeout = net::DEFAULT_TIMEOUT;
+                if let Some(o) = options {
+                    if let Some(m) = o.raw_get::<Option<String>>("method")? {
+                        let m = m.to_ascii_uppercase();
+                        if !net::METHODS.contains(&m.as_str()) {
+                            return Err(bad(format!(
+                                "méthode « {m} » : {} attendue",
+                                net::METHODS.join(", ")
+                            )));
+                        }
+                        method = m;
+                    }
+                    if let Some(h) = o.raw_get::<Option<Table>>("headers")? {
+                        for pair in h.pairs::<String, String>() {
+                            headers.push(pair?);
+                        }
+                    }
+                    body = o.raw_get::<Option<String>>("body")?;
+                    if let Some(t) = o.raw_get::<Option<f64>>("timeout")? {
+                        timeout =
+                            Duration::from_secs_f64(t.clamp(0.1, net::MAX_TIMEOUT.as_secs_f64()));
+                    }
+                }
+                s.requests.borrow_mut().push((
+                    net::Job::Http {
+                        url,
+                        method,
+                        headers,
+                        body,
+                        timeout,
+                    },
+                    callback,
+                ));
+                Ok(())
+            },
+        )?,
+    )?;
+    let s = shared.clone();
+    net_t.raw_set(
+        "tcp",
+        lua.create_function(
+            move |_, (host, port, data, callback): (String, u16, String, Function)| {
+                s.requests
+                    .borrow_mut()
+                    .push((net::Job::Tcp { host, port, data }, callback));
+                Ok(())
+            },
+        )?,
+    )?;
+    net_t.raw_set(
+        "json_decode",
+        lua.create_function(|lua, text: String| {
+            let v: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|e| mlua::Error::RuntimeError(format!("JSON invalide : {e}")))?;
+            lua.to_value_with(
+                &v,
+                mlua::serde::SerializeOptions::new()
+                    .serialize_none_to_null(false)
+                    .serialize_unit_to_null(false),
+            )
+        })?,
+    )?;
+    net_t.raw_set(
+        "json_encode",
+        lua.create_function(|lua, v: Value| {
+            let v: serde_json::Value = lua.from_value(v)?;
+            Ok(v.to_string())
+        })?,
+    )?;
+    net_t.set_readonly(true);
+    lua.globals().raw_set("net", net_t)
+}
+
+/// What a callback receives.
+fn outcome_table(lua: &Lua, outcome: net::Outcome) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    match outcome {
+        net::Outcome::Http {
+            status,
+            body,
+            headers,
+            error,
+        } => {
+            t.raw_set("status", status)?;
+            t.raw_set("body", body)?;
+            let h = lua.create_table()?;
+            for (k, v) in headers {
+                h.raw_set(k, v)?;
+            }
+            t.raw_set("headers", h)?;
+            t.raw_set("error", error)?;
+        }
+        net::Outcome::Tcp { data, error } => {
+            t.raw_set("data", data)?;
+            t.raw_set("error", error)?;
+        }
+    }
+    Ok(t)
 }
 
 /// The `deck` table and `print`.
@@ -680,6 +906,7 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     )?;
     deck.set_readonly(true);
     lua.globals().raw_set("deck", deck)?;
+    install_net(lua, shared)?;
 
     let s = shared.clone();
     lua.globals().raw_set(

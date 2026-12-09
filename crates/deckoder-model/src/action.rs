@@ -14,6 +14,11 @@ use crate::{AudioDevice, VolumeChange};
 /// action = { type = "keys", keys = "ctrl+shift+t" }
 /// action = { type = "type", text = "Bonjour" }
 /// action = { type = "volume", change = "+5%" }
+/// action = { type = "sequence", actions = [
+///     { type = "launch", program = "kate" },
+///     { type = "wait", seconds = 1.5 },
+///     { type = "type", text = "Bonjour" },
+/// ] }
 /// ```
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -52,7 +57,13 @@ pub enum Action {
     },
     /// Run several actions in order.
     Sequence { actions: Vec<Action> },
+    /// In a sequence, wait before the next action; the deck stays responsive.
+    /// Does nothing on its own.
+    Wait { seconds: f64 },
 }
+
+/// Longest [`Action::Wait`]: a longer one is shortened to this.
+pub const MAX_WAIT_SECONDS: f64 = 600.0;
 
 impl Action {
     /// Names of the layers this action refers to, for validation.
@@ -64,7 +75,8 @@ impl Action {
             | Action::Open { .. }
             | Action::Keys { .. }
             | Action::Type { .. }
-            | Action::Volume { .. } => vec![],
+            | Action::Volume { .. }
+            | Action::Wait { .. } => vec![],
         }
     }
 }

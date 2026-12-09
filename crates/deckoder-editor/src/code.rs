@@ -281,6 +281,10 @@ deck.keys("ctrl+c")  deck.type(txt)
 deck.volume(dev?) → niveau, coupé
 deck.set_volume("+5%", dev?)
 deck.window() → class, title…
+net.http(url, opts?, fn(key, r))
+  r.status r.body r.headers r.error
+net.tcp(hôte, port, txt, fn(key, r))
+net.json_decode(txt)  json_encode(t)
 print(…)          écrit dans la console
 os.date("*t")  string.format  math…"#;
 

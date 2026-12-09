@@ -1,0 +1,20 @@
+# Service utilisateur : lance deckoderd avec la session graphique.
+#   install -Dm644 assets/deckoderd.service ~/.config/systemd/user/deckoderd.service
+#   systemctl --user daemon-reload && systemctl --user enable --now deckoderd
+#   journalctl --user -u deckoderd -f
+
+[Unit]
+Description=Deckoder : pilote du Stream Deck
+Documentation=https://github.com/mgth/deckoder
+PartOf=graphical-session.target
+After=graphical-session.target pipewire.service wireplumber.service
+
+[Service]
+Type=exec
+ExecStart=%h/.cargo/bin/deckoderd
+# Un arrêt (SIGTERM) décharge le script KWin et éteint le deck.
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

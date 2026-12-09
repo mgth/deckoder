@@ -4,7 +4,7 @@ use std::path::Path;
 
 use deckoder_model::{
     Action, ActiveStyle, Appearance, AudioDevice, Button, Color, DeckSettings, LaunchMode, LayerOp,
-    TextPosition, VolumeChange,
+    MAX_WAIT_SECONDS, TextPosition, VolumeChange,
 };
 use egui::{Color32, ComboBox, RichText, Slider, TextEdit, Ui};
 
@@ -216,19 +216,49 @@ enum Kind {
     Type,
     Volume,
     Sequence,
+    Wait,
 }
 
+/// What a key can do.
+const KEY_KINDS: [Kind; 9] = [
+    Kind::None,
+    Kind::Launch,
+    Kind::Open,
+    Kind::Layer,
+    Kind::UnstackTo,
+    Kind::Keys,
+    Kind::Type,
+    Kind::Volume,
+    Kind::Sequence,
+];
+
+/// What a step of a sequence can do.
+const STEP_KINDS: [Kind; 8] = [
+    Kind::Launch,
+    Kind::Open,
+    Kind::Layer,
+    Kind::UnstackTo,
+    Kind::Keys,
+    Kind::Type,
+    Kind::Volume,
+    Kind::Wait,
+];
+
 fn kind_of(a: &Option<Action>) -> Kind {
+    a.as_ref().map_or(Kind::None, kind_of_action)
+}
+
+fn kind_of_action(a: &Action) -> Kind {
     match a {
-        None => Kind::None,
-        Some(Action::Launch { .. }) => Kind::Launch,
-        Some(Action::Open { .. }) => Kind::Open,
-        Some(Action::Layer { .. }) => Kind::Layer,
-        Some(Action::UnstackTo { .. }) => Kind::UnstackTo,
-        Some(Action::Keys { .. }) => Kind::Keys,
-        Some(Action::Type { .. }) => Kind::Type,
-        Some(Action::Volume { .. }) => Kind::Volume,
-        Some(Action::Sequence { .. }) => Kind::Sequence,
+        Action::Launch { .. } => Kind::Launch,
+        Action::Open { .. } => Kind::Open,
+        Action::Layer { .. } => Kind::Layer,
+        Action::UnstackTo { .. } => Kind::UnstackTo,
+        Action::Keys { .. } => Kind::Keys,
+        Action::Type { .. } => Kind::Type,
+        Action::Volume { .. } => Kind::Volume,
+        Action::Sequence { .. } => Kind::Sequence,
+        Action::Wait { .. } => Kind::Wait,
     }
 }
 
@@ -242,65 +272,164 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Keys => "Raccourci clavier",
         Kind::Type => "Taper un texte",
         Kind::Volume => "Volume",
-        Kind::Sequence => "Séquence",
+        Kind::Sequence => "Séquence d'actions",
+        Kind::Wait => "Attendre",
     }
 }
 
-pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
+/// A new action of kind `k`, with usable defaults.
+fn new_action(k: Kind, cx: &Context) -> Option<Action> {
     let first_layer = cx.layers.first().cloned().unwrap_or_default();
+    Some(match k {
+        Kind::None => return None,
+        Kind::Launch => Action::Launch {
+            program: String::new(),
+            args: vec![],
+            mode: LaunchMode::Single,
+            working_dir: None,
+        },
+        Kind::Open => Action::Open {
+            target: String::new(),
+        },
+        Kind::Layer => Action::Layer {
+            op: LayerOp::Toggle,
+            layer: first_layer,
+        },
+        Kind::UnstackTo => Action::UnstackTo {
+            layer: first_layer,
+            included: false,
+        },
+        Kind::Keys => Action::Keys {
+            keys: String::new(),
+        },
+        Kind::Type => Action::Type {
+            text: String::new(),
+        },
+        Kind::Volume => Action::Volume {
+            device: AudioDevice::Output,
+            change: VolumeChange::Up(5),
+        },
+        Kind::Sequence => Action::Sequence { actions: vec![] },
+        Kind::Wait => Action::Wait { seconds: 0.5 },
+    })
+}
+
+fn kind_combo(ui: &mut Ui, kind: &mut Kind, kinds: &[Kind], width: f32) {
+    ComboBox::from_id_salt("action-kind")
+        .selected_text(kind_label(*kind))
+        .width(width)
+        .show_ui(ui, |ui| {
+            for &k in kinds {
+                ui.selectable_value(kind, k, kind_label(k));
+            }
+        });
+}
+
+pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
     let current = kind_of(action);
     let mut kind = current;
     row(ui, "Action", |ui| {
-        ComboBox::from_id_salt("action-kind")
-            .selected_text(kind_label(kind))
-            .width(200.0)
-            .show_ui(ui, |ui| {
-                for k in [
-                    Kind::None,
-                    Kind::Launch,
-                    Kind::Open,
-                    Kind::Layer,
-                    Kind::UnstackTo,
-                    Kind::Keys,
-                    Kind::Type,
-                    Kind::Volume,
-                ] {
-                    ui.selectable_value(&mut kind, k, kind_label(k));
-                }
-            });
+        kind_combo(ui, &mut kind, &KEY_KINDS, 200.0)
     });
     if kind != current {
-        *action = match kind {
-            Kind::None | Kind::Sequence => None,
-            Kind::Launch => Some(Action::Launch {
-                program: String::new(),
-                args: vec![],
-                mode: LaunchMode::Single,
-                working_dir: None,
+        *action = match (kind, action.take()) {
+            // The action so far becomes the first step.
+            (Kind::Sequence, Some(first)) => Some(Action::Sequence {
+                actions: vec![first],
             }),
-            Kind::Open => Some(Action::Open {
-                target: String::new(),
-            }),
-            Kind::Layer => Some(Action::Layer {
-                op: LayerOp::Toggle,
-                layer: first_layer.clone(),
-            }),
-            Kind::UnstackTo => Some(Action::UnstackTo {
-                layer: first_layer.clone(),
-                included: false,
-            }),
-            Kind::Keys => Some(Action::Keys {
-                keys: String::new(),
-            }),
-            Kind::Type => Some(Action::Type {
-                text: String::new(),
-            }),
-            Kind::Volume => Some(Action::Volume {
-                device: AudioDevice::Output,
-                change: VolumeChange::Up(5),
-            }),
+            _ => new_action(kind, cx),
         };
     }
+    action_fields(ui, action, cx);
+}
+
+/// What to do with a step once the list has been drawn.
+enum StepEdit {
+    Up(usize),
+    Down(usize),
+    Remove(usize),
+}
+
+fn sequence_editor(ui: &mut Ui, actions: &mut Vec<Action>, cx: &Context) {
+    let n = actions.len();
+    let mut edit = None;
+    for (i, step) in actions.iter_mut().enumerate() {
+        ui.push_id(("step", i), |ui| {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                let current = kind_of_action(step);
+                let mut kind = current;
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{}.", i + 1)).strong());
+                    kind_combo(ui, &mut kind, &STEP_KINDS, 170.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text("Retirer l'étape")
+                            .clicked()
+                        {
+                            edit = Some(StepEdit::Remove(i));
+                        }
+                        if ui
+                            .add_enabled(
+                                i + 1 < n,
+                                egui::Button::new(RichText::new("↓").monospace()).small(),
+                            )
+                            .on_hover_text("Descendre")
+                            .clicked()
+                        {
+                            edit = Some(StepEdit::Down(i));
+                        }
+                        if ui
+                            .add_enabled(
+                                i > 0,
+                                egui::Button::new(RichText::new("↑").monospace()).small(),
+                            )
+                            .on_hover_text("Monter")
+                            .clicked()
+                        {
+                            edit = Some(StepEdit::Up(i));
+                        }
+                    });
+                });
+                if kind != current
+                    && let Some(a) = new_action(kind, cx)
+                {
+                    *step = a;
+                }
+                let mut a = Some(step.clone());
+                action_fields(ui, &mut a, cx);
+                if let Some(a) = a
+                    && a != *step
+                {
+                    *step = a;
+                }
+            });
+        });
+    }
+    match edit {
+        Some(StepEdit::Up(i)) => actions.swap(i - 1, i),
+        Some(StepEdit::Down(i)) => actions.swap(i, i + 1),
+        Some(StepEdit::Remove(i)) => {
+            actions.remove(i);
+        }
+        None => {}
+    }
+    if actions.is_empty() {
+        ui.label(RichText::new("Séquence vide : ajoutez des étapes.").weak());
+    }
+    ui.menu_button("Ajouter une étape", |ui| {
+        for k in STEP_KINDS {
+            if ui.button(kind_label(k)).clicked()
+                && let Some(a) = new_action(k, cx)
+            {
+                actions.push(a);
+            }
+        }
+    });
+}
+
+/// The fields of `action`, below its kind.
+fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
     match action {
         None => {}
         Some(Action::Launch {
@@ -419,11 +548,18 @@ pub fn action_editor(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             });
             volume_change_editor(ui, change);
         }
-        Some(Action::Sequence { actions }) => {
-            ui.label(format!(
-                "Séquence de {} actions : à modifier dans le fichier du calque.",
-                actions.len()
-            ));
+        Some(Action::Sequence { actions }) => sequence_editor(ui, actions, cx),
+        Some(Action::Wait { seconds }) => {
+            row(ui, "Durée", |ui| {
+                ui.add(
+                    egui::DragValue::new(seconds)
+                        .range(0.0..=MAX_WAIT_SECONDS)
+                        .speed(0.05)
+                        .max_decimals(2)
+                        .suffix(" s"),
+                )
+                .on_hover_text("Le deck reste utilisable pendant l'attente");
+            });
         }
     }
 }
@@ -657,11 +793,38 @@ mod tests {
                 text: Some("LBM".into()),
                 ..Default::default()
             },
-            action: Some(Action::Launch {
-                program: "code".into(),
-                args: vec!["~/dev/lbm".into()],
-                mode: LaunchMode::Single,
-                working_dir: None,
+            // Every step kind, so that each of their fields is drawn.
+            action: Some(Action::Sequence {
+                actions: vec![
+                    Action::Launch {
+                        program: "code".into(),
+                        args: vec!["~/dev/lbm".into()],
+                        mode: LaunchMode::Single,
+                        working_dir: None,
+                    },
+                    Action::Wait { seconds: 1.5 },
+                    Action::Open {
+                        target: "https://example.org/un/chemin/assez/long".into(),
+                    },
+                    Action::Layer {
+                        op: LayerOp::Show,
+                        layer: "Main".into(),
+                    },
+                    Action::UnstackTo {
+                        layer: "Main".into(),
+                        included: true,
+                    },
+                    Action::Keys {
+                        keys: "ctrl+shift+p".into(),
+                    },
+                    Action::Type {
+                        text: "Bonjour".into(),
+                    },
+                    Action::Volume {
+                        device: AudioDevice::Output,
+                        change: VolumeChange::Up(5),
+                    },
+                ],
             }),
             ..Default::default()
         };
