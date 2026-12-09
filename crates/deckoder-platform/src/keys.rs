@@ -283,12 +283,19 @@ impl Keymap {
 /// Keysym of a key name: XKB names (`Return`, `F5`, `XF86AudioPlay`, `eacute`),
 /// a few usual aliases, or the character itself.
 fn keysym(name: &str) -> Option<u32> {
-    let alias = match name.to_ascii_lowercase().as_str() {
-        "enter" => "Return",
-        "esc" => "Escape",
-        "del" => "Delete",
-        "ins" => "Insert",
-        "backspace" => "BackSpace",
+    let alias = match name.to_lowercase().as_str() {
+        "enter" | "entrée" | "entree" => "Return",
+        "esc" | "échap" | "echap" => "Escape",
+        "del" | "suppr" => "Delete",
+        "ins" | "inser" => "Insert",
+        "backspace" | "effacer" => "BackSpace",
+        "début" | "debut" => "Home",
+        "fin" => "End",
+        "gauche" => "Left",
+        "droite" => "Right",
+        "haut" => "Up",
+        "bas" => "Down",
+        "espace" => "space",
         "pageup" | "pgup" => "Prior",
         "pagedown" | "pgdn" => "Next",
         "capslock" => "Caps_Lock",
@@ -412,6 +419,21 @@ mod tests {
             ]
         );
         assert_eq!(us.combos("enter").unwrap()[0].key, KEY_ENTER);
+        // French names, whatever their case.
+        for (name, key) in [
+            ("Suppr", 111),
+            ("Entrée", KEY_ENTER),
+            ("ÉCHAP", 1),
+            ("effacer", 14),
+            ("Début", 102),
+            ("fin", 107),
+            ("gauche", 105),
+            ("haut", 103),
+            ("espace", 57),
+            ("ctrl+Suppr", 111),
+        ] {
+            assert_eq!(us.combos(name).unwrap()[0].key, key, "{name}");
+        }
         assert!(us.combos("hyper+a").is_err());
         assert!(us.combos("ctrl+nosuchkey").is_err());
         assert!(us.combos("  ").is_err());

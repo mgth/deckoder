@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use deckoder_model::{
     Action, Appearance, Cell, LAYERS_DIR, LaunchMode, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS,
-    Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, WindowInfo, is_web_url, valid_layer_name,
+    Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, Typed, WindowInfo, is_web_url, typed_parts,
+    valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -617,8 +618,15 @@ impl Engine {
                 }
             }
             Action::Type { text } => {
-                if let Err(e) = self.platform.type_text(text) {
-                    tracing::warn!("{e}");
+                for part in typed_parts(text) {
+                    let r = match &part {
+                        Typed::Text(t) => self.platform.type_text(t),
+                        Typed::Keys(k) => self.platform.keys(k),
+                    };
+                    if let Err(e) = r {
+                        tracing::warn!("{e}");
+                        break;
+                    }
                 }
             }
             Action::Volume { device, change } => {
@@ -1096,6 +1104,19 @@ mod tests {
         assert!(e.tick(resume));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
         assert_eq!(e.next_tick(), None);
+    }
+
+    #[test]
+    fn typed_text_presses_the_keys_in_braces() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(profile(), Grid::XL, Box::new(Shared(rec.clone())));
+        e.run(&Action::Type {
+            text: "{ctrl+a}{Suppr}bonjour{Entrée}".into(),
+        });
+        assert_eq!(
+            rec.keys.lock().unwrap().as_slice(),
+            ["ctrl+a", "Suppr", "type:bonjour", "Entrée"]
+        );
     }
 
     #[test]

@@ -357,9 +357,26 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
+            // The request may arrive in several pieces: read the headers, then
+            // the body they announce.
+            let mut req = Vec::new();
             let mut buf = [0u8; 4096];
-            let n = s.read(&mut buf).unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            loop {
+                let n = s.read(&mut buf).unwrap();
+                req.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len: usize = text
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .map_or(0, |v| v.trim().parse().unwrap());
+                    if n == 0 || req.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+                assert!(n > 0, "requête incomplète");
+            }
+            let req = String::from_utf8_lossy(&req).into_owned();
             let body = if req.starts_with("POST /essai") {
                 "ok"
             } else {

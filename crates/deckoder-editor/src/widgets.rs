@@ -46,6 +46,11 @@ fn row(ui: &mut Ui, label: &str, add: impl FnOnce(&mut Ui)) {
     });
 }
 
+const TYPE_HELP: &str = "Tapé avec la disposition du clavier ; pas de caractères à \
+touche morte (ê, ü…).\n\
+Entre accolades, des touches : {Suppr}, {Entrée}, {Tab}, {ctrl+a}, {ctrl+k ctrl+c}…\n\
+{{ et }} tapent une accolade.";
+
 /// Couper, Copier, Coller and Tout sélectionner on a right click of a text field.
 pub trait TextMenu {
     fn text_menu(self) -> Self;
@@ -603,10 +608,11 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 ui.add(
                     TextEdit::multiline(text)
                         .desired_rows(2)
+                        .hint_text("bonjour{Entrée}")
                         .desired_width(ui.available_width()),
                 )
-.text_menu()
-                .on_hover_text("Tapé avec la disposition du clavier ; pas de caractères à touche morte (ê, ü…)");
+                .text_menu()
+                .on_hover_text(TYPE_HELP);
             });
         }
         Some(Action::Volume { device, change }) => {

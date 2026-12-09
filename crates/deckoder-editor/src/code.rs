@@ -280,7 +280,7 @@ deck.back_to(c)   deck.visible(c)
 deck.launch(prog, {args…})
 deck.open(url, {navigateur…}?)
 deck.now()
-deck.keys("ctrl+c")  deck.type(txt)
+deck.keys("ctrl+c")  deck.type("txt{Entrée}")
 deck.volume(dev?) → niveau, coupé
 deck.set_volume("+5%", dev?)
 deck.window() → class, title…

@@ -56,6 +56,8 @@ pub enum Action {
     /// `Return`, `XF86AudioPlay`…).
     Keys { keys: String },
     /// Type a text, character by character, with the current keyboard layout.
+    /// `{Suppr}`, `{ctrl+a}`… press keys on the way (see [`typed_parts`]);
+    /// `{{` and `}}` type the braces themselves.
     Type { text: String },
     /// Change the volume or mute state of the default output or input.
     Volume {
@@ -68,6 +70,54 @@ pub enum Action {
     /// In a sequence, wait before the next action; the deck stays responsive.
     /// Does nothing on its own.
     Wait { seconds: f64 },
+}
+
+/// A piece of an [`Action::Type`] text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Typed {
+    Text(String),
+    /// Key combinations, as in [`Action::Keys`].
+    Keys(String),
+}
+
+/// Splits a text to type into texts and keys: `"abc{Suppr}{ctrl+a}d"`.
+///
+/// Braces hold keys only when they look like key names (letters, digits, `+`,
+/// `_`, spaces), so `{ return 1; }` or `{}` are typed as they are; `{{` and `}}`
+/// always type one brace.
+pub fn typed_parts(text: &str) -> Vec<Typed> {
+    fn is_keys(s: &str) -> bool {
+        !s.trim().is_empty()
+            && s.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '+' | '_' | ' '))
+    }
+    let mut parts = Vec::new();
+    let mut plain = String::new();
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(r) = rest.strip_prefix("{{").or_else(|| rest.strip_prefix("}}")) {
+            plain.push(c);
+            rest = r;
+            continue;
+        }
+        if c == '{'
+            && let Some(end) = rest.find('}')
+            && is_keys(&rest[1..end])
+        {
+            if !plain.is_empty() {
+                parts.push(Typed::Text(std::mem::take(&mut plain)));
+            }
+            parts.push(Typed::Keys(rest[1..end].trim().to_owned()));
+            rest = &rest[end + 1..];
+            continue;
+        }
+        plain.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    if !plain.is_empty() {
+        parts.push(Typed::Text(plain));
+    }
+    parts
 }
 
 /// Whether `target` is a web page, which a configured browser opens.
@@ -128,6 +178,29 @@ pub enum LayerOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_text_holds_keys_in_braces() {
+        use Typed::*;
+        let t = |s: &str| Text(s.into());
+        let k = |s: &str| Keys(s.into());
+        assert_eq!(typed_parts("abc"), [t("abc")]);
+        assert_eq!(
+            typed_parts("{ctrl+a}{Suppr}bonjour{Entrée}"),
+            [k("ctrl+a"), k("Suppr"), t("bonjour"), k("Entrée")]
+        );
+        assert_eq!(typed_parts("a{ Tab }b"), [t("a"), k("Tab"), t("b")]);
+        // Doubled braces, and braces that are not keys, are typed.
+        assert_eq!(typed_parts("{{Suppr}}"), [t("{Suppr}")]);
+        assert_eq!(typed_parts("fn f() {}"), [t("fn f() {}")]);
+        assert_eq!(
+            typed_parts("if (x) { return 1; }"),
+            [t("if (x) { return 1; }")]
+        );
+        assert_eq!(typed_parts("{a"), [t("{a")]);
+        assert_eq!(typed_parts("é}"), [t("é}")]);
+        assert!(typed_parts("").is_empty());
+    }
 
     #[derive(Deserialize)]
     struct W {

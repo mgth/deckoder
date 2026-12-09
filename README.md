@@ -139,7 +139,7 @@ perdre `key.state`.
 
 Les scripts sont relancés (`tick`) quand la fenêtre active change.
 
-Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (appui long :
+Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (touche tenue une seconde :
 remise à zéro), `compteur`, `volume` (appui : couper, appui long : niveau fixe),
 `meteo` (réseau, ci-dessous).
 
@@ -277,7 +277,7 @@ thème), `icon_scale`, `text` (`\n` pour plusieurs lignes), `text_position`
 | `layer` | `op` (`show`, `hide`, `toggle`), `layer` | change la visibilité d'un calque |
 | `unstack_to` | `layer`, `included` | cache tout ce qui est au-dessus de `layer` |
 | `keys` | `keys` | raccourcis séparés par des espaces : `"ctrl+shift+t"`, `"ctrl+k ctrl+c"`, `"XF86AudioPlay"` |
-| `type` | `text` | tape un texte |
+| `type` | `text` | tape un texte ; `{Suppr}`, `{ctrl+a}`… entre accolades appuient sur des touches |
 | `volume` | `change` (`"+5%"`, `"-5%"`, `"50%"`, `"mute"`, `"unmute"`, `"toggle_mute"`), `device` (`output`, `input`) | volume par défaut (PipeWire) |
 | `sequence` | `actions` | enchaîne plusieurs actions |
 | `wait` | `seconds` | dans une séquence, attend avant l'action suivante (10 min au plus) ; le deck reste utilisable |
@@ -314,6 +314,19 @@ Les touches se nomment comme dans XKB (`a`, `F5`, `Return`, `Escape`, `Delete`,
 `altgr`, `super`. Elles suivent la disposition du clavier : `ctrl+z` appuie sur
 la touche qui tape « z », même en AZERTY. Un texte ne peut contenir que des
 caractères accessibles sans touche morte (`é` oui, `ê` non en AZERTY).
+Les noms français courants marchent aussi, sans tenir compte des majuscules :
+`Suppr`, `Effacer`, `Entrée`, `Échap`, `Inser`, `Début`, `Fin`, `Gauche`,
+`Droite`, `Haut`, `Bas`, `Espace`.
+
+Dans le texte d'une action `type`, des touches s'écrivent entre accolades :
+
+```toml
+action = { type = "type", text = "{ctrl+a}{Suppr}bonjour{Entrée}" }
+```
+
+Les accolades ne comptent comme touches que si elles ne contiennent que des
+lettres, des chiffres, `+`, `_` et des espaces : `{ return 1; }` ou `{}` sont
+tapés tels quels. `{{` et `}}` tapent toujours une accolade.
 
 ### Calques
 

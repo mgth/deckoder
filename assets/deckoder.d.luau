@@ -56,6 +56,8 @@ declare deck: {
 	now: () -> number,
 	--- Combinaisons séparées par des espaces : "ctrl+c", "ctrl+k ctrl+c".
 	keys: (keys: string) -> (),
+	--- Tape un texte ; entre accolades, des touches : "bonjour{Entrée}", "{ctrl+a}{Suppr}".
+	--- `{{` et `}}` tapent une accolade.
 	type: (text: string) -> (),
 	--- Niveau (0 à 1, au-delà si amplifié) et coupure, ou nil sans PipeWire.
 	volume: (device: AudioDevice?) -> (number?, boolean?),

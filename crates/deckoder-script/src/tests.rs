@@ -561,3 +561,37 @@ fn bad_network_calls_are_script_errors() {
         );
     }
 }
+
+/// The example chronometer resets while the key is still held, so the user
+/// sees that the press was long enough.
+#[test]
+fn chrono_resets_before_the_key_is_released() {
+    let at = Pos::new(0, 0);
+    let mut h = host_with(include_str!(
+        "../../../examples/profile/scripts/chrono.luau"
+    ));
+    h.tick(Instant::now(), &[]);
+    // Short press: starts.
+    h.press("Main", at, &[]);
+    h.release("Main", at, &[]);
+    std::thread::sleep(Duration::from_millis(150));
+    h.tick(Instant::now(), &[]);
+    assert_ne!(text(&h).as_deref(), Some("Chrono\n0:00.0"));
+    // Long press: reset once a second has gone by, key still down.
+    h.press("Main", at, &[]);
+    h.tick(Instant::now(), &[]);
+    assert!(h.next_deadline().is_some(), "ticks while held");
+    std::thread::sleep(Duration::from_millis(1050));
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("Chrono\n0:00.0"));
+    let held = h.overlay("Main", at).unwrap().background;
+    assert!(held.is_some(), "the key shows the reset");
+    // Releasing then neither starts it again nor keeps the colour.
+    h.release("Main", at, &[]);
+    h.tick(Instant::now(), &[]);
+    std::thread::sleep(Duration::from_millis(150));
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("Chrono\n0:00.0"));
+    assert_eq!(h.overlay("Main", at).unwrap().background, None);
+    assert_eq!(h.next_deadline(), None);
+}
