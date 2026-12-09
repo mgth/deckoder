@@ -128,10 +128,17 @@ type ButtonScript = {
 	--- Secondes entre deux `tick` quand la touche n'est pas affichée ; false :
 	--- en pause jusqu'à ce qu'elle réapparaisse ; nil : comme `every`.
 	every_hidden: (number | false)?,
+	--- À la création de la touche, et de nouveau quand le script est rechargé
+	--- ou que ses paramètres changent : les champs posés par le script sont
+	--- alors effacés, `key.state` est gardé.
 	init: ((key: Key) -> ())?,
 	tick: ((key: Key, dt: number) -> ())?,
 	press: ((key: Key) -> ())?,
 	release: ((key: Key) -> ())?,
+	--- À la place de `release` quand l'appui est interrompu (deck débranché,
+	--- session verrouillée) : pour oublier l'appui ; ce qu'il demande au deck
+	--- est ignoré.
+	cancel: ((key: Key) -> ())?,
 	--- Fait du script un type de bouton proposé par l'éditeur.
 	button: {
 		label: string,

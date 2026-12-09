@@ -3,15 +3,19 @@
 //! The new content is merged into the existing document: every entry whose value did
 //! not change is kept as it was, comments and layout included. Changed entries are
 //! replaced field by field, keeping the comments around them. Entries the model does
-//! not read (unknown keys) are kept as they are: only what the model knows and no
-//! longer sets is removed.
+//! not read (unknown keys) are kept: those of a button belong to the button in the
+//! model ([`Button::unknown`](crate::Button::unknown)) and follow it, the others
+//! stay where they are. Every entry of the schema that the model no longer sets is
+//! removed, even when it was written with its default value.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use serde::Deserialize;
 use toml_edit::{DocumentMut, Item, Table, TableLike};
 
-use crate::{DECK_FILE, DeckSettings, LAYERS_DIR, Layer, Profile};
+use crate::{Action, Appearance, Button, DECK_FILE, DeckSettings, LAYERS_DIR, Layer, Pos, Profile};
 
 /// Top-level tables merged entry by entry instead of being replaced as a whole.
 /// Below them, every table is merged entry by entry.
@@ -21,16 +25,33 @@ const INLINE_FIELDS: [&str; 3] = ["action", "active", "params"];
 
 /// TOML text of `layer`, merged into `original` (the current file) if given.
 pub fn layer_to_toml(layer: &Layer, original: Option<&str>) -> String {
-    // What the model reads from the original: keys outside it are kept.
-    let known = original
-        .and_then(|o| toml::from_str::<Layer>(o).ok())
-        .map(|l| layer_document(&l));
-    merge_document(
-        layer_document(layer),
-        original,
-        known.as_ref().map(|d| d.as_table() as &dyn TableLike),
-        None,
-    )
+    let fresh = layer_document(layer);
+    let Some((original, mut doc)) =
+        original.and_then(|o| Some((o, o.parse::<DocumentMut>().ok()?)))
+    else {
+        return fresh.to_string();
+    };
+    if let Ok(mut read) = toml::from_str::<Layer>(original) {
+        read.name.clone_from(&layer.name);
+        read.generated = layer.generated;
+        if read == *layer {
+            return original.to_owned();
+        }
+    }
+    // Below the top level every key is the model's: buttons are matched by
+    // position, their unknown keys are in the model, actions refuse unknown keys.
+    let fields = struct_fields::<Layer>();
+    let merge = Merge {
+        known: &|path, key| !path.is_empty() || fields.contains(&key),
+        same: &|path, key, a, b| match path {
+            [buttons, _] if buttons == "buttons" && key == "action" => same_as::<Action>(key, a, b),
+            _ => same_value(key, a, b),
+        },
+        defaults: None,
+        buttons: Some(&layer.buttons),
+    };
+    merge.table(doc.as_table_mut(), fresh.as_table(), &mut Vec::new());
+    doc.to_string()
 }
 
 fn layer_document(layer: &Layer) -> DocumentMut {
@@ -54,16 +75,26 @@ pub fn settings_to_toml(settings: &DeckSettings, original: Option<&str>) -> Stri
             .parse()
             .expect("serialised TOML parses")
     };
+    let fresh = document(settings);
+    let Some((original, mut doc)) =
+        original.and_then(|o| Some((o, o.parse::<DocumentMut>().ok()?)))
+    else {
+        return fresh.to_string();
+    };
+    if toml::from_str::<DeckSettings>(original).is_ok_and(|read| read == *settings) {
+        return original.to_owned();
+    }
     let defaults = document(&DeckSettings::default());
-    let known = original
-        .and_then(|o| toml::from_str::<DeckSettings>(o).ok())
-        .map(|s| document(&s));
-    merge_document(
-        document(settings),
-        original,
-        known.as_ref().map(|d| d.as_table() as &dyn TableLike),
-        Some(defaults.as_table()),
-    )
+    // The settings refuse unknown keys, except in the default style.
+    let style = struct_fields::<Appearance>();
+    let merge = Merge {
+        known: &|path, key| !matches!(path, [s] if s == "style") || style.contains(&key),
+        same: &|_, key, a, b| same_value(key, a, b),
+        defaults: Some(defaults.as_table()),
+        buttons: None,
+    };
+    merge.table(doc.as_table_mut(), fresh.as_table(), &mut Vec::new());
+    doc.to_string()
 }
 
 impl Profile {
@@ -177,99 +208,189 @@ fn inline_fields(button: &mut Table) {
     button.fmt();
 }
 
-fn merge_document(
-    fresh: DocumentMut,
-    original: Option<&str>,
-    known: Option<&dyn TableLike>,
-    defaults: Option<&Table>,
-) -> String {
-    let Some(mut doc) = original.and_then(|o| o.parse::<DocumentMut>().ok()) else {
-        return fresh.to_string();
-    };
-    merge_table(doc.as_table_mut(), fresh.as_table(), known, defaults, true);
-    doc.to_string()
+/// Names of the fields a struct reads, from its `Deserialize` implementation.
+fn struct_fields<'de, T: Deserialize<'de>>() -> &'static [&'static str] {
+    use serde::de::{Error as _, Visitor, value::Error};
+    /// A deserializer that only records the fields it is asked for.
+    struct Fields(std::cell::Cell<&'static [&'static str]>);
+    impl<'de> serde::Deserializer<'de> for &Fields {
+        type Error = Error;
+        fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Error> {
+            Err(Error::custom("not a struct"))
+        }
+        fn deserialize_struct<V: Visitor<'de>>(
+            self,
+            _: &'static str,
+            fields: &'static [&'static str],
+            _: V,
+        ) -> Result<V::Value, Error> {
+            self.0.set(fields);
+            Err(Error::custom("fields recorded"))
+        }
+        serde::forward_to_deserialize_any! {
+            bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes
+            byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map
+            enum identifier ignored_any
+        }
+    }
+    let fields = Fields(std::cell::Cell::new(&[]));
+    let _ = T::deserialize(&fields);
+    fields.0.get()
 }
 
-/// Makes `old` hold the entries of `fresh`, keeping untouched entries as they are.
-///
-/// `known` is what the model read from `old`: an entry of `old` that `fresh` lacks
-/// is removed only if it is there (the model knew it and no longer sets it);
-/// `None` when every entry is known. An entry absent from `old` whose value is the
-/// default is not added: the file stays as short as its author wrote it.
-fn merge_table(
-    old: &mut dyn TableLike,
-    fresh: &dyn TableLike,
-    known: Option<&dyn TableLike>,
-    defaults: Option<&Table>,
-    top: bool,
-) {
-    let stale: Vec<String> = old
-        .iter()
-        .map(|(k, _)| k.to_owned())
-        .filter(|k| !fresh.contains_key(k) && known.is_none_or(|kn| kn.contains_key(k)))
-        .collect();
-    for k in stale {
-        old.remove(&k);
+/// Whether two entries of the table at a path, of the same key, mean the same.
+type SameFn = dyn Fn(&[String], &str, &Item, &Item) -> bool;
+
+/// How the entries of a document are merged.
+struct Merge<'a> {
+    /// Whether the model reads `key` in the table at `path`: an entry it reads
+    /// and no longer sets is removed, others are kept.
+    known: &'a dyn Fn(&[String], &str) -> bool,
+    /// Whether two entries of the table at `path` mean the same.
+    same: &'a SameFn,
+    /// Default values: an entry absent from the file that holds its default is
+    /// not added, so the file stays as short as its author wrote it.
+    defaults: Option<&'a Table>,
+    /// The buttons of a layer, whose table is matched by position.
+    buttons: Option<&'a BTreeMap<Pos, Button>>,
+}
+
+impl Merge<'_> {
+    /// Makes `old` hold the entries of `fresh`, keeping untouched entries as they are.
+    fn table(&self, old: &mut dyn TableLike, fresh: &dyn TableLike, path: &mut Vec<String>) {
+        let stale: Vec<String> = old
+            .iter()
+            .map(|(k, _)| k.to_owned())
+            .filter(|k| !fresh.contains_key(k) && (self.known)(path, k))
+            .collect();
+        for k in stale {
+            old.remove(&k);
+        }
+        let top = path.is_empty();
+        let defaults = self.defaults.and_then(|d| {
+            path.iter()
+                .try_fold(d, |t, k| t.get(k).and_then(Item::as_table))
+        });
+        for (key, new) in fresh.iter() {
+            match old.get_mut(key) {
+                Some(cur) if (self.same)(path, key, cur, new) => {}
+                Some(cur)
+                    if (!top || MERGED_TABLES.contains(&key))
+                        && cur.is_table_like()
+                        && new.is_table_like() =>
+                {
+                    path.push(key.to_owned());
+                    let (cur, new) = (cur.as_table_like_mut(), new.as_table_like());
+                    let (cur, new) = (cur.expect("checked above"), new.expect("checked above"));
+                    match self.buttons {
+                        Some(buttons) if top && key == "buttons" => {
+                            self.buttons(cur, new, buttons, path)
+                        }
+                        _ => self.table(cur, new, path),
+                    }
+                    path.pop();
+                }
+                Some(cur) => replace(cur, new),
+                None => {
+                    let is_default = defaults
+                        .and_then(|d| d.get(key))
+                        .is_some_and(|d| same_value(key, d, new));
+                    if !is_default {
+                        old.insert(key, new.clone());
+                    }
+                }
+            }
+        }
     }
-    // Known entries absent from the model's view held only defaults or unknown keys.
-    let nothing_known = Table::new();
-    for (key, new) in fresh.iter() {
-        match old.get_mut(key) {
-            Some(cur) if same_value(key, cur, new) => {}
-            Some(cur)
-                if (!top || MERGED_TABLES.contains(&key))
-                    && cur.is_table_like()
-                    && new.is_table_like() =>
+
+    /// Merges the `buttons` table, whose keys are positions: `"1, 1"` in the file
+    /// is the model's `"1,1"`. A button the model holds as it is in the file is
+    /// left untouched, even if it spells out default values.
+    fn buttons(
+        &self,
+        old: &mut dyn TableLike,
+        fresh: &dyn TableLike,
+        model: &BTreeMap<Pos, Button>,
+        path: &mut Vec<String>,
+    ) {
+        // Where each position is written; when written twice, the model read the last.
+        let mut written: BTreeMap<Pos, String> = BTreeMap::new();
+        let mut stale = Vec::new();
+        for (k, _) in old.iter() {
+            if let Ok(pos) = k.parse::<Pos>()
+                && let Some(shadowed) = written.insert(pos, k.to_owned())
             {
-                let known = known.map(|kn| {
-                    kn.get(key)
-                        .and_then(Item::as_table_like)
-                        .unwrap_or(&nothing_known as &dyn TableLike)
-                });
-                let defaults = defaults.and_then(|d| d.get(key)).and_then(Item::as_table);
-                merge_table(
-                    cur.as_table_like_mut().expect("checked above"),
-                    new.as_table_like().expect("checked above"),
-                    known,
-                    defaults,
-                    false,
-                );
+                stale.push(shadowed);
             }
-            Some(cur) => {
-                let table_decor = cur.as_table().map(|t| t.decor().clone());
-                let value_decor = cur.as_value().map(|v| v.decor().clone());
-                *cur = new.clone();
-                if let (Some(decor), Some(t)) = (table_decor, cur.as_table_mut()) {
-                    *t.decor_mut() = decor;
-                }
-                // Keeps the spacing and the comment after the value.
-                if let (Some(decor), Some(v)) = (value_decor, cur.as_value_mut()) {
-                    *v.decor_mut() = decor;
-                }
+        }
+        written.retain(|pos, k| {
+            let kept = model.contains_key(pos);
+            if !kept {
+                stale.push(k.clone());
             }
-            None => {
-                let is_default = defaults
-                    .and_then(|d| d.get(key))
-                    .is_some_and(|d| same_value(key, d, new));
-                if !is_default {
-                    old.insert(key, new.clone());
+            kept
+        });
+        for k in stale {
+            old.remove(&k);
+        }
+        for (key, new) in fresh.iter() {
+            let Some(pos) = key.parse::<Pos>().ok() else {
+                continue;
+            };
+            let Some(cur) = written.get(&pos).and_then(|k| old.get_mut(k)) else {
+                old.insert(key, new.clone());
+                continue;
+            };
+            let read = item_data(key, cur).and_then(|v| Button::deserialize(v).ok());
+            if read.as_ref() == model.get(&pos) {
+                continue;
+            }
+            match (cur.as_table_like_mut(), new.as_table_like()) {
+                (Some(cur), Some(new)) => {
+                    path.push(written[&pos].clone());
+                    self.table(cur, new, path);
+                    path.pop();
                 }
+                _ => replace(cur, new),
             }
         }
     }
 }
 
+/// Puts `new` in place of `cur`, keeping the comments around it.
+fn replace(cur: &mut Item, new: &Item) {
+    let table_decor = cur.as_table().map(|t| t.decor().clone());
+    let value_decor = cur.as_value().map(|v| v.decor().clone());
+    *cur = new.clone();
+    if let (Some(decor), Some(t)) = (table_decor, cur.as_table_mut()) {
+        *t.decor_mut() = decor;
+    }
+    // Keeps the spacing and the comment after the value.
+    if let (Some(decor), Some(v)) = (value_decor, cur.as_value_mut()) {
+        *v.decor_mut() = decor;
+    }
+}
+
+/// The data an item holds, whatever its formatting.
+fn item_data(key: &str, item: &Item) -> Option<toml::Value> {
+    let mut doc = DocumentMut::new();
+    doc.insert(key, item.clone());
+    toml::from_str::<toml::Table>(&doc.to_string())
+        .ok()?
+        .remove(key)
+}
+
 /// Whether two items hold the same data, whatever their formatting.
 fn same_value(key: &str, a: &Item, b: &Item) -> bool {
-    fn data(key: &str, item: &Item) -> Option<toml::Value> {
-        let mut doc = DocumentMut::new();
-        doc.insert(key, item.clone());
-        toml::from_str::<toml::Table>(&doc.to_string())
-            .ok()?
-            .remove(key)
-    }
-    let (a, b) = (data(key, a), data(key, b));
-    a.is_some() && a == b
+    let a = item_data(key, a);
+    a.is_some() && a == item_data(key, b)
+}
+
+/// Whether two items mean the same `T`, default values spelled out or not.
+fn same_as<T: for<'de> Deserialize<'de> + PartialEq>(key: &str, a: &Item, b: &Item) -> bool {
+    let read = |i: &Item| item_data(key, i).and_then(|v| T::deserialize(v).ok());
+    let a = read(a);
+    a.is_some() && a == read(b)
 }
 
 #[cfg(test)]
@@ -464,6 +585,133 @@ couleur_future = "#ff0000"
         assert_eq!(toml::from_str::<Layer>(&out).unwrap(), l);
         // Saving again changes nothing.
         assert_eq!(layer_to_toml(&l, Some(&out)), out);
+    }
+
+    /// Unknown entries belong to their button: moving, swapping or copying it
+    /// takes them along instead of leaving them at the old position.
+    #[test]
+    fn unknown_keys_follow_moved_buttons() {
+        let original = r#"[buttons."1,1"]
+text = "A"
+note = "de A"
+active = { when = "Dev", futur = "de A" }
+
+[buttons."1,3"]
+text = "B"
+note = "de B"
+"#;
+        let read = layer(original);
+        let a = read.buttons[&Pos::new(0, 0)].clone();
+        let b = read.buttons[&Pos::new(0, 2)].clone();
+        assert_eq!(a.unknown.names(), ["note", "active.futur"]);
+
+        // Moved from 1,1 to 1,2.
+        let mut l = read.clone();
+        let moved = l.buttons.remove(&Pos::new(0, 0)).unwrap();
+        l.buttons.insert(Pos::new(0, 1), moved);
+        let out = layer_to_toml(&l, Some(original));
+        let back = layer(&out);
+        assert_eq!(back, l, "{out}");
+        assert_eq!(back.buttons[&Pos::new(0, 1)], a, "{out}");
+        assert!(!back.buttons.contains_key(&Pos::new(0, 0)), "{out}");
+
+        // Swapped.
+        let mut l = read.clone();
+        l.buttons.insert(Pos::new(0, 0), b.clone());
+        l.buttons.insert(Pos::new(0, 2), a.clone());
+        let out = layer_to_toml(&l, Some(original));
+        let back = layer(&out);
+        assert_eq!(back.buttons[&Pos::new(0, 0)], b, "{out}");
+        assert_eq!(back.buttons[&Pos::new(0, 2)], a, "{out}");
+        assert_eq!(out.matches("note").count(), 2, "{out}");
+        assert_eq!(out.matches("futur").count(), 1, "{out}");
+
+        // Moved, then edited before the save.
+        let mut l = read;
+        let mut moved = l.buttons.remove(&Pos::new(0, 0)).unwrap();
+        moved.appearance.text = Some("A2".into());
+        l.buttons.insert(Pos::new(1, 0), moved);
+        let out = layer_to_toml(&l, Some(original));
+        assert_eq!(layer(&out), l, "{out}");
+        assert!(out.contains(r#"note = "de A""#), "{out}");
+    }
+
+    /// Entries of the schema are known even when they hold the default value,
+    /// which the serialiser leaves out: replacing a `launch` written with
+    /// `mode = "multiple"` and `args = []` must not leave them in a `keys` action.
+    #[test]
+    fn default_valued_entries_are_known() {
+        let original = r#"fill = []
+
+[buttons."1,1"]
+text = "Kate"
+action = { type = "launch", program = "kate", mode = "multiple", args = [] }
+
+[buttons."1,2"]
+action = { type = "launch", program = "code", mode = "multiple" }
+"#;
+        let mut l = layer(original);
+        l.buttons.get_mut(&Pos::new(0, 0)).unwrap().action = Some(Action::Keys {
+            keys: "ctrl+t".into(),
+        });
+        let out = layer_to_toml(&l, Some(original));
+        assert_eq!(layer(&out), l, "{out}");
+        assert!(
+            out.contains(r#"action = { type = "keys", keys = "ctrl+t" }"#),
+            "{out}"
+        );
+        // The untouched button keeps what it spells out.
+        assert!(
+            out.contains(r#"action = { type = "launch", program = "code", mode = "multiple" }"#),
+            "{out}"
+        );
+
+        // An edited button whose action did not change keeps it as written.
+        let mut l = layer(original);
+        l.buttons.get_mut(&Pos::new(0, 1)).unwrap().appearance.text = Some("Code".into());
+        let out = layer_to_toml(&l, Some(original));
+        assert_eq!(layer(&out), l, "{out}");
+        assert!(out.contains(r#"mode = "multiple" }"#), "{out}");
+    }
+
+    /// Positions are compared as positions: `"1, 1"` is the model's `1,1`.
+    #[test]
+    fn positions_are_matched_once_parsed() {
+        let original = r#"[buttons."1, 1"]
+text = "Supprimée"
+
+[buttons."1 ,2"]
+text = "Gardée"   # commentaire
+
+[buttons."2,1"]
+text = "Modifiée"
+"#;
+        let mut l = layer(original);
+        l.buttons.remove(&Pos::new(0, 0));
+        l.buttons.get_mut(&Pos::new(1, 0)).unwrap().appearance.text = Some("Neuf".into());
+        let out = layer_to_toml(&l, Some(original));
+        assert_eq!(layer(&out), l, "{out}");
+        assert!(!out.contains("Supprimée"), "{out}");
+        assert!(
+            out.contains("[buttons.\"1 ,2\"]\ntext = \"Gardée\"   # commentaire"),
+            "{out}"
+        );
+        assert!(out.contains("[buttons.\"2,1\"]\ntext = \"Neuf\""), "{out}");
+    }
+
+    /// Unknown entries of the settings' default style survive an edit; known
+    /// entries written with their default value go once unset.
+    #[test]
+    fn settings_know_their_schema() {
+        let original = "brightness = 80\nbrowser = [\"firefox\"]\n\n[style]\nbold = true\nfutur = 1\n\n[render]\nlut = \"\"\n";
+        let mut s: DeckSettings = toml::from_str(original).unwrap();
+        assert_eq!(settings_to_toml(&s, Some(original)), original);
+        s.browser.clear();
+        s.style.bold = None;
+        let out = settings_to_toml(&s, Some(original));
+        assert_eq!(toml::from_str::<DeckSettings>(&out).unwrap(), s, "{out}");
+        assert!(out.contains("futur = 1"), "{out}");
+        assert!(!out.contains("browser") && !out.contains("bold"), "{out}");
     }
 
     #[test]

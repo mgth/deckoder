@@ -302,6 +302,24 @@ fn spawn_detached(cmd: Command, name: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// Version of `systemd-run` (`systemd 262 (262.2-1-arch)`), asked once.
+fn systemd_version() -> Option<u32> {
+    static VERSION: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new("systemd-run")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    })
+}
+
 fn has_systemd_run() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
@@ -337,9 +355,20 @@ fn scope_name(program: &str) -> String {
 /// `cmd` run by `systemd-run --scope`, which moves itself into a new scope and then
 /// executes the program: same process, same environment and directory.
 fn in_scope(cmd: &Command, unit: &str) -> Command {
+    scope_command(cmd, unit, systemd_version())
+}
+
+/// [`in_scope`] for the given version of systemd, `None` if unknown.
+fn scope_command(cmd: &Command, unit: &str, systemd: Option<u32>) -> Command {
     let mut out = Command::new("systemd-run");
-    out.args(["--user", "--scope", "--quiet", "--collect"])
-        .arg(format!("--unit={unit}"))
+    out.args(["--user", "--scope", "--quiet", "--collect"]);
+    // Since systemd 254, `systemd-run --scope` expands `${VAR}` and `$VAR` in
+    // the command it runs: the arguments are final (a URL's `${…}` included).
+    // Older versions neither expand nor know the option.
+    if systemd.is_none_or(|v| v >= 254) {
+        out.arg("--expand-environment=no");
+    }
+    out.arg(format!("--unit={unit}"))
         .arg("--")
         .arg(cmd.get_program())
         .args(cmd.get_args());
@@ -637,19 +666,23 @@ mod tests {
 
         let mut cmd = Command::new("code");
         cmd.args(["-n", "~/dev"]).current_dir("/srv");
-        let scoped = in_scope(&cmd, "app-deckoder-code-1.scope");
+        let scoped = scope_command(&cmd, "app-deckoder-code-1.scope", Some(262));
         assert_eq!(scoped.get_program(), "systemd-run");
-        let args: Vec<_> = scoped
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args = |c: &Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let old = scope_command(&cmd, "app-deckoder-code-1.scope", Some(252));
+        assert!(!args(&old).contains(&"--expand-environment=no".to_owned()));
         assert_eq!(
-            args,
+            args(&scoped),
             [
                 "--user",
                 "--scope",
                 "--quiet",
                 "--collect",
+                "--expand-environment=no",
                 "--unit=app-deckoder-code-1.scope",
                 "--",
                 "code",
@@ -658,6 +691,27 @@ mod tests {
             ]
         );
         assert_eq!(scoped.get_current_dir(), Some(Path::new("/srv")));
+    }
+
+    /// Through a real `systemd-run --scope`, when the user's service manager is
+    /// there: a URL reaches the program unchanged.
+    #[test]
+    fn scope_keeps_arguments_literal() {
+        if !has_systemd_run() {
+            return;
+        }
+        let url = "https://srv/api?$filter=a&x=${DECKODER_SCOPE_T}&y=$DECKODER_SCOPE_T";
+        let mut cmd = Command::new("printf");
+        cmd.args(["%s", url]);
+        let mut scoped = in_scope(&cmd, &scope_name("printf"));
+        scoped.env("DECKODER_SCOPE_T", "OUPS").stdin(Stdio::null());
+        let Ok(out) = scoped.output() else { return };
+        if !out.status.success() {
+            // No user service manager here (a CI container…).
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            return;
+        }
+        assert_eq!(String::from_utf8_lossy(&out.stdout), url);
     }
 
     #[test]

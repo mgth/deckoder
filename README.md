@@ -112,6 +112,14 @@ params = { titre = "Cafés", pas = 1 }
 `tick` est appelé après `init`, après chaque appui ou relâchement, quand les
 calques visibles changent, et toutes les `every` secondes.
 
+`init` est rappelé quand le script est modifié ou que les paramètres du bouton
+changent : les champs posés par le script (`key.text`, `key.every`…) sont
+effacés et `key.state` est conservé ; écrivez-le pour qu'il puisse repasser
+(`key.state.n = key.state.n or 0`). Quand un appui est interrompu (deck
+débranché, session verrouillée), la touche reçoit `cancel` au lieu de
+`release`, pour oublier l'appui sans agir ; ce que `cancel` demande au deck
+est ignoré.
+
 Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
 autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou
 `false` pour ne plus rien faire jusqu'à ce qu'elle réapparaisse ; elle fait
@@ -183,8 +191,16 @@ Une réponse HTTP donne `status` (0 sans réponse), `body`, `headers` (noms en
 minuscules) et `error` ; une réponse TCP donne `data` et `error`. `net.tcp`
 envoie les données, ferme son côté de la connexion et lit jusqu'à ce que le
 serveur ferme (5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
-tout, 1 Mio par réponse, 30 s par requête (10 s par défaut). `json_decode`
-donne `nil` pour `null`.
+tout, 1 Mio par réponse, 30 s par requête (10 s par défaut), 8 Kio par
+adresse, 64 en-têtes et 32 Kio d'en-têtes. `json_decode` donne `nil` pour
+`null`.
+
+Une requête qui modifie quelque chose n'est envoyée que par un seul moteur :
+quand `deckoderd` est connecté, l'aperçu de l'éditeur n'envoie plus que les
+lectures (`GET`, `HEAD`), pour que ses touches restent à jour ; les autres
+requêtes (`POST`, `PUT`, `DELETE`, `PATCH`, `net.tcp`) reçoivent l'erreur
+« aperçu : seul le deck envoie cette requête ». Une commande déclenchée par un
+`GET` part donc deux fois : préférez `POST` pour ce qui agit.
 
 https utilise TLS 1.3 seulement, avec l'échange de clés hybride post-quantique
 X25519MLKEM768 en premier : voir [docs/crypto.md](docs/crypto.md).

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use deckoder_engine::{Engine, Grid, favicon};
+use deckoder_engine::{Engine, Grid, Network, favicon};
 use deckoder_ipc::Request;
 use deckoder_model::{Button, Color, LayerOp, Pos, Profile};
 use deckoder_platform::RecordingPlatform;
@@ -303,11 +303,24 @@ impl EditorApp {
         }
     }
 
-    /// The parameters of kind `layer` declared by the scripts of the buttons.
-    fn layer_params(&mut self) -> LayerParams {
-        let scripts: std::collections::BTreeSet<String> = self
-            .doc
-            .profile
+    /// The profile as the deck shows it: generated layers hold the buttons
+    /// their script makes.
+    fn view_profile(&mut self) -> Profile {
+        self.sync_engine();
+        let mut p = self.doc.profile.clone();
+        for (name, l) in p.layers.iter_mut().filter(|(_, l)| l.generated) {
+            if let Some(g) = self.engine.profile().layers.get(name) {
+                *l = g.clone();
+                l.generated = true;
+            }
+        }
+        p
+    }
+
+    /// The parameters of kind `layer` declared by the scripts of the buttons
+    /// of `view`, with their defaults.
+    fn layer_params(&mut self, view: &Profile) -> LayerParams {
+        let scripts: std::collections::BTreeSet<String> = view
             .layers
             .values()
             .flat_map(|l| l.buttons.values())
@@ -317,15 +330,77 @@ impl EditorApp {
             .into_iter()
             .filter_map(|s| {
                 let t = self.scripts.button_type(&self.doc.profile, &s)?;
-                let names: Vec<String> = t
+                let params: Vec<doc::LayerParam> = t
                     .params
                     .iter()
                     .filter(|p| p.kind == deckoder_script::ParamKind::Layer)
-                    .map(|p| p.name.clone())
+                    .map(|p| doc::LayerParam {
+                        name: p.name.clone(),
+                        default: p
+                            .default
+                            .as_ref()
+                            .and_then(toml::Value::as_str)
+                            .map(str::to_owned),
+                    })
                     .collect();
-                (!names.is_empty()).then_some((s, names))
+                (!params.is_empty()).then_some((s, params))
             })
             .collect()
+    }
+
+    /// The layers whose buttons refer to `name`, generated ones included.
+    fn layers_referring_to(&mut self, name: &str) -> Vec<String> {
+        let view = self.view_profile();
+        let params = self.layer_params(&view);
+        doc::layers_referring_to(&view, name, &params)
+    }
+
+    /// Renames a layer and the references to it, then shows it. Generated
+    /// layers and the defaults of the scripts keep the old name: the status
+    /// bar says which.
+    fn rename_layer(&mut self, old: &str, new: &str) -> Result<(), String> {
+        let view = self.view_profile();
+        let params = self.layer_params(&view);
+        let generated: Vec<String> = doc::layers_referring_to(&view, old, &params)
+            .into_iter()
+            .filter(|l| self.is_generated(l))
+            .collect();
+        let defaults: std::collections::BTreeSet<&String> = params
+            .iter()
+            .filter(|(_, ps)| ps.iter().any(|p| p.default.as_deref() == Some(old)))
+            .map(|(s, _)| s)
+            .collect();
+        self.doc
+            .rename_layer(old, new, &params)
+            .map_err(|e| e.to_string())?;
+        self.edit_layer = Some(new.to_owned());
+        self.show_edit_layer();
+        let list = |names: Vec<&String>| {
+            names
+                .iter()
+                .map(|n| format!("« {n} »"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let mut notes = Vec::new();
+        if !generated.is_empty() {
+            notes.push(format!(
+                "les calques générés {} désignent encore « {old} » : modifiez leur script",
+                list(generated.iter().collect())
+            ));
+        }
+        if !defaults.is_empty() {
+            notes.push(format!(
+                "le défaut des scripts {} reste « {old} » : leurs touches nomment maintenant « {new} »",
+                list(defaults.into_iter().collect())
+            ));
+        }
+        if !generated.is_empty() {
+            self.error(notes.join(" ; "));
+        } else if !notes.is_empty() {
+            self.info(notes.join(" ; "));
+        }
+        Ok(())
     }
 
     /// Unsaved changes in the profile or in a script.
@@ -670,9 +745,7 @@ impl EditorApp {
     /// runs it too, so that scripted keys show the same state.
     fn press(&mut self, pos: Pos) {
         self.sync_engine();
-        // The deck sends the press's requests; the preview must not send them too.
-        self.engine
-            .set_script_events_offline(self.live.is_connected());
+        self.sync_network();
         self.engine.press(pos);
         if self.live.is_connected() {
             self.recorder.launched.lock().unwrap().clear();
@@ -700,12 +773,26 @@ impl EditorApp {
 
     fn release(&mut self, pos: Pos) {
         self.sync_engine();
-        self.engine
-            .set_script_events_offline(self.live.is_connected());
+        self.sync_network();
         self.engine.release(pos);
         if self.live.is_connected() {
             self.live.send(&Request::Release { pos });
         }
+    }
+
+    /// Only one engine sends requests that change something. While deckoderd
+    /// is connected, it runs the same keys for real (presses included): the
+    /// preview still sends safe reads (HTTP GET and HEAD), so that its keys
+    /// show live data, but any other request, whatever asks it (`init`,
+    /// `tick`, a press, a callback), is answered with a failure instead of
+    /// going out a second time. Without it, the preview is the only one and
+    /// uses the network.
+    fn sync_network(&mut self) {
+        self.engine.set_network(if self.live.is_connected() {
+            Network::ReadOnly(PREVIEW_OFFLINE.into())
+        } else {
+            Network::Online
+        });
     }
 
     fn edited_button(&self, pos: Pos) -> Option<&Button> {
@@ -947,8 +1034,7 @@ impl EditorApp {
                     });
                 }
                 if ui.button("Supprimer").clicked() {
-                    let params = self.layer_params();
-                    let refs = doc::layers_referring_to(&self.doc.profile, &name, &params);
+                    let refs = self.layers_referring_to(&name);
                     self.dialog = Some(Dialog::DeleteLayer { name, refs });
                 }
             }
@@ -1592,14 +1678,8 @@ impl EditorApp {
                     ui.horizontal(|ui| {
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         if (ui.button("Renommer").clicked() || enter) && self.blocked.is_none() {
-                            let params = self.layer_params();
-                            match self.doc.rename_layer(old, new.trim(), &params) {
-                                Ok(()) => {
-                                    let n = new.trim().to_owned();
-                                    self.edit_layer = Some(n);
-                                    self.show_edit_layer();
-                                    keep = false;
-                                }
+                            match self.rename_layer(old, new.trim()) {
+                                Ok(()) => keep = false,
                                 Err(e) => *error = Some(e.to_string()),
                             }
                         }
@@ -1862,6 +1942,7 @@ impl EditorApp {
             self.engine.forget_secrets();
             self.live.send(&Request::SecretsChanged);
         }
+        self.sync_network();
         let now = Instant::now();
         self.engine.tick(now);
         if let Some(next) = self.engine.next_tick() {
@@ -1870,14 +1951,24 @@ impl EditorApp {
     }
 }
 
-/// The engine of the preview, whose launches are only recorded.
+/// Why the preview's scripts get no answer while deckoderd is connected.
+const PREVIEW_OFFLINE: &str = "aperçu : seul le deck envoie cette requête";
+
+/// The engine of the preview, whose launches are only recorded. It starts
+/// offline: whether deckoderd runs the same keys is not known yet, and the
+/// first frame decides (see [`EditorApp::sync_network`]) before any tick.
 fn preview_engine(
     profile: &Profile,
     grid: Grid,
     favicon_dir: Option<PathBuf>,
 ) -> (Engine, Arc<RecordingPlatform>) {
     let recorder = Arc::new(RecordingPlatform::default());
-    let mut engine = Engine::new(profile.clone(), grid, Box::new(recorder.clone()));
+    let mut engine = Engine::with_network(
+        profile.clone(),
+        grid,
+        Box::new(recorder.clone()),
+        Network::ReadOnly(PREVIEW_OFFLINE.into()),
+    );
     if let Some(dir) = favicon_dir {
         engine.enable_favicons(dir);
     }
@@ -2048,6 +2139,45 @@ mod tests {
         assert!(!app.doc.is_dirty());
     }
 
+    /// A layer named by a generated layer, or by the default of a script's
+    /// parameter of kind `layer`, is referred to; renaming it says what keeps
+    /// the old name.
+    #[test]
+    fn generated_layers_and_defaults_refer_to_layers() {
+        let sockets = tempfile::tempdir().unwrap();
+        let profile = counter_profile();
+        let dir = profile.path();
+        std::fs::write(dir.join("layers/Dev.toml"), "").unwrap();
+        std::fs::write(
+            dir.join("layers/Main.toml"),
+            "[buttons.\"1,1\"]\nscript = \"pve\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/pve.luau"),
+            r#"return { button = { params = {
+                { name = "calque", kind = "layer", default = "Dev" },
+            } } }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("layers/Gen.luau"),
+            r#"return { buttons = {
+                [pos(1, 1)] = { action = { type = "layer", op = "show", layer = "Dev" } },
+            } }"#,
+        )
+        .unwrap();
+        let mut app = editor(dir, &sockets);
+        assert_eq!(app.layers_referring_to("Dev"), ["Gen", "Main"]);
+        app.rename_layer("Dev", "Outils").unwrap();
+        let b = &app.doc.profile.layers["Main"].buttons[&Pos::new(0, 0)];
+        assert_eq!(b.params["calque"].as_str(), Some("Outils"));
+        assert!(app.status.error, "{}", app.status.text);
+        assert!(app.status.text.contains("« Gen »"), "{}", app.status.text);
+        assert!(app.status.text.contains("« pve »"), "{}", app.status.text);
+        assert_eq!(app.edit_layer.as_deref(), Some("Outils"));
+    }
+
     /// Launchers dropped together each get their own free key of the row;
     /// those left without one are refused, nothing is overwritten.
     #[test]
@@ -2077,5 +2207,70 @@ mod tests {
         assert_eq!(buttons[&Pos::new(0, 6)], Button::default());
         assert_eq!(program(7), "app2");
         assert!(app.status.error && app.status.text.contains("app3"));
+    }
+
+    /// While deckoderd is connected, it alone sends the scripts' requests: the
+    /// preview sends none, from `init` on, nor from a tick that a forwarded
+    /// press asked for.
+    #[test]
+    fn previews_connected_to_the_deck_send_nothing() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+        let sockets = tempfile::tempdir().unwrap();
+        // Only a private directory is trusted.
+        std::fs::set_permissions(sockets.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let socket = sockets.path().join("deckoderd.sock");
+        let daemon = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            // Keeps the connections open.
+            let mut clients = Vec::new();
+            for c in daemon.incoming() {
+                clients.push(c);
+            }
+        });
+        let live = Live::start_at(egui::Context::default(), socket);
+        let t0 = Instant::now();
+        while !live.is_connected() {
+            assert!(t0.elapsed() < Duration::from_secs(5), "not connected");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let port = server.local_addr().unwrap().port();
+        let profile = counter_profile();
+        std::fs::write(
+            profile.path().join("scripts/compteur.luau"),
+            format!(
+                r#"local function ask(key)
+                    net.tcp("127.0.0.1", {port}, "", function(key, r)
+                        key.state.n = (key.state.n or 0) + 1
+                        key.state.e = r.error
+                    end)
+                end
+                return {{
+                    init = function(key) ask(key) end,
+                    press = function(key) key.state.p = true end,
+                    tick = function(key)
+                        if key.state.p then key.state.p = false; ask(key) end
+                        key.text = (key.state.n or 0) .. " " .. (key.state.e or "")
+                    end,
+                }}"#
+            ),
+        )
+        .unwrap();
+        let mut app = EditorApp::build(live, None, profile.path().to_path_buf(), 4, 8);
+        let ctx = egui::Context::default();
+        let pos = Pos::new(0, 0);
+        app.run_scripts(&ctx);
+        app.press(pos);
+        app.release(pos);
+        for _ in 0..5 {
+            app.run_scripts(&ctx);
+        }
+        assert_eq!(
+            app.engine.appearance(pos).and_then(|a| a.text).as_deref(),
+            Some(format!("2 {PREVIEW_OFFLINE}").as_str())
+        );
+        assert!(server.accept().is_err(), "nothing reached the server");
     }
 }

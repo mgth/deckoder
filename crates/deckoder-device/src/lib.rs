@@ -119,12 +119,35 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>, mut brigh
                 let _ = deck.clear_all_button_images().and_then(|_| deck.flush());
                 return;
             }
-            Session::Lost(reason) => {
-                tracing::warn!("Stream Deck déconnecté : {reason}");
-                if events.send(DeviceEvent::Disconnected).is_err() {
+            other => {
+                if !after_session(other, &events, &commands, &mut brightness) {
                     return;
                 }
             }
+        }
+    }
+}
+
+/// What follows a session that did not end on [`Session::Stop`]; false when
+/// the thread must stop.
+fn after_session(
+    session: Session,
+    events: &Sender<DeviceEvent>,
+    commands: &Receiver<DeviceCommand>,
+    brightness: &mut u8,
+) -> bool {
+    match session {
+        Session::Stop => false,
+        // Opened but never ready: tried again later, like a deck that cannot
+        // be opened, still stopping on demand.
+        Session::Unready(reason) => {
+            tracing::warn!("Stream Deck ouvert mais inutilisable : {reason}");
+            wait(commands, brightness)
+        }
+        // Was in use: reconnected at once, e.g. after a USB reset.
+        Session::Lost(reason) => {
+            tracing::warn!("Stream Deck déconnecté : {reason}");
+            events.send(DeviceEvent::Disconnected).is_ok()
         }
     }
 }
@@ -145,6 +168,9 @@ fn wait(commands: &Receiver<DeviceCommand>, brightness: &mut u8) -> bool {
 
 enum Session {
     Stop,
+    /// Failed before it was reported connected.
+    Unready(String),
+    /// Failed after it was reported connected.
     Lost(String),
 }
 
@@ -219,7 +245,7 @@ fn drive(
     );
     let _ = deck.reset();
     if let Err(e) = deck.set_brightness(*brightness) {
-        return Session::Lost(format!("{e:?}"));
+        return Session::Unready(format!("{e:?}"));
     }
     if events.send(DeviceEvent::Connected(info)).is_err() {
         return Session::Stop;
@@ -338,6 +364,52 @@ mod tests {
         assert!(start.elapsed() < POLL_INTERVAL);
         drop(tx);
         assert!(!wait(&rx, &mut brightness));
+    }
+
+    /// A deck that opens but fails its first command is tried again only after
+    /// the wait, which serves the commands: a stop is not held up by a deck
+    /// failing over and over, and no disconnection is reported for a deck that
+    /// was never connected.
+    #[test]
+    fn unready_deck_waits_and_stops_on_demand() {
+        let (etx, erx) = channel();
+        let (tx, rx) = channel();
+        let mut brightness = 10;
+        tx.send(DeviceCommand::SetBrightness(40)).unwrap();
+        tx.send(DeviceCommand::Stop).unwrap();
+        let start = Instant::now();
+        assert!(!after_session(
+            Session::Unready("Hid".into()),
+            &etx,
+            &rx,
+            &mut brightness
+        ));
+        assert!(start.elapsed() < POLL_INTERVAL);
+        assert_eq!(brightness, 40);
+        assert!(erx.try_recv().is_err());
+
+        // Without a command, the retry comes after the whole interval.
+        let (_keep, idle) = channel();
+        let start = Instant::now();
+        assert!(after_session(
+            Session::Unready("Hid".into()),
+            &etx,
+            &idle,
+            &mut brightness
+        ));
+        assert!(start.elapsed() >= POLL_INTERVAL);
+        assert!(erx.try_recv().is_err());
+
+        // A deck lost while in use is reported, and reconnected at once.
+        let start = Instant::now();
+        assert!(after_session(
+            Session::Lost("Hid".into()),
+            &etx,
+            &idle,
+            &mut brightness
+        ));
+        assert!(start.elapsed() < POLL_INTERVAL);
+        assert_eq!(erx.try_recv(), Ok(DeviceEvent::Disconnected));
     }
 
     #[test]
