@@ -517,17 +517,9 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 }
             });
             row(ui, "Arguments", |ui| {
-                let mut s = join_args(args);
-                if ui
-                    .add(TextEdit::singleline(&mut s).desired_width(ui.available_width()))
-                    .text_menu()
-                    .on_hover_text(
-                        "Séparés par des espaces ; \"guillemets\" pour un argument avec espaces",
-                    )
-                    .changed()
-                {
-                    *args = split_args(&s);
-                }
+                args_edit(ui, args, "").on_hover_text(
+                    "Séparés par des espaces ; \"guillemets\" pour un argument avec espaces",
+                );
             });
             row(ui, "Instance", |ui| {
                 for (v, label, tip) in [
@@ -673,26 +665,44 @@ fn favicon_row(ui: &mut Ui, favicons: &deckoder_engine::Favicons, url: &str) {
     }
 }
 
-/// A browser command, `firefox -P default`; the URL is added after it.
-fn browser_field(ui: &mut Ui, browser: &mut Vec<String>, default: &str) {
-    let mut s = join_args(browser);
-    if ui
+/// A command line edited as text. The text being typed is kept apart from the
+/// list, read again at each change: a trailing space or an open quote stay
+/// while the field has the focus.
+fn args_edit(ui: &mut Ui, args: &mut Vec<String>, hint: &str) -> egui::Response {
+    // Follows the field's own id: unique, and stable while it has the focus.
+    let id = ui.next_auto_id().with("args-text");
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or_else(|| join_args(args));
+    let r = ui
         .add(
-            TextEdit::singleline(&mut s)
-                .hint_text(default)
+            TextEdit::singleline(&mut text)
+                .hint_text(hint)
                 .desired_width(ui.available_width()),
         )
-        .text_menu()
-        .on_hover_text(
-            "Programme et arguments qui ouvrent les pages web, l'adresse en dernier.\n\
-             Un profil Firefox : firefox -P nom ; vide : "
-                .to_owned()
-                + default,
-        )
-        .changed()
-    {
-        *browser = split_args(&s);
+        .text_menu();
+    if r.changed() {
+        let list = split_args(&text);
+        if list != *args {
+            *args = list;
+        }
     }
+    if r.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+    } else {
+        ui.data_mut(|d| d.remove::<String>(id));
+    }
+    r
+}
+
+/// A browser command, `firefox -P default`; the URL is added after it.
+fn browser_field(ui: &mut Ui, browser: &mut Vec<String>, default: &str) {
+    args_edit(ui, browser, default).on_hover_text(
+        "Programme et arguments qui ouvrent les pages web, l'adresse en dernier.\n\
+         Un profil Firefox : firefox -P nom ; vide : "
+            .to_owned()
+            + default,
+    );
 }
 
 fn volume_change_editor(ui: &mut Ui, change: &mut VolumeChange) {
@@ -987,6 +997,46 @@ mod tests {
         // The platform answers with the clipboard's text, which goes to the field.
         frame(vec![Event::Paste("xyz".into())]);
         assert!(text.contains("xyz"), "{text}");
+    }
+
+    /// Typing arguments keeps the text as typed: the space after a word, and an
+    /// open quote, are still there at the next frame.
+    #[test]
+    fn argument_text_survives_typing() {
+        use egui::{Event, PointerButton, Pos2};
+        let ctx = egui::Context::default();
+        let mut args: Vec<String> = Vec::new();
+        let mut frame = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let mut field = egui::Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                field = args_edit(ui, &mut args, "").rect;
+            });
+            out.textures_delta.clear();
+            field
+        };
+        let field = frame(vec![]);
+        let button = |pressed| Event::PointerButton {
+            pos: field.center(),
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![Event::PointerMoved(field.center()), button(true)]);
+        frame(vec![button(false)]);
+        for typed in ["firefox", " ", "-P", " \"mon", " pro", "fil\""] {
+            frame(vec![Event::Text(typed.into())]);
+        }
+        frame(vec![]);
+        drop(frame);
+        assert_eq!(args, ["firefox", "-P", "mon profil"]);
     }
 
     /// The inspector, in a resizable side panel, keeps its width. A field sized

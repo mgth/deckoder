@@ -27,6 +27,7 @@ Pour lancer l'éditeur depuis le menu de KDE, avec son icône :
 cargo install --locked --path crates/deckoder-editor   # ~/.cargo/bin/deckoder
 install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/deckoder.svg
 # Le menu de KDE ne voit pas ~/.cargo/bin : l'entrée reçoit le chemin complet.
+mkdir -p ~/.local/share/applications
 sed "s|^Exec=deckoder$|Exec=$HOME/.cargo/bin/deckoder|" assets/deckoder.desktop \
     > ~/.local/share/applications/deckoder.desktop
 ```

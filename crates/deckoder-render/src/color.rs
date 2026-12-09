@@ -108,16 +108,30 @@ impl Lut {
                 }
                 "DOMAIN_MIN" => min = triple(&parts[1..], i + 1)?,
                 "DOMAIN_MAX" => max = triple(&parts[1..], i + 1)?,
-                "TITLE" | "LUT_1D_SIZE" | "LUT_3D_INPUT_RANGE" | "LUT_1D_INPUT_RANGE" => {
-                    if parts[0].starts_with("LUT_1D") {
-                        return Err("seules les LUT 3D sont prises en charge".into());
-                    }
+                // The same domain for the three channels (Resolve's form).
+                "LUT_3D_INPUT_RANGE" => {
+                    let [lo, hi] = parts[1..]
+                        .iter()
+                        .map(|p| p.parse::<f32>().ok())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|v| <[f32; 2]>::try_from(v).ok())
+                        .ok_or_else(|| {
+                            format!("ligne {} : LUT_3D_INPUT_RANGE attend deux nombres", i + 1)
+                        })?;
+                    (min, max) = ([lo; 3], [hi; 3]);
                 }
+                "LUT_1D_SIZE" | "LUT_1D_INPUT_RANGE" => {
+                    return Err("seules les LUT 3D sont prises en charge".into());
+                }
+                "TITLE" => {}
                 _ => table.push(triple(&parts, i + 1)?),
             }
         }
         if size == 0 {
             return Err("LUT_3D_SIZE manquant".into());
+        }
+        if (0..3).any(|k| !(min[k].is_finite() && max[k].is_finite() && min[k] < max[k])) {
+            return Err(format!("domaine d'entrée invalide : de {min:?} à {max:?}"));
         }
         if table.len() != size * size * size {
             return Err(format!(
@@ -235,7 +249,13 @@ impl ClearType {
             kernel,
             width,
             height,
-            blur: blur.max(0.0),
+            // Bounded when the profile is read; again here, since the cost of
+            // the blur grows with it.
+            blur: if blur.is_finite() {
+                blur.clamp(0.0, deckoder_model::MAX_CLEARTYPE_BLUR)
+            } else {
+                0.0
+            },
             gain,
             mask: None,
         }
@@ -336,6 +356,39 @@ mod tests {
         assert_eq!(px, [0, 0, 255, 255, 0, 0, 0, 0]);
         assert!(Lut::parse("LUT_3D_SIZE 2\n0 0 0\n").is_err());
         assert!(Lut::parse("0 0 0\n").is_err());
+    }
+
+    /// `LUT_3D_INPUT_RANGE lo hi` is `DOMAIN_MIN lo lo lo` / `DOMAIN_MAX hi hi hi`.
+    #[test]
+    fn input_range_is_the_domain() {
+        let body = IDENTITY_2.replace("# test\n", "");
+        let range = Lut::parse(&format!("LUT_3D_INPUT_RANGE 0.25 0.75\n{body}")).unwrap();
+        let domain = Lut::parse(&format!(
+            "DOMAIN_MIN 0.25 0.25 0.25\nDOMAIN_MAX 0.75 0.75 0.75\n{body}"
+        ))
+        .unwrap();
+        for c in [[0.25, 0.5, 0.75], [0.0, 0.3, 1.0]] {
+            assert_eq!(range.map(c), domain.map(c));
+        }
+        assert_eq!(range.map([0.25, 0.25, 0.25]), [0.0, 0.0, 0.0]);
+        assert_eq!(range.map([0.5, 0.5, 0.5]), [0.5, 0.5, 0.5]);
+        for bad in [
+            "LUT_3D_INPUT_RANGE 0.5\n",
+            "LUT_3D_INPUT_RANGE 1 0\n",
+            "LUT_3D_INPUT_RANGE 0 inf\n",
+            "DOMAIN_MAX 1 1 0\n",
+            "LUT_1D_INPUT_RANGE 0 1\n",
+        ] {
+            assert!(Lut::parse(&format!("{bad}{body}")).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn cleartype_blur_is_bounded() {
+        for blur in [f32::INFINITY, f32::NAN, 1e9, -3.0] {
+            let ct = ClearType::xl(blur);
+            assert!((0.0..=deckoder_model::MAX_CLEARTYPE_BLUR).contains(&ct.blur));
+        }
     }
 
     #[test]

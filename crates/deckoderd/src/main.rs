@@ -2,13 +2,14 @@
 //!
 //! ```text
 //! deckoderd [run] [--no-device]        drive the deck, reload the profile on change
-//! deckoderd check                      load the profile and list its problems
+//! deckoderd check                      list the problems of the profile (exit 1 if any)
 //! deckoderd snapshot -o deck.png       render the deck to an image, no device needed
 //!           [--press 4,2 --press …]    after simulating these presses (dry run)
 //! deckoderd luau-defs [-o file]        type definitions of the script API, for luau-lsp
 //! ```
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
@@ -17,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
 use deckoder_engine::{Engine, Grid, favicon};
-use deckoder_ipc::{Notice, Request, Server, ServerEvent};
+use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
 use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
@@ -48,7 +49,8 @@ enum Cmd {
         #[arg(long)]
         no_device: bool,
     },
-    /// Load the profile and list its problems.
+    /// List the problems of the profile, as the deck would run it (generated
+    /// layers, first script ticks; nothing launched). Exits with 1 if any.
     Check,
     /// Render the deck to a PNG without a device.
     Snapshot {
@@ -75,7 +77,7 @@ enum Cmd {
     },
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -90,18 +92,25 @@ fn main() -> Result<()> {
         Some(d) => d,
         None => default_profile_dir()?,
     };
+    let ok = |()| ExitCode::SUCCESS;
     match cli.command.unwrap_or(Cmd::Run { no_device: false }) {
-        Cmd::Run { no_device } => run(dir, no_device),
-        Cmd::Check => check(dir),
+        Cmd::Run { no_device } => run(dir, no_device).map(ok),
+        Cmd::Check => check(dir).map(|clean| {
+            if clean {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }),
         Cmd::LuauDefs { output: None } => {
             print!("{}", deckoder_script::LUAU_DEFINITIONS);
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::LuauDefs { output: Some(path) } => {
             std::fs::write(&path, deckoder_script::LUAU_DEFINITIONS)
                 .with_context(|| format!("écriture de {}", path.display()))?;
             println!("définitions écrites dans {}", path.display());
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Cmd::Snapshot {
             output,
@@ -120,7 +129,8 @@ fn main() -> Result<()> {
                 key_size,
             },
             device_colors,
-        ),
+        )
+        .map(ok),
     }
 }
 
@@ -132,7 +142,8 @@ fn default_profile_dir() -> Result<PathBuf> {
     Ok(config.join("deckoder"))
 }
 
-fn load(dir: &PathBuf) -> Result<Profile> {
+/// Reads the profile, without reporting its warnings.
+fn open(dir: &Path) -> Result<Profile> {
     if !dir.is_dir() {
         bail!(
             "le profil {} n'existe pas. Pour partir de l'exemple : cp -r examples/profile {}",
@@ -140,38 +151,48 @@ fn load(dir: &PathBuf) -> Result<Profile> {
             dir.display()
         );
     }
-    let profile = Profile::load(dir).map_err(|e| anyhow::anyhow!("profil illisible :\n{e}"))?;
+    Profile::load(dir).map_err(|e| anyhow::anyhow!("profil illisible :\n{e}"))
+}
+
+fn load(dir: &Path) -> Result<Profile> {
+    let profile = open(dir)?;
     for w in profile.warnings() {
         tracing::warn!("{w}");
     }
     Ok(profile)
 }
 
-fn check(dir: PathBuf) -> Result<()> {
-    let profile = load(&dir)?;
-    let mut engine = Engine::new(
-        profile.clone(),
-        Grid::XL,
-        Box::new(RecordingPlatform::default()),
-    );
+/// Problems of the profile as the deck runs it: an engine that records actions
+/// instead of running them generates the layers and ticks the scripts once.
+fn find_problems(profile: Profile) -> (Engine, Vec<String>) {
+    let mut engine = Engine::new(profile, Grid::XL, Box::new(RecordingPlatform::default()));
     engine.set_device_colors(true);
-    let color_errors = engine.color_errors().len();
-    let script_errors = engine.script_errors();
-    for e in &script_errors {
-        match &e.key {
-            Some((layer, pos)) => {
-                tracing::warn!("calque « {layer} », touche {pos} : {}", e.message)
-            }
-            None => tracing::warn!("{}", e.message),
-        }
+    engine.tick(Instant::now());
+    // The profile with its generated layers.
+    let mut out = engine.profile().warnings();
+    out.extend(engine.color_errors().iter().cloned());
+    out.extend(engine.script_errors().into_iter().map(|e| match &e.key {
+        Some((layer, pos)) => format!("calque « {layer} », touche {pos} : {}", e.message),
+        None => format!("{} : {}", e.script, e.message),
+    }));
+    (engine, out)
+}
+
+/// Prints the layers and the problems of the profile; true if there are none.
+fn check(dir: PathBuf) -> Result<bool> {
+    let profile = open(&dir)?;
+    let stack = profile.settings.stack.clone();
+    let (engine, problems) = find_problems(profile);
+    for p in &problems {
+        tracing::warn!("{p}");
     }
     println!(
         "Profil {} : {} calques",
         dir.display(),
-        profile.layers.len()
+        engine.profile().layers.len()
     );
     for layer in engine.profile().layers.values() {
-        let start = if profile.settings.stack.contains(&layer.name) {
+        let start = if stack.contains(&layer.name) {
             " (visible au démarrage)"
         } else {
             ""
@@ -183,13 +204,12 @@ fn check(dir: PathBuf) -> Result<()> {
             layer.buttons.len()
         );
     }
-    let problems = profile.warnings().len() + script_errors.len() + color_errors;
-    if problems == 0 {
+    if problems.is_empty() {
         println!("Aucun problème.");
     } else {
-        println!("{problems} problème(s), détaillés ci-dessus.");
+        println!("{} problème(s), détaillés ci-dessus.", problems.len());
     }
-    Ok(())
+    Ok(problems.is_empty())
 }
 
 fn snapshot(
@@ -205,6 +225,8 @@ fn snapshot(
         engine.set_device_colors(true);
     }
     engine.tick(Instant::now());
+    // A simulated press, like the editor's: its requests are not sent.
+    engine.set_script_events_offline(true);
     for &pos in presses {
         engine.press(pos);
         engine.release(pos);
@@ -246,6 +268,12 @@ fn forward<T: Send + 'static>(
 }
 
 fn run(dir: PathBuf, no_device: bool) -> Result<()> {
+    // One daemon at a time, decided before anything acts on the desktop.
+    let socket = deckoder_ipc::socket_path();
+    let instance = InstanceLock::acquire(&socket).map_err(|e| match e {
+        deckoder_ipc::BindError::Locked(_) => anyhow::anyhow!("{e} : rien n'a été lancé"),
+        e => anyhow::anyhow!("répertoire d'exécution : {e}"),
+    })?;
     let profile = load(&dir)?;
     let mut brightness = profile.settings.brightness;
     let mut lock_brightness = profile.settings.lock_brightness;
@@ -270,16 +298,21 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         }
     };
     forward(win_rx, tx.clone(), Event::Window);
+    // The lock state is known before the scripts start and the deck lights up.
     let (lock_tx, lock_rx) = channel();
-    if let Err(e) = deckoder_platform::session::watch_lock(lock_tx) {
+    let locked = deckoder_platform::session::watch_lock(lock_tx).unwrap_or_else(|e| {
         tracing::warn!("{e} ; le verrouillage de session ne sera pas suivi");
-    }
+        false
+    });
     forward(lock_rx, tx.clone(), Event::Locked);
 
     let layout = Layout::detect(&keyboard);
     tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
     let platform = Arc::new(SystemPlatform::new(kwin, layout));
+    // The scripts' init runs in Engine::new, before the engine can be told.
+    platform.set_locked(locked);
     let mut engine = Engine::new(profile, Grid::XL, Box::new(platform.clone()));
+    engine.set_locked(locked);
     if let Some(dir) = favicon::cache_dir() {
         engine.enable_favicons(dir);
     }
@@ -295,12 +328,12 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         dir.display()
     );
 
-    let socket = deckoder_ipc::socket_path();
-    let server = Server::start(&socket, tx.clone(), Event::Ipc)?;
+    let server = Server::start(&socket, &instance, tx.clone(), Event::Ipc)?;
     tracing::info!("éditeur : connexion sur {}", socket.display());
 
     let (dev_tx, dev_rx) = channel();
-    let device = (!no_device).then(|| deckoder_device::spawn(dev_tx));
+    let first_brightness = if locked { lock_brightness } else { brightness };
+    let device = (!no_device).then(|| deckoder_device::spawn(dev_tx, first_brightness));
     if no_device {
         tracing::info!("sans Stream Deck : seul l'éditeur appuie sur les touches");
     }
@@ -309,7 +342,6 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         Some(d) => d.commands.clone(),
         None => channel().0,
     };
-    let _ = commands.send(DeviceCommand::SetBrightness(brightness));
 
     let mut device_notice = Notice::Device {
         connected: false,
@@ -337,6 +369,8 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.broadcast(&device_notice);
             }
             Ok(Event::Device(DeviceEvent::Disconnected)) => {
+                // Keys held when the deck went away will never be released.
+                engine.release_all();
                 device_notice = Notice::Device {
                     connected: false,
                     model: None,
@@ -349,10 +383,12 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 return Ok(());
             }
             Ok(Event::Locked(locked)) => {
+                platform.set_locked(locked);
                 engine.set_locked(locked);
                 let b = if locked { lock_brightness } else { brightness };
                 let _ = commands.send(DeviceCommand::SetBrightness(b));
             }
+            Ok(Event::Device(DeviceEvent::Failed(e))) => bail!("Stream Deck : {e}"),
             Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
             Ok(Event::Device(DeviceEvent::KeyUp(i))) => engine.key_up(i as usize),
             Ok(Event::Ipc(ServerEvent::Connected(id))) => {
@@ -458,4 +494,56 @@ fn profile_changed(rx: &Receiver<notify::Result<notify::Event>>) -> bool {
         }
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// `check` looks at the generated layers and the first tick, which a look at
+    /// the files alone misses.
+    #[test]
+    fn check_sees_generated_layers_and_first_tick() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\", \"Gen\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nscript = \"casse\"\n",
+        );
+        write(
+            dir,
+            "scripts/casse.luau",
+            "return { every = 1, tick = function(key) error(\"panne au tick\") end }\n",
+        );
+        write(
+            dir,
+            "layers/Gen.luau",
+            "return { buttons = { [pos(2, 2)] = { action = { type = \"layer\", op = \"show\", layer = \"Fantome\" } } } }\n",
+        );
+        let profile = open(dir).unwrap();
+        assert!(profile.warnings().is_empty(), "{:?}", profile.warnings());
+        let (_, problems) = find_problems(profile);
+        assert!(
+            problems.iter().any(|p| p.contains("Fantome")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("panne au tick")),
+            "{problems:?}"
+        );
+        assert!(!check(dir.to_path_buf()).unwrap());
+
+        let clean = tempfile::tempdir().unwrap();
+        write(clean.path(), "deck.toml", "stack = [\"Main\"]\n");
+        write(clean.path(), "layers/Main.toml", "fill = [\"1,1\"]\n");
+        assert!(check(clean.path().to_path_buf()).unwrap());
+    }
 }

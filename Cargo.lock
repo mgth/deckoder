@@ -864,6 +864,7 @@ dependencies = [
  "deckoder-platform",
  "deckoder-script",
  "notify",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
