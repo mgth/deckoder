@@ -83,6 +83,18 @@ l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
 `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock` (JSON, une ligne par message,
 accessible au seul utilisateur).
 
+### Langue
+
+L'éditeur suit la langue du système (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
+`LANG`, puis les préférences du bureau), en anglais si aucune n'est traduite. La
+liste en haut à droite en impose une autre ; le choix est gardé dans
+`~/.config/deckoder-editor/language`, hors du dossier de profil. Les textes
+viennent de `crates/deckoder-i18n/locales/<langue>.json` (anglais et français
+pour l'instant) ; ajouter une langue, c'est un fichier de plus avec toutes les
+clés de `en.json`, et une ligne dans `LANGUAGES`. Les tests vérifient que chaque
+catalogue a les clés et les `{paramètres}` de l'anglais, et que toute clé citée
+par `tr!` existe.
+
 ## Scripts
 
 Un script est un fichier `scripts/<nom>.luau` du profil ; un bouton l'utilise
@@ -430,10 +442,15 @@ instance.
 | `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` et `net`, types de boutons, calques générés |
 | `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
 | `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
+| `deckoder-i18n` | textes de l'interface : un catalogue JSON par langue, `tr!`, langue du système |
 | `deckoderd` | le démon |
 | `deckoder-editor` | l'éditeur (`deckoder`) |
 
 ## Pas encore là
 
+- Traduire le reste de l'éditeur : seule la fenêtre principale (`app.rs`)
+  passe par `tr!` ; l'inspecteur, le panneau de code, les messages du modèle
+  et du démon sont encore en français. Puis les autres langues de
+  LittleBigMouse et Meteroscope (de, es, it, pl, pt-BR, ja, ko, zh-CN).
 - Vérifier les définitions `.d.luau` avec luau-lsp lui-même (elles sont
   confrontées à l'API réelle par les tests, pas encore à l'analyseur).
