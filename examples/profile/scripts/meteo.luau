@@ -33,25 +33,38 @@ return {
     every = 60,
 
     tick = function(key)
-        local s = key.state
+        local s, p = key.state, key.params
+        -- Un autre lieu : l'ancienne mesure ne vaut plus, on redemande.
+        local lieu = string.format("%s,%s", p.latitude, p.longitude)
+        if s.lieu ~= lieu then
+            s.lieu, s.temp, s.mesure, s.demande, s.erreur = lieu, nil, nil, nil, nil
+        end
         if not s.demande or deck.now() - s.demande >= RAFRAICHIR then
             s.demande = deck.now()
-            local p = key.params
             net.http(string.format(URL, p.latitude, p.longitude), function(key, r)
-                if r.status ~= 200 then
+                -- Réponse à une demande pour un lieu changé depuis : ignorée.
+                if key.state.lieu ~= lieu then
+                    return
+                end
+                local ok, donnees = pcall(net.json_decode, r.body or "")
+                local c = r.status == 200 and ok and donnees and donnees.current
+                if not c then
                     key.state.erreur = r.error or ("HTTP " .. r.status)
                     return
                 end
-                local c = net.json_decode(r.body).current
                 key.state.erreur = nil
                 key.state.temp = c.temperature_2m
                 key.state.icone = icone(c.weather_code, c.is_day == 1)
+                key.state.mesure = deck.now()
             end)
         end
         if s.temp then
+            -- Mesure périmée : dernier échec, ou plus de deux rafraîchissements.
+            local perimee = s.erreur ~= nil or deck.now() - s.mesure > 2 * RAFRAICHIR
             key.icon = s.icone
             key.text = string.format("%.0f °C", s.temp)
-                .. if key.params.lieu then "\n" .. key.params.lieu else ""
+                .. (if perimee then " ?" else "")
+                .. if p.lieu then "\n" .. p.lieu else ""
         else
             key.icon = "weather-none-available"
             key.text = if s.erreur then "Météo ?" else "Météo…"

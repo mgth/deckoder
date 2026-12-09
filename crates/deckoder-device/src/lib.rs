@@ -14,6 +14,8 @@ use image::{DynamicImage, RgbImage, RgbaImage};
 
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_millis(15);
+/// Key images written between two reads of the keys.
+const MAX_BATCH: usize = 8;
 
 /// Geometry of the connected deck.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +34,8 @@ pub enum DeviceEvent {
     Disconnected,
     KeyDown(u8),
     KeyUp(u8),
+    /// The device thread stopped for good: the deck cannot be driven.
+    Failed(String),
 }
 
 #[derive(Clone, Debug)]
@@ -57,12 +61,13 @@ impl Drop for DeviceHandle {
     }
 }
 
-/// Starts the device thread. Events go to `events`.
-pub fn spawn(events: Sender<DeviceEvent>) -> DeviceHandle {
+/// Starts the device thread. Events go to `events`. `brightness` (0–100) is
+/// applied as soon as a deck connects.
+pub fn spawn(events: Sender<DeviceEvent>, brightness: u8) -> DeviceHandle {
     let (tx, rx) = channel();
     let thread = std::thread::Builder::new()
         .name("deckoder-device".into())
-        .spawn(move || run(events, rx))
+        .spawn(move || run(events, rx, brightness))
         .expect("spawn device thread");
     DeviceHandle {
         commands: tx,
@@ -70,12 +75,13 @@ pub fn spawn(events: Sender<DeviceEvent>) -> DeviceHandle {
     }
 }
 
-fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>) {
-    let mut brightness = 80u8;
+fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>, mut brightness: u8) {
     let mut hid = match elgato_streamdeck::new_hidapi() {
         Ok(h) => h,
         Err(e) => {
-            tracing::error!("hidapi indisponible : {e}");
+            let message = format!("hidapi indisponible : {e}");
+            tracing::error!("{message}");
+            let _ = events.send(DeviceEvent::Failed(message));
             return;
         }
     };
@@ -91,10 +97,8 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>) {
                 tracing::info!("en attente d'un Stream Deck…");
                 warned_absent = true;
             }
-            match commands.recv_timeout(POLL_INTERVAL) {
-                Ok(DeviceCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(DeviceCommand::SetBrightness(b)) => brightness = b,
-                Ok(DeviceCommand::SetImage(..)) | Err(RecvTimeoutError::Timeout) => {}
+            if !wait(&commands, &mut brightness) {
+                return;
             }
             continue;
         };
@@ -102,8 +106,11 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>) {
         let deck = match StreamDeck::connect(&hid, kind, &serial) {
             Ok(d) => d,
             Err(e) => {
+                // E.g. no udev rule: tried again, still stopping on demand.
                 tracing::warn!("connexion au Stream Deck {serial} impossible : {e:?}");
-                std::thread::sleep(POLL_INTERVAL);
+                if !wait(&commands, &mut brightness) {
+                    return;
+                }
                 continue;
             }
         };
@@ -122,9 +129,69 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>) {
     }
 }
 
+/// Waits [`POLL_INTERVAL`] without a deck, applying the commands that come;
+/// false when the thread must stop.
+fn wait(commands: &Receiver<DeviceCommand>, brightness: &mut u8) -> bool {
+    let until = Instant::now() + POLL_INTERVAL;
+    loop {
+        match commands.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(DeviceCommand::Stop) | Err(RecvTimeoutError::Disconnected) => return false,
+            Ok(DeviceCommand::SetBrightness(b)) => *brightness = b,
+            Ok(DeviceCommand::SetImage(..)) => {}
+            Err(RecvTimeoutError::Timeout) => return true,
+        }
+    }
+}
+
 enum Session {
     Stop,
     Lost(String),
+}
+
+/// Images waiting to be written, the latest one per key: an image replaced
+/// before it was written is never sent.
+struct PendingImages {
+    images: Vec<Option<RgbaImage>>,
+    /// Where the next batch starts, so that every key gets its turn.
+    next: usize,
+}
+
+impl PendingImages {
+    fn new(keys: usize) -> Self {
+        Self {
+            images: vec![None; keys],
+            next: 0,
+        }
+    }
+
+    /// Keeps `img` for `key`, replacing the image waiting for it; ignored past
+    /// the last key.
+    fn set(&mut self, key: u8, img: RgbaImage) {
+        if let Some(slot) = self.images.get_mut(key as usize) {
+            *slot = Some(img);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.images.iter().all(Option::is_none)
+    }
+
+    /// Takes up to `max` images, going round the keys.
+    fn take(&mut self, max: usize) -> Vec<(u8, RgbaImage)> {
+        let (n, start) = (self.images.len(), self.next);
+        let mut out = Vec::new();
+        for i in 0..n {
+            if out.len() == max {
+                break;
+            }
+            let key = (start + i) % n;
+            if let Some(img) = self.images[key].take() {
+                out.push((key as u8, img));
+                self.next = (key + 1) % n;
+            }
+        }
+        out
+    }
 }
 
 fn drive(
@@ -158,10 +225,10 @@ fn drive(
         return Session::Stop;
     }
     let mut pressed = vec![false; kind.key_count() as usize];
+    let mut pending = PendingImages::new(pressed.len());
     let mut last_flush = Instant::now();
     loop {
-        // Commands first, so that a burst of images is flushed in one go.
-        let mut dirty = false;
+        // Every command waiting: images only replace those of the same key.
         loop {
             match commands.try_recv() {
                 Ok(DeviceCommand::Stop) | Err(TryRecvError::Disconnected) => return Session::Stop,
@@ -172,17 +239,15 @@ fn drive(
                         return Session::Lost(format!("{e:?}"));
                     }
                 }
-                Ok(DeviceCommand::SetImage(key, img)) => {
-                    if key as usize >= pressed.len() {
-                        continue;
-                    }
-                    if let Err(e) =
-                        deck.set_button_image(key, DynamicImage::ImageRgb8(flatten(&img)))
-                    {
-                        return Session::Lost(format!("{e:?}"));
-                    }
-                    dirty = true;
-                }
+                Ok(DeviceCommand::SetImage(key, img)) => pending.set(key, img),
+            }
+        }
+        // A bounded batch, so that the keys are read between two batches.
+        let batch = pending.take(MAX_BATCH);
+        let dirty = !batch.is_empty();
+        for (key, img) in batch {
+            if let Err(e) = deck.set_button_image(key, DynamicImage::ImageRgb8(flatten(&img))) {
+                return Session::Lost(format!("{e:?}"));
             }
         }
         if dirty || last_flush.elapsed() > Duration::from_millis(500) {
@@ -192,7 +257,13 @@ fn drive(
             last_flush = Instant::now();
         }
 
-        match deck.read_input(Some(READ_TIMEOUT)) {
+        // No waiting while images remain to be written.
+        let timeout = if pending.is_empty() {
+            READ_TIMEOUT
+        } else {
+            Duration::ZERO
+        };
+        match deck.read_input(Some(timeout)) {
             Ok(StreamDeckInput::ButtonStateChange(states)) => {
                 for (i, (now, before)) in states.iter().zip(pressed.iter_mut()).enumerate() {
                     if *now != *before {
@@ -226,6 +297,48 @@ pub fn flatten(img: &RgbaImage) -> RgbImage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_images_keep_the_latest_per_key_in_bounded_batches() {
+        let img = |v: u8| RgbaImage::from_pixel(1, 1, image::Rgba([v, 0, 0, 255]));
+        let mut p = PendingImages::new(4);
+        assert!(p.is_empty());
+        for v in 0..100 {
+            p.set(1, img(v));
+            p.set(3, img(v));
+        }
+        p.set(2, img(7));
+        p.set(9, img(1));
+        let batch = p.take(2);
+        assert_eq!(
+            batch
+                .iter()
+                .map(|(k, i)| (*k, i.get_pixel(0, 0).0[0]))
+                .collect::<Vec<_>>(),
+            [(1, 99), (2, 7)]
+        );
+        // Key 1 is written again before the others only after their turn.
+        p.set(1, img(50));
+        let batch = p.take(2);
+        assert_eq!(batch.iter().map(|(k, _)| *k).collect::<Vec<_>>(), [3, 1]);
+        assert!(p.is_empty());
+        assert!(p.take(8).is_empty());
+    }
+
+    /// Without a deck the thread still stops at once when asked.
+    #[test]
+    fn waiting_for_a_deck_stops_on_demand() {
+        let (tx, rx) = channel();
+        let mut brightness = 10;
+        tx.send(DeviceCommand::SetBrightness(30)).unwrap();
+        tx.send(DeviceCommand::Stop).unwrap();
+        let start = Instant::now();
+        assert!(!wait(&rx, &mut brightness));
+        assert_eq!(brightness, 30);
+        assert!(start.elapsed() < POLL_INTERVAL);
+        drop(tx);
+        assert!(!wait(&rx, &mut brightness));
+    }
 
     #[test]
     fn flatten_composes_onto_black() {

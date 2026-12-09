@@ -131,6 +131,18 @@ pub const MAX_WAIT_SECONDS: f64 = 600.0;
 
 impl Action {
     /// Names of the layers this action refers to, for validation.
+    /// The `wait` durations that are not a finite, non-negative number of
+    /// seconds (TOML accepts `nan` and `inf`).
+    pub fn invalid_waits(&self) -> Vec<f64> {
+        match self {
+            Action::Wait { seconds } if !seconds.is_finite() || *seconds < 0.0 => vec![*seconds],
+            Action::Sequence { actions } => {
+                actions.iter().flat_map(Action::invalid_waits).collect()
+            }
+            _ => vec![],
+        }
+    }
+
     pub fn layer_refs(&self) -> Vec<&str> {
         match self {
             Action::Layer { layer, .. } | Action::UnstackTo { layer, .. } => vec![layer.as_str()],
@@ -178,6 +190,23 @@ pub enum LayerOp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TOML reads `nan` and `inf`: such waits are reported, even nested.
+    #[test]
+    fn invalid_waits_are_found() {
+        let a: Action = toml::from_str(
+            r#"type = "sequence"
+            actions = [
+                { type = "wait", seconds = 1.5 },
+                { type = "sequence", actions = [{ type = "wait", seconds = nan }] },
+                { type = "wait", seconds = -inf },
+            ]"#,
+        )
+        .unwrap();
+        let bad = a.invalid_waits();
+        assert_eq!(bad.len(), 2);
+        assert!(bad[0].is_nan() && bad[1] == f64::NEG_INFINITY);
+    }
 
     #[test]
     fn typed_text_holds_keys_in_braces() {

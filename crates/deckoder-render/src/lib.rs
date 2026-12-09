@@ -46,8 +46,9 @@ pub struct Renderer {
     options: RenderOptions,
     icon_theme: String,
     fonts: usvg::FontdbResolver,
-    /// Loaded icons by resolved path; `None` for files that failed to load.
-    icons: HashMap<PathBuf, Option<Rc<Icon>>>,
+    /// Loaded icons by resolved path and whether their SVG may read local files;
+    /// `None` for files that failed to load.
+    icons: HashMap<(PathBuf, bool), Option<Rc<Icon>>>,
     /// SVG icons given as markup, by hash of the markup.
     inline: HashMap<u64, Option<Rc<Icon>>>,
     /// Colour correction for the deck's screen, when rendering for it.
@@ -196,20 +197,20 @@ impl Renderer {
         if is_inline_svg(name) {
             return self.inline_icon(name);
         }
-        let path = self
+        let (path, trusted) = self
             .resolve_icon(name, base_dir)
             .ok_or_else(|| format!("icône introuvable : « {name} »"))?;
         let fonts = &self.fonts;
-        let entry =
-            self.icons
-                .entry(path.clone())
-                .or_insert_with(|| match load_icon(&path, fonts) {
-                    Ok(icon) => Some(Rc::new(icon)),
-                    Err(e) => {
-                        tracing::warn!("{}: {e}", path.display());
-                        None
-                    }
-                });
+        let entry = self
+            .icons
+            .entry((path.clone(), trusted))
+            .or_insert_with(|| match load_icon(&path, trusted, fonts) {
+                Ok(icon) => Some(Rc::new(icon)),
+                Err(e) => {
+                    tracing::warn!("{}: {e}", path.display());
+                    None
+                }
+            });
         entry
             .clone()
             .ok_or_else(|| format!("icône illisible : {}", path.display()))
@@ -225,21 +226,23 @@ impl Renderer {
             self.inline.clear();
         }
         let fonts = &self.fonts;
-        let entry =
-            self.inline
-                .entry(key)
-                .or_insert_with(|| match svg_tree(svg.as_bytes(), None, fonts) {
-                    Ok(tree) => Some(Rc::new(Icon::Svg(Box::new(tree)))),
-                    Err(e) => {
-                        tracing::warn!("icône SVG : {e}");
-                        None
-                    }
-                });
+        let entry = self.inline.entry(key).or_insert_with(|| {
+            match svg_tree(svg.as_bytes(), Resources::Embedded, fonts) {
+                Ok(tree) => Some(Rc::new(Icon::Svg(Box::new(tree)))),
+                Err(e) => {
+                    tracing::warn!("icône SVG : {e}");
+                    None
+                }
+            }
+        });
         entry.clone().ok_or_else(|| "icône SVG illisible".into())
     }
 
-    /// A file path if `name` looks like one, otherwise an icon of the theme.
-    fn resolve_icon(&self, name: &str, base_dir: &Path) -> Option<PathBuf> {
+    /// A file path if `name` looks like one, otherwise an icon of the theme; and
+    /// whether the icon may read the local files it refers to. Only the icons of
+    /// the profile and of the icon theme may: any other file, such as a site's
+    /// icon downloaded to the cache, can only use images embedded in it.
+    fn resolve_icon(&self, name: &str, base_dir: &Path) -> Option<(PathBuf, bool)> {
         let looks_like_path = name.contains('/')
             || Path::new(name)
                 .extension()
@@ -252,13 +255,18 @@ impl Renderer {
             } else {
                 base_dir.join(path)
             };
-            return path.is_file().then_some(path);
+            let in_profile = path.starts_with(base_dir)
+                && !path
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir));
+            return path.is_file().then_some((path, in_profile));
         }
         freedesktop_icons::lookup(name)
             .with_theme(&self.icon_theme)
             .with_size(256)
             .with_cache()
             .find()
+            .map(|p| (p, true))
     }
 
     fn draw_text(
@@ -344,26 +352,43 @@ impl Renderer {
     }
 }
 
-/// Parses an SVG; its text uses the system fonts, its images are read from
-/// `resources_dir`.
+/// Where the images an SVG refers to may come from.
+enum Resources<'a> {
+    /// Files, relative paths starting at this directory: the profile's own icons.
+    Local(&'a Path),
+    /// Only images embedded as `data:` URLs: markup written by a script, a
+    /// site's icon, any file from outside the profile.
+    Embedded,
+}
+
+/// Parses an SVG; its text uses the system fonts, its images come from
+/// `resources`.
 fn svg_tree(
     data: &[u8],
-    resources_dir: Option<&Path>,
+    resources: Resources,
     fonts: &usvg::FontdbResolver,
 ) -> Result<usvg::Tree, String> {
     let opt = usvg::Options {
-        resources_dir: resources_dir.map(Path::to_path_buf),
+        resources_dir: match resources {
+            Resources::Local(dir) => Some(dir.to_path_buf()),
+            Resources::Embedded => None,
+        },
         ..Default::default()
     };
-    let resolvers = usvg::Resolvers {
+    let mut resolvers = usvg::Resolvers {
         font: fonts,
         ..Default::default()
     };
+    if matches!(resources, Resources::Embedded) {
+        // The default resolver reads any path the SVG names.
+        resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    }
     usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())
 }
 
-/// Loads an SVG or raster icon; SVG text uses the system fonts.
-fn load_icon(path: &Path, fonts: &usvg::FontdbResolver) -> Result<Icon, String> {
+/// Loads an SVG or raster icon; SVG text uses the system fonts. An SVG reads
+/// the local images it refers to only if `trusted`.
+fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result<Icon, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -371,7 +396,11 @@ fn load_icon(path: &Path, fonts: &usvg::FontdbResolver) -> Result<Icon, String> 
         .to_ascii_lowercase();
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if ext == "svg" || ext == "svgz" {
-        let tree = svg_tree(&data, path.parent(), fonts)?;
+        let resources = match path.parent() {
+            Some(dir) if trusted => Resources::Local(dir),
+            _ => Resources::Embedded,
+        };
+        let tree = svg_tree(&data, resources, fonts)?;
         return Ok(Icon::Svg(Box::new(tree)));
     }
     let img = image::load_from_memory(&data)
@@ -590,6 +619,82 @@ mod tests {
             r.render(&a, Path::new("."), 8);
         }
         assert!(r.inline.len() <= MAX_INLINE_ICONS);
+    }
+
+    /// An SVG from outside the profile (a site's icon in the cache) or written by
+    /// a script cannot make the renderer read a local file; the profile's own
+    /// icons still can, and embedded images work everywhere.
+    #[test]
+    fn only_profile_svgs_read_local_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&cache).unwrap();
+        let red = tmp.path().join("rouge.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .save(&red)
+            .unwrap();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{}"/></svg>"#,
+            red.display()
+        );
+        std::fs::write(profile.join("local.svg"), &svg).unwrap();
+        std::fs::write(cache.join("site.svg"), &svg).unwrap();
+        let mut embedded = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut embedded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let b64 = base64(&embedded);
+        std::fs::write(
+            cache.join("embarque.svg"),
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{b64}"/></svg>"#
+            ),
+        )
+        .unwrap();
+
+        let centre = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            let r = renderer().render(&a, &profile, 96);
+            r.image.get_pixel(48, 48).0
+        };
+        assert_eq!(centre("local.svg".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(cache.join("site.svg").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(centre("../cache/site.svg".into()), [0, 0, 0, 255]);
+        assert_eq!(centre(svg.clone()), [0, 0, 0, 255]);
+        assert_eq!(
+            centre(cache.join("embarque.svg").display().to_string()),
+            [0, 0, 255, 255]
+        );
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
     }
 
     #[test]

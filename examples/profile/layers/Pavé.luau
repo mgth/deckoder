@@ -9,6 +9,19 @@ local touches = {
 }
 local speciales = { ["⌫"] = "BackSpace", ["⏎"] = "Return" }
 
+-- Il faut 5 colonnes (le pavé et « Fermer ») et 3 lignes.
+if layer.cols < 5 or layer.rows < 3 then
+    return {
+        fill = { "1,1" },
+        buttons = {
+            [pos(1, 1)] = {
+                text = "Pavé :\ndeck trop\npetit",
+                action = { type = "layer", op = "hide", layer = layer.name },
+            },
+        },
+    }
+end
+
 local first = layer.cols - 3
 local buttons = {}
 for r, ligne in touches do

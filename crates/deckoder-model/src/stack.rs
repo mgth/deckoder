@@ -30,18 +30,20 @@ pub enum Cell<'a> {
 
 impl LayerStack {
     /// Initial stack of a profile: the layers of `stack` visible in that order, on
-    /// top of all the others, hidden.
+    /// top of all the others, hidden. Exclusive groups apply as if the layers were
+    /// shown one after the other: of two layers of a group, the higher one stays.
     pub fn new(profile: &Profile) -> Self {
         let mut s = Self::default();
         s.sync_with(profile);
         for name in &profile.settings.stack {
-            s.show_raw(name);
+            s.show(profile, name);
         }
         s
     }
 
     /// Adapts the stack to a reloaded profile: forgets removed layers, adds new ones
-    /// hidden at the bottom, keeps the order and visibility of the others.
+    /// hidden at the bottom, keeps the order and visibility of the others. Where
+    /// several visible layers now share an exclusive group, the highest one stays.
     pub fn sync_with(&mut self, profile: &Profile) {
         self.order.retain(|n| profile.layers.contains_key(n));
         self.visible.retain(|n| profile.layers.contains_key(n));
@@ -53,6 +55,32 @@ impl LayerStack {
             .cloned()
             .collect();
         self.order.splice(0..0, new);
+        self.apply_groups(profile);
+    }
+
+    /// Hides every visible layer below another visible layer of the same group.
+    fn apply_groups(&mut self, profile: &Profile) {
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut hidden = Vec::new();
+        for name in self
+            .order
+            .iter()
+            .rev()
+            .filter(|n| self.visible.contains(*n))
+        {
+            if profile.groups_of(name).any(|members| {
+                members
+                    .iter()
+                    .any(|m| m != name && seen.contains(m.as_str()))
+            }) {
+                hidden.push(name.clone());
+            } else {
+                seen.insert(name.clone());
+            }
+        }
+        for name in hidden {
+            self.visible.remove(&name);
+        }
     }
 
     /// Layer names from bottom to top.
@@ -316,6 +344,33 @@ mod tests {
         assert_eq!(s.appearance(&p, pos).unwrap().icon_scale, Some(0.8));
         s.apply(&p, LayerOp::Toggle, "Dev");
         assert!(!s.is_visible("Dev"));
+    }
+
+    #[test]
+    fn groups_apply_to_the_initial_stack_and_on_reload() {
+        let mut p = profile();
+        p.settings.stack = vec!["Main".into(), "Dev".into(), "Gfx".into(), "Menu".into()];
+        let s = LayerStack::new(&p);
+        assert!(
+            s.is_visible("Gfx") && !s.is_visible("Dev"),
+            "{:?}",
+            s.visible()
+        );
+        assert_eq!(s.visible(), ["Main", "Gfx", "Menu"]);
+
+        // Two visible layers gathered into a group on reload: the higher stays.
+        let mut p = profile();
+        p.settings.groups.clear();
+        let mut s = LayerStack::new(&p);
+        s.apply(&p, LayerOp::Show, "Dev");
+        s.apply(&p, LayerOp::Show, "Gfx");
+        assert!(s.is_visible("Dev") && s.is_visible("Gfx"));
+        p.settings
+            .groups
+            .insert("menu".into(), vec!["Dev".into(), "Gfx".into()]);
+        s.sync_with(&p);
+        assert!(s.is_visible("Gfx") && !s.is_visible("Dev"));
+        assert!(s.is_visible("Main") && s.is_visible("Menu"));
     }
 
     #[test]

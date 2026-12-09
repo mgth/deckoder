@@ -16,7 +16,7 @@ use egui::{
 use notify::{RecursiveMode, Watcher};
 
 use crate::code::{self, CodeAction, ScriptUi, Scripts};
-use crate::doc::Document;
+use crate::doc::{self, Document, LayerParams};
 use crate::drop::{Dropped, interpret};
 use crate::live::Live;
 use crate::widgets::{self, Context as WContext, TextMenu};
@@ -57,7 +57,15 @@ enum Dialog {
         /// The button that gets the script.
         target: Option<(String, Pos)>,
     },
+    /// Unsaved changes: save, discard or cancel before going on.
+    Unsaved(Pending),
+}
+
+/// What replaces the document, once its unsaved changes are dealt with.
+enum Pending {
     Quit,
+    Reload,
+    Open(PathBuf),
 }
 
 /// What a click or a menu asked for, applied once the grid is drawn.
@@ -87,6 +95,8 @@ pub struct EditorApp {
     dir: PathBuf,
     engine: Engine,
     recorder: Arc<RecordingPlatform>,
+    /// Where the preview keeps the icons of web sites.
+    favicon_dir: Option<PathBuf>,
     grid: Grid,
     textures: Vec<Option<TextureHandle>>,
     mode: Mode,
@@ -112,6 +122,16 @@ pub struct EditorApp {
 
 impl EditorApp {
     pub fn new(cc: &eframe::CreationContext, dir: PathBuf, rows: u8, cols: u8) -> Self {
+        Self::build(
+            Live::start(cc.egui_ctx.clone()),
+            favicon::cache_dir(),
+            dir,
+            rows,
+            cols,
+        )
+    }
+
+    fn build(live: Live, favicon_dir: Option<PathBuf>, dir: PathBuf, rows: u8, cols: u8) -> Self {
         let grid = Grid {
             rows,
             cols,
@@ -121,11 +141,7 @@ impl EditorApp {
             Ok(doc) => (doc, None),
             Err(e) => (Document::new(empty_profile(&dir)), Some(e)),
         };
-        let recorder = Arc::new(RecordingPlatform::default());
-        let mut engine = Engine::new(doc.profile.clone(), grid, Box::new(recorder.clone()));
-        if let Some(dir) = favicon::cache_dir() {
-            engine.enable_favicons(dir);
-        }
+        let (engine, recorder) = preview_engine(&doc.profile, grid, favicon_dir.clone());
         let (fs_tx, fs_rx) = channel();
         let watcher = watch(&dir, fs_tx);
         let mut app = Self {
@@ -134,6 +150,7 @@ impl EditorApp {
             dir,
             engine,
             recorder,
+            favicon_dir,
             grid,
             textures: vec![None; grid.key_count()],
             mode: Mode::Edit,
@@ -146,7 +163,7 @@ impl EditorApp {
                 text: String::new(),
                 error: false,
             },
-            live: Live::start(cc.egui_ctx.clone()),
+            live,
             live_stack_version: 0,
             fs_rx,
             _watcher: watcher,
@@ -278,6 +295,39 @@ impl EditorApp {
         });
     }
 
+    /// Shows a script in the code panel; a name that is not a simple file name
+    /// of the profile is refused.
+    fn open_script(&mut self, name: &str) {
+        if let Err(e) = self.scripts.open(&self.doc.profile, name) {
+            self.error(e);
+        }
+    }
+
+    /// The parameters of kind `layer` declared by the scripts of the buttons.
+    fn layer_params(&mut self) -> LayerParams {
+        let scripts: std::collections::BTreeSet<String> = self
+            .doc
+            .profile
+            .layers
+            .values()
+            .flat_map(|l| l.buttons.values())
+            .filter_map(|b| b.script.clone())
+            .collect();
+        scripts
+            .into_iter()
+            .filter_map(|s| {
+                let t = self.scripts.button_type(&self.doc.profile, &s)?;
+                let names: Vec<String> = t
+                    .params
+                    .iter()
+                    .filter(|p| p.kind == deckoder_script::ParamKind::Layer)
+                    .map(|p| p.name.clone())
+                    .collect();
+                (!names.is_empty()).then_some((s, names))
+            })
+            .collect()
+    }
+
     /// Unsaved changes in the profile or in a script.
     fn is_dirty(&self) -> bool {
         self.doc.is_dirty() || self.scripts.is_dirty()
@@ -326,6 +376,29 @@ impl EditorApp {
         }
     }
 
+    /// Runs `then` at once when nothing is unsaved; otherwise asks first to
+    /// save or discard the changes of the profile and of the scripts.
+    fn guard(&mut self, then: Pending, ctx: &egui::Context) {
+        if self.is_dirty() && self.blocked.is_none() {
+            self.dialog = Some(Dialog::Unsaved(then));
+        } else {
+            self.proceed(then, ctx);
+        }
+    }
+
+    fn proceed(&mut self, then: Pending, ctx: &egui::Context) {
+        match then {
+            Pending::Quit => {
+                self.quit_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Pending::Reload => self.reload_from_disk(),
+            Pending::Open(dir) => self.open_profile(dir),
+        }
+    }
+
+    /// Another profile, with a preview of its own: nothing of the previous
+    /// profile's scripts (key state, visibility, paused sequences) carries over.
     fn open_profile(&mut self, dir: PathBuf) {
         match open_document(&dir) {
             Ok(doc) => {
@@ -336,9 +409,13 @@ impl EditorApp {
                 let (tx, rx) = channel();
                 self._watcher = watch(&self.dir, tx);
                 self.fs_rx = rx;
-                self.engine.reload(self.doc.profile.clone());
+                (self.engine, self.recorder) =
+                    preview_engine(&self.doc.profile, self.grid, self.favicon_dir.clone());
+                self.textures = vec![None; self.grid.key_count()];
                 self.edit_layer = None;
                 self.selected = None;
+                self.pressed = None;
+                self.drag_from = None;
                 self.disk_changed = false;
                 self.pick_edit_layer();
                 self.info(format!("Profil {} ouvert", self.dir.display()));
@@ -453,11 +530,44 @@ impl EditorApp {
         if files.is_empty() || self.mode != Mode::Edit {
             return;
         }
-        let Some(mut pos) = hovered.or(self.selected) else {
+        self.drop_files(files, hovered.or(self.selected));
+    }
+
+    /// Files dropped on the key `target` of the edited layer. Nothing is copied
+    /// into the profile unless the layer can take it; several launchers fill
+    /// the next free keys of the row, and those left without one are refused.
+    fn drop_files(&mut self, files: Vec<PathBuf>, target: Option<Pos>) {
+        let Some(mut pos) = target else {
             self.error("Déposez le fichier sur une touche");
             return;
         };
+        let Some(layer) = self.edit_layer.clone() else {
+            self.error("Aucun calque à modifier");
+            return;
+        };
+        if self.blocked.is_some() {
+            return;
+        }
+        if self.is_generated(&layer) {
+            self.error(format!(
+                "« {layer} » est généré par layers/{layer}.luau : modifiez le script, ou convertissez le calque"
+            ));
+            return;
+        }
+        let mut placed = 0;
+        let mut refused = Vec::new();
         for file in files {
+            // The key a launcher goes to: the target first, then the next free
+            // keys of its row.
+            let button_pos = if placed == 0 {
+                Some(pos)
+            } else {
+                self.doc.profile.layers.get(&layer).and_then(|l| {
+                    (pos.col + 1..self.grid.cols)
+                        .map(|c| Pos::new(pos.row, c))
+                        .find(|p| !l.buttons.contains_key(p))
+                })
+            };
             match interpret(&file, &self.dir) {
                 Ok(Dropped::Icon(icon)) => {
                     self.edit_layer_mut("", |l| {
@@ -472,17 +582,26 @@ impl EditorApp {
                     self.info(format!("Touche {pos} : script « {name} »"));
                 }
                 Ok(Dropped::Button(b)) => {
+                    let Some(p) = button_pos else {
+                        refused.push(file.display().to_string());
+                        continue;
+                    };
+                    pos = p;
+                    placed += 1;
                     self.edit_layer_mut("", |l| {
                         l.buttons.insert(pos, *b);
                     });
                     self.info(format!("Touche {pos} : {}", file.display()));
-                    // Several files fill the next keys of the row.
-                    if pos.col + 1 < self.grid.cols {
-                        pos = Pos::new(pos.row, pos.col + 1);
-                    }
                 }
                 Err(e) => self.error(e),
             }
+        }
+        if !refused.is_empty() {
+            self.error(format!(
+                "Plus de touche libre sur la ligne {} : {} non déposé(s)",
+                pos.row + 1,
+                refused.join(", ")
+            ));
         }
         self.selected = Some(pos);
     }
@@ -551,6 +670,9 @@ impl EditorApp {
     /// runs it too, so that scripted keys show the same state.
     fn press(&mut self, pos: Pos) {
         self.sync_engine();
+        // The deck sends the press's requests; the preview must not send them too.
+        self.engine
+            .set_script_events_offline(self.live.is_connected());
         self.engine.press(pos);
         if self.live.is_connected() {
             self.recorder.launched.lock().unwrap().clear();
@@ -578,6 +700,8 @@ impl EditorApp {
 
     fn release(&mut self, pos: Pos) {
         self.sync_engine();
+        self.engine
+            .set_script_events_offline(self.live.is_connected());
         self.engine.release(pos);
         if self.live.is_connected() {
             self.live.send(&Request::Release { pos });
@@ -619,14 +743,14 @@ impl EditorApp {
                     self.save();
                 }
                 if ui.button("Relire depuis le disque").clicked() {
-                    self.reload_from_disk();
+                    self.guard(Pending::Reload, ui.ctx());
                 }
                 if ui.button("Ouvrir un profil…").clicked()
                     && let Some(dir) = rfd::FileDialog::new()
                         .set_directory(&self.dir)
                         .pick_folder()
                 {
-                    self.open_profile(dir);
+                    self.guard(Pending::Open(dir), ui.ctx());
                 }
                 ui.separator();
                 if ui.button("Quitter").clicked() {
@@ -744,7 +868,7 @@ impl EditorApp {
                         .clicked()
                     {
                         let name = first.script.clone();
-                        self.scripts.open(&self.doc.profile, &name);
+                        self.open_script(&name);
                     }
                 }
             });
@@ -823,7 +947,8 @@ impl EditorApp {
                     });
                 }
                 if ui.button("Supprimer").clicked() {
-                    let refs = self.doc.profile.layers_referring_to(&name);
+                    let params = self.layer_params();
+                    let refs = doc::layers_referring_to(&self.doc.profile, &name, &params);
                     self.dialog = Some(Dialog::DeleteLayer { name, refs });
                 }
             }
@@ -858,8 +983,7 @@ impl EditorApp {
             );
             // One under the other: side by side they would widen the panel.
             if ui.button("Modifier le script").clicked() {
-                self.scripts
-                    .open(&self.doc.profile, &code::layer_script(&name));
+                self.open_script(&code::layer_script(&name));
             }
             if ui
                 .button("Convertir en calque écrit")
@@ -995,8 +1119,7 @@ impl EditorApp {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui.button("Modifier le script").clicked() {
-                    self.scripts
-                        .open(&self.doc.profile, &code::layer_script(&layer));
+                    self.open_script(&code::layer_script(&layer));
                 }
                 if ui.button("Convertir en calque écrit").clicked() {
                     self.convert_layer(&layer);
@@ -1115,6 +1238,7 @@ impl EditorApp {
             .show(ui, |ui| {
                 script_ui = code::script_section(
                     ui,
+                    &format!("{layer} {pos}"),
                     &mut b,
                     &script_names,
                     btype.as_ref(),
@@ -1138,7 +1262,7 @@ impl EditorApp {
         }
         match script_ui {
             ScriptUi::None => {}
-            ScriptUi::Open(name) => self.scripts.open(&self.doc.profile, &name),
+            ScriptUi::Open(name) => self.open_script(&name),
             ScriptUi::New => {
                 self.dialog = Some(Dialog::NewScript {
                     name: String::new(),
@@ -1409,6 +1533,8 @@ impl EditorApp {
             return;
         };
         let mut keep = true;
+        // The changes were saved or discarded: on with what was asked.
+        let mut go_on = false;
         egui::Modal::new(egui::Id::unique("deckoder-dialog")).show(ctx, |ui| {
             ui.set_width(340.0);
             match &mut dialog {
@@ -1436,8 +1562,7 @@ impl EditorApp {
                                         if let Some(l) = p.layers.get_mut(&n) {
                                             l.generated = true;
                                         }
-                                        self.scripts
-                                            .open(&self.doc.profile, &code::layer_script(&n));
+                                        self.open_script(&code::layer_script(&n));
                                     }
                                     self.edit("", |prof| *prof = p);
                                     self.edit_layer = Some(n);
@@ -1456,19 +1581,21 @@ impl EditorApp {
                     ui.heading(format!("Renommer « {old} »"));
                     ui.text_edit_singleline(new).text_menu().request_focus();
                     ui.label(
-                        RichText::new("Les actions, groupes et la pile de départ suivent.").weak(),
+                        RichText::new(
+                            "Les actions, groupes, paramètres de type calque et la pile de départ suivent.",
+                        )
+                        .weak(),
                     );
                     if let Some(e) = error {
                         ui.colored_label(Color32::from_rgb(240, 90, 90), e.as_str());
                     }
                     ui.horizontal(|ui| {
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
-                        if ui.button("Renommer").clicked() || enter {
-                            let mut p = self.doc.profile.clone();
-                            match p.rename_layer(old, new.trim()) {
+                        if (ui.button("Renommer").clicked() || enter) && self.blocked.is_none() {
+                            let params = self.layer_params();
+                            match self.doc.rename_layer(old, new.trim(), &params) {
                                 Ok(()) => {
                                     let n = new.trim().to_owned();
-                                    self.edit("", |prof| *prof = p);
                                     self.edit_layer = Some(n);
                                     self.show_edit_layer();
                                     keep = false;
@@ -1572,20 +1699,23 @@ impl EditorApp {
                         }
                     });
                 }
-                Dialog::Quit => {
+                Dialog::Unsaved(then) => {
                     ui.heading("Modifications non enregistrées");
+                    let (save, discard) = match then {
+                        Pending::Quit => ("Enregistrer et quitter", "Quitter sans enregistrer"),
+                        Pending::Reload => ("Enregistrer et relire", "Relire sans enregistrer"),
+                        Pending::Open(_) => ("Enregistrer et ouvrir", "Ouvrir sans enregistrer"),
+                    };
                     ui.horizontal(|ui| {
-                        if ui.button("Enregistrer et quitter").clicked() {
+                        if ui.button(save).clicked() {
                             self.save();
                             if !self.is_dirty() {
-                                self.quit_confirmed = true;
-                                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                                go_on = true;
                             }
                             keep = false;
                         }
-                        if ui.button("Quitter sans enregistrer").clicked() {
-                            self.quit_confirmed = true;
-                            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        if ui.button(discard).clicked() {
+                            go_on = true;
                             keep = false;
                         }
                         if ui.button("Annuler").clicked() {
@@ -1600,6 +1730,8 @@ impl EditorApp {
         });
         if keep {
             self.dialog = Some(dialog);
+        } else if go_on && let Dialog::Unsaved(then) = dialog {
+            self.proceed(then, ctx);
         }
     }
 
@@ -1635,7 +1767,7 @@ impl eframe::App for EditorApp {
             && !self.quit_confirmed
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::Quit);
+            self.dialog = Some(Dialog::Unsaved(Pending::Quit));
         }
         if let Some(message) = self.blocked.clone() {
             if Profile::load(&self.dir).is_ok() {
@@ -1738,6 +1870,20 @@ impl EditorApp {
     }
 }
 
+/// The engine of the preview, whose launches are only recorded.
+fn preview_engine(
+    profile: &Profile,
+    grid: Grid,
+    favicon_dir: Option<PathBuf>,
+) -> (Engine, Arc<RecordingPlatform>) {
+    let recorder = Arc::new(RecordingPlatform::default());
+    let mut engine = Engine::new(profile.clone(), grid, Box::new(recorder.clone()));
+    if let Some(dir) = favicon_dir {
+        engine.enable_favicons(dir);
+    }
+    (engine, recorder)
+}
+
 fn open_document(dir: &Path) -> Result<Document, String> {
     if !dir.exists() {
         return Ok(Document::new(empty_profile(dir)));
@@ -1784,7 +1930,152 @@ impl EditorApp {
             self.mode = Mode::Test;
         }
         if let Some(name) = code {
-            self.scripts.open(&self.doc.profile, &name);
+            self.open_script(&name);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A profile with a counter key at 1,1 of the layer Main.
+    fn counter_profile() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("layers")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(dir.join("deck.toml"), "stack = [\"Main\"]\n").unwrap();
+        std::fs::write(
+            dir.join("layers/Main.toml"),
+            "[buttons.\"1,1\"]\nscript = \"compteur\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("scripts/compteur.luau"),
+            "return {\n\
+             init = function(key) key.state.n = key.state.n or 0 end,\n\
+             press = function(key) key.state.n += 1 end,\n\
+             tick = function(key) key.text = tostring(key.state.n) end,\n\
+             }\n",
+        )
+        .unwrap();
+        tmp
+    }
+
+    /// An editor on `dir`, away from any running daemon.
+    fn editor(dir: &Path, sockets: &tempfile::TempDir) -> EditorApp {
+        let live = Live::start_at(egui::Context::default(), sockets.path().join("aucun.sock"));
+        EditorApp::build(live, None, dir.to_path_buf(), 4, 8)
+    }
+
+    /// The text the preview shows on `pos`, once the due ticks have run.
+    fn key_text(app: &mut EditorApp, pos: Pos) -> Option<String> {
+        app.engine.tick(Instant::now());
+        app.engine.appearance(pos).and_then(|a| a.text)
+    }
+
+    /// Reloading or opening another profile with unsaved changes asks first,
+    /// for the profile as for the scripts; discarding then goes on.
+    #[test]
+    fn unsaved_changes_are_guarded() {
+        let sockets = tempfile::tempdir().unwrap();
+        let (a, b) = (counter_profile(), counter_profile());
+        let ctx = egui::Context::default();
+        let mut app = editor(a.path(), &sockets);
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = Some(Color::WHITE);
+        });
+        for then in [Pending::Reload, Pending::Open(b.path().into())] {
+            app.guard(then, &ctx);
+            assert!(matches!(app.dialog, Some(Dialog::Unsaved(_))));
+            assert!(app.doc.is_dirty());
+            assert_eq!(app.dir, a.path());
+            // Annuler.
+            app.dialog = None;
+        }
+        // Unsaved script text only.
+        app.doc.undo();
+        assert!(!app.doc.is_dirty());
+        let profile = app.doc.profile.clone();
+        app.scripts.create(&profile, "neuf").unwrap();
+        app.guard(Pending::Reload, &ctx);
+        assert!(matches!(app.dialog, Some(Dialog::Unsaved(Pending::Reload))));
+        // Ouvrir sans enregistrer.
+        app.dialog = None;
+        app.proceed(Pending::Open(b.path().into()), &ctx);
+        assert_eq!(app.dir, b.path());
+        assert!(!app.is_dirty());
+        // Nothing unsaved: no question.
+        app.guard(Pending::Reload, &ctx);
+        assert!(app.dialog.is_none());
+    }
+
+    /// Another profile starts from fresh scripts: a key of the same layer and
+    /// script does not keep the state of the previous profile's key.
+    #[test]
+    fn opening_a_profile_starts_a_new_preview() {
+        let sockets = tempfile::tempdir().unwrap();
+        let (a, b) = (counter_profile(), counter_profile());
+        let mut app = editor(a.path(), &sockets);
+        let pos = Pos::new(0, 0);
+        assert_eq!(key_text(&mut app, pos).as_deref(), Some("0"));
+        app.press(pos);
+        app.release(pos);
+        assert_eq!(key_text(&mut app, pos).as_deref(), Some("1"));
+        app.open_profile(b.path().into());
+        assert_eq!(key_text(&mut app, pos).as_deref(), Some("0"));
+    }
+
+    /// Files dropped on a generated layer are refused before anything is
+    /// copied into the profile.
+    #[test]
+    fn drop_on_a_generated_layer_copies_nothing() {
+        let sockets = tempfile::tempdir().unwrap();
+        let profile = counter_profile();
+        std::fs::write(profile.path().join("layers/Gen.luau"), "return {}\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let image = outside.path().join("logo.svg");
+        std::fs::write(&image, "<svg/>").unwrap();
+        let script = outside.path().join("autre.luau");
+        std::fs::write(&script, "return {}\n").unwrap();
+        let mut app = editor(profile.path(), &sockets);
+        app.edit_layer = Some("Gen".into());
+        app.drop_files(vec![image, script], Some(Pos::new(0, 0)));
+        assert!(app.status.error, "{}", app.status.text);
+        assert!(!profile.path().join("icons").exists());
+        assert!(!profile.path().join("scripts/autre.luau").exists());
+        assert!(!app.doc.is_dirty());
+    }
+
+    /// Launchers dropped together each get their own free key of the row;
+    /// those left without one are refused, nothing is overwritten.
+    #[test]
+    fn dropped_launchers_get_distinct_keys() {
+        let sockets = tempfile::tempdir().unwrap();
+        let profile = counter_profile();
+        let outside = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (1..=3)
+            .map(|i| {
+                let f = outside.path().join(format!("app{i}.desktop"));
+                std::fs::write(&f, format!("[Desktop Entry]\nExec=app{i}\n")).unwrap();
+                f
+            })
+            .collect();
+        let mut app = editor(profile.path(), &sockets);
+        app.edit_layer = Some("Main".into());
+        app.edit_layer_mut("", |l| {
+            l.buttons.insert(Pos::new(0, 6), Button::default());
+        });
+        app.drop_files(files, Some(Pos::new(0, 5)));
+        let buttons = &app.doc.profile.layers["Main"].buttons;
+        let program = |c| match &buttons[&Pos::new(0, c)].action {
+            Some(deckoder_model::Action::Launch { program, .. }) => program.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(program(5), "app1");
+        assert_eq!(buttons[&Pos::new(0, 6)], Button::default());
+        assert_eq!(program(7), "app2");
+        assert!(app.status.error && app.status.text.contains("app3"));
     }
 }

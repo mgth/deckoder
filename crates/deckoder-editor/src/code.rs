@@ -17,11 +17,13 @@ pub fn layer_script(layer: &str) -> String {
 }
 
 /// File of a script: `scripts/<name>.luau`, or `layers/<layer>.luau` for a
-/// layer generator.
-pub fn script_file(profile: &Profile, name: &str) -> PathBuf {
+/// layer generator. The name is checked as the engine checks it: a simple file
+/// name, so that the path stays in the directory of its kind.
+pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
     match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
-        Some(layer) => profile.layer_script_path(layer),
-        None => profile.script_path(name),
+        Some(layer) if valid_layer_name(layer) => Ok(profile.layer_script_path(layer)),
+        None if valid_layer_name(name) => Ok(profile.script_path(name)),
+        _ => Err(format!("nom de script invalide : « {name} »")),
     }
 }
 
@@ -48,35 +50,52 @@ struct Buffer {
     text: String,
     /// Text on disk; `None` for a script not written yet.
     saved: Option<String>,
+    /// Why the file could not be read: the buffer is shown, never written.
+    error: Option<String>,
 }
 
 impl Buffer {
+    fn read(path: &std::path::Path, name: &str) -> Buffer {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Buffer {
+                saved: Some(text.clone()),
+                text,
+                error: None,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Buffer {
+                text: if name.starts_with(&format!("{LAYERS_DIR}/")) {
+                    LAYER_TEMPLATE.to_owned()
+                } else {
+                    template(name)
+                },
+                saved: None,
+                error: None,
+            },
+            Err(e) => Buffer {
+                text: String::new(),
+                saved: None,
+                error: Some(format!("{} : {e}", script_display(name))),
+            },
+        }
+    }
+
     fn is_dirty(&self) -> bool {
-        self.saved.as_ref() != Some(&self.text)
+        self.error.is_none() && self.saved.as_ref() != Some(&self.text)
     }
 }
 
 impl Scripts {
-    /// Shows `name` in the code panel, reading it from the profile if needed.
-    pub fn open(&mut self, profile: &Profile, name: &str) {
-        if !self.buffers.contains_key(name) {
-            let buffer = match std::fs::read_to_string(script_file(profile, name)) {
-                Ok(text) => Buffer {
-                    saved: Some(text.clone()),
-                    text,
-                },
-                Err(_) => Buffer {
-                    text: if name.starts_with(&format!("{LAYERS_DIR}/")) {
-                        LAYER_TEMPLATE.to_owned()
-                    } else {
-                        template(name)
-                    },
-                    saved: None,
-                },
-            };
-            self.buffers.insert(name.to_owned(), buffer);
+    /// Shows `name` in the code panel, reading it from the profile if needed. A
+    /// missing file opens as a new script; a file that cannot be read shows its
+    /// error, and is never written.
+    pub fn open(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
+        let path = script_file(profile, name)?;
+        if self.buffers.get(name).is_none_or(|b| b.error.is_some()) {
+            self.buffers
+                .insert(name.to_owned(), Buffer::read(&path, name));
         }
         self.open = Some(name.to_owned());
+        Ok(())
     }
 
     /// A new script from the template, opened in the code panel.
@@ -84,11 +103,10 @@ impl Scripts {
         if !valid_layer_name(name) || name.contains('.') {
             return Err("nom invalide : lettres, chiffres, tirets".into());
         }
-        if self.buffers.contains_key(name) || script_file(profile, name).exists() {
+        if self.buffers.contains_key(name) || script_file(profile, name)?.exists() {
             return Err(format!("le script « {name} » existe déjà"));
         }
-        self.open(profile, name);
-        Ok(())
+        self.open(profile, name)
     }
 
     /// Unsaved texts, to run in the preview instead of the files.
@@ -112,8 +130,8 @@ impl Scripts {
     /// The text of a script: unsaved, or on disk.
     fn source(&self, profile: &Profile, name: &str) -> Option<String> {
         match self.buffers.get(name) {
-            Some(b) => Some(b.text.clone()),
-            None => std::fs::read_to_string(script_file(profile, name)).ok(),
+            Some(b) => b.error.is_none().then(|| b.text.clone()),
+            None => std::fs::read_to_string(script_file(profile, name).ok()?).ok(),
         }
     }
 
@@ -138,11 +156,10 @@ impl Scripts {
             if !b.is_dirty() {
                 continue;
             }
-            let path = script_file(profile, name);
+            let path = script_file(profile, name)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
-            let tmp = path.with_extension(format!("{SCRIPT_EXT}.tmp"));
-            std::fs::write(&tmp, &b.text)?;
-            std::fs::rename(&tmp, &path)?;
+            deckoder_model::write_atomic(&path, b.text.as_bytes())?;
             b.saved = Some(b.text.clone());
             n += 1;
         }
@@ -151,16 +168,17 @@ impl Scripts {
 
     /// Takes the files as they are on disk, dropping unsaved text.
     pub fn discard_changes(&mut self, profile: &Profile) {
-        self.buffers.retain(
-            |name, b| match std::fs::read_to_string(script_file(profile, name)) {
-                Ok(text) => {
+        self.buffers.retain(|name, b| {
+            match script_file(profile, name).map(std::fs::read_to_string) {
+                Ok(Ok(text)) => {
                     b.saved = Some(text.clone());
                     b.text = text;
+                    b.error = None;
                     true
                 }
-                Err(_) => false,
-            },
-        );
+                _ => false,
+            }
+        });
         if self
             .open
             .as_ref()
@@ -174,10 +192,11 @@ impl Scripts {
     pub fn refresh_from_disk(&mut self, profile: &Profile) {
         for (name, b) in &mut self.buffers {
             if !b.is_dirty()
-                && let Ok(text) = std::fs::read_to_string(script_file(profile, name))
+                && let Ok(Ok(text)) = script_file(profile, name).map(std::fs::read_to_string)
             {
                 b.saved = Some(text.clone());
                 b.text = text;
+                b.error = None;
             }
         }
     }
@@ -317,7 +336,9 @@ pub fn code_panel(
     let mut action = CodeAction::None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(script_display(&name)).strong());
-        if buffer.saved.is_none() {
+        if buffer.error.is_some() {
+            ui.label(RichText::new("● illisible").color(Color32::from_rgb(240, 90, 90)));
+        } else if buffer.saved.is_none() {
             ui.label(RichText::new("● nouveau").color(Color32::from_rgb(255, 196, 60)));
         } else if buffer.is_dirty() {
             ui.label(RichText::new("● non enregistré").color(Color32::from_rgb(255, 196, 60)));
@@ -342,6 +363,14 @@ pub fn code_panel(
             }
         });
     });
+
+    if let Some(e) = &buffer.error {
+        ui.colored_label(Color32::from_rgb(240, 90, 90), e);
+        ui.label(
+            RichText::new("Le fichier ne peut pas être lu ici : l'éditeur ne l'écrira pas.").weak(),
+        );
+        return action;
+    }
 
     let mine: Vec<&ScriptError> = errors.iter().filter(|e| e.script == name).collect();
     let mut error_lines = Vec::new();
@@ -431,9 +460,12 @@ pub enum ScriptUi {
     New,
 }
 
-/// Script choice and parameters of a button.
+/// Script choice and parameters of a button; `key` names the button (layer and
+/// position), whose secret fields start blank.
+#[allow(clippy::too_many_arguments)]
 pub fn script_section(
     ui: &mut Ui,
+    key: &str,
     button: &mut Button,
     names: &[String],
     btype: Option<&ButtonType>,
@@ -483,7 +515,7 @@ pub fn script_section(
             ui.label(RichText::new(&t.description).weak());
         }
         for spec in &t.params {
-            param_field(ui, &mut button.params, spec, layers);
+            param_field(ui, key, &mut button.params, spec, layers);
         }
     }
 
@@ -556,6 +588,7 @@ pub fn script_section(
 /// empty optional field removes the parameter (its default applies).
 fn param_field(
     ui: &mut Ui,
+    key: &str,
     params: &mut BTreeMap<String, toml::Value>,
     spec: &ParamSpec,
     layers: &[String],
@@ -580,6 +613,7 @@ fn param_field(
                 if ui.checkbox(&mut on, "").changed() {
                     params.insert(spec.name.clone(), toml::Value::Boolean(on));
                 }
+                clear_button(ui, params, spec);
             }
             ParamKind::Number => {
                 let as_f64 = |v: &toml::Value| v.as_float().or(v.as_integer().map(|i| i as f64));
@@ -610,6 +644,7 @@ fn param_field(
                 {
                     params.remove(&spec.name);
                 }
+                clear_button(ui, params, spec);
             }
             ParamKind::Secret => {
                 let mut name = current
@@ -642,20 +677,29 @@ fn param_field(
                     .and_then(|v| v.as_str().map(str::to_owned))
                     .unwrap_or_default();
                 let before = v.clone();
+                // No layer: the default, or nothing for an optional parameter.
+                let unset = if default_text.is_empty() {
+                    "aucun"
+                } else {
+                    default_text.as_str()
+                };
                 egui::ComboBox::from_id_salt(("param-layer", &spec.name))
-                    .selected_text(if v.is_empty() {
-                        default_text.as_str()
-                    } else {
-                        v.as_str()
-                    })
+                    .selected_text(if v.is_empty() { unset } else { v.as_str() })
                     .width(150.0)
                     .show_ui(ui, |ui| {
+                        if !spec.required() {
+                            ui.selectable_value(&mut v, String::new(), unset);
+                        }
                         for l in layers {
                             ui.selectable_value(&mut v, l.clone(), l);
                         }
                     });
                 if v != before {
-                    params.insert(spec.name.clone(), toml::Value::String(v));
+                    if v.is_empty() {
+                        params.remove(&spec.name);
+                    } else {
+                        params.insert(spec.name.clone(), toml::Value::String(v));
+                    }
                 }
             }
             _ => {
@@ -692,7 +736,7 @@ fn param_field(
             .get(&spec.name)
             .and_then(toml::Value::as_str)
             .unwrap_or("");
-        secret_value(ui, &spec.name, name.trim());
+        secret_value(ui, key, &spec.name, name.trim());
     }
     if missing {
         ui.horizontal(|ui| {
@@ -706,14 +750,47 @@ fn param_field(
     }
 }
 
+/// Removes an optional parameter that has no default: the script then gets
+/// nil.
+fn clear_button(ui: &mut Ui, params: &mut BTreeMap<String, toml::Value>, spec: &ParamSpec) {
+    if spec.optional
+        && spec.default.is_none()
+        && params.contains_key(&spec.name)
+        && ui
+            .small_button("×")
+            .on_hover_text("Effacer : le paramètre n'est plus donné au script")
+            .clicked()
+    {
+        params.remove(&spec.name);
+    }
+}
+
 /// What the editor knows of a secret field: the value being typed or shown,
 /// never saved anywhere but the keyring, and whether the keyring has the name.
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct SecretField {
+    /// The button and the secret name the value belongs to.
+    owner: (String, String),
     value: String,
     reveal: bool,
     /// The name looked up, and the answer.
     status: Option<(String, Result<bool, String>)>,
+}
+
+impl SecretField {
+    /// The field for the secret `name` of the button `key`: blank, hidden and
+    /// looked up again when either changed, so that a value typed or shown for
+    /// one secret is never stored under another name.
+    fn for_owner(self, key: &str, name: &str) -> Self {
+        if self.owner.0 == key && self.owner.1 == name {
+            self
+        } else {
+            SecretField {
+                owner: (key.to_owned(), name.to_owned()),
+                ..Default::default()
+            }
+        }
+    }
 }
 
 fn secrets_changed_id() -> egui::Id {
@@ -728,9 +805,12 @@ pub fn take_secrets_changed(ctx: &egui::Context) -> bool {
 
 /// The value of the secret `name`: masked, shown on demand, stored in the
 /// keyring by « Enregistrer ».
-fn secret_value(ui: &mut Ui, param: &str, name: &str) {
+fn secret_value(ui: &mut Ui, key: &str, param: &str, name: &str) {
     let id = ui.make_persistent_id(("secret", param));
-    let mut f: SecretField = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let mut f = ui
+        .data_mut(|d| d.get_temp::<SecretField>(id))
+        .unwrap_or_default()
+        .for_owner(key, name);
     if !name.is_empty() && f.status.as_ref().is_none_or(|(n, _)| n != name) {
         let found = deckoder_platform::secrets::get(name).map(|v| v.is_some());
         f.status = Some((name.to_owned(), found));
@@ -972,6 +1052,7 @@ mod tests {
                     .show(ui, |ui| {
                         script_section(
                             ui,
+                            "Main 1,1",
                             &mut button,
                             &names,
                             Some(&btype),
@@ -989,6 +1070,167 @@ mod tests {
             (last - first).abs() < 0.5,
             "le volet s'est élargi : {first} → {last}"
         );
+    }
+
+    fn empty_profile(dir: &std::path::Path) -> Profile {
+        Profile {
+            dir: dir.into(),
+            settings: Default::default(),
+            layers: Default::default(),
+        }
+    }
+
+    /// A script that exists but cannot be read shows its error: no template
+    /// replaces it, and saving leaves the file alone.
+    #[test]
+    fn unreadable_script_is_never_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = empty_profile(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("scripts")).unwrap();
+        let file = tmp.path().join("scripts/latin1.luau");
+        let bytes = b"-- caf\xe9\nreturn {}\n";
+        std::fs::write(&file, bytes).unwrap();
+        let mut s = Scripts::default();
+        s.open(&profile, "latin1").unwrap();
+        assert_eq!(s.open.as_deref(), Some("latin1"));
+        assert!(s.buffers["latin1"].error.is_some());
+        assert!(!s.is_dirty());
+        assert!(s.sources().is_empty());
+        assert_eq!(s.save(&profile).unwrap(), 0);
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        // A missing file opens as a new script.
+        s.open(&profile, "absent").unwrap();
+        assert!(s.is_dirty());
+    }
+
+    /// Only simple names, in the directory of their kind, are read or written.
+    #[test]
+    fn script_names_stay_in_the_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("profil");
+        std::fs::create_dir_all(&dir).unwrap();
+        let profile = empty_profile(&dir);
+        std::fs::write(
+            tmp.path().join("ailleurs.luau"),
+            r#"return { button = { label = "Hors profil" } }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            script_file(&profile, "horloge").unwrap(),
+            dir.join("scripts/horloge.luau")
+        );
+        assert_eq!(
+            script_file(&profile, "layers/Pavé").unwrap(),
+            dir.join("layers/Pavé.luau")
+        );
+        let mut s = Scripts::default();
+        for bad in [
+            "../ailleurs",
+            "layers/../../ailleurs",
+            "layers/",
+            "a/b",
+            "..",
+            "/etc/x",
+            "",
+        ] {
+            assert!(script_file(&profile, bad).is_err(), "{bad}");
+            assert!(s.open(&profile, bad).is_err(), "{bad}");
+            assert!(s.button_type(&profile, bad).is_none(), "{bad}");
+        }
+        assert!(s.open.is_none());
+        assert_eq!(s.save(&profile).unwrap(), 0);
+    }
+
+    /// A value typed or shown for one secret is dropped when the name or the
+    /// button changes, so that it cannot be stored under another name.
+    #[test]
+    fn secret_field_is_reset_for_another_name_or_key() {
+        let shown = SecretField {
+            owner: ("Main 1,1".into(), "pve".into()),
+            value: "motdepasse".into(),
+            reveal: true,
+            status: Some(("pve".into(), Ok(true))),
+        };
+        assert_eq!(shown.clone().for_owner("Main 1,1", "pve"), shown);
+        for (key, name) in [("Main 1,1", "pve2"), ("Main 1,2", "pve")] {
+            let f = shown.clone().for_owner(key, name);
+            assert!(f.value.is_empty() && !f.reveal && f.status.is_none());
+            assert_eq!(f.owner, (key.to_string(), name.to_string()));
+        }
+    }
+
+    /// Runs one frame of `f` with `events`.
+    fn frame(ctx: &egui::Context, events: Vec<egui::Event>, f: &mut dyn FnMut(&mut Ui)) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| f(ui));
+        out.textures_delta.clear();
+    }
+
+    /// Clicks the centre of the first widget of the last frame that `pick`
+    /// accepts, if any.
+    fn click(
+        ctx: &egui::Context,
+        pick: impl Fn(&egui::WidgetInfo) -> bool,
+        f: &mut dyn FnMut(&mut Ui),
+    ) -> bool {
+        let at = ctx.viewport(|v| {
+            let w = &v.prev_pass.widgets;
+            w.layers()
+                .find_map(|(_, ws)| ws.iter().find(|r| w.info(r.id).is_some_and(&pick)))
+                .map(|r| r.rect.center())
+        });
+        let Some(at) = at else { return false };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(ctx, vec![egui::Event::PointerMoved(at), button(true)], f);
+        frame(ctx, vec![button(false)], f);
+        frame(ctx, vec![], f);
+        true
+    }
+
+    /// An optional layer can be unset from its list, an optional number
+    /// without default from its button.
+    #[test]
+    fn optional_params_can_be_removed() {
+        let src = r#"return { button = { params = {
+            { name = "calque", kind = "layer?" },
+            { name = "intervalle_cache", kind = "number?" },
+            { name = "cible", kind = "layer" },
+        } } }"#;
+        let t = deckoder_script::describe("pve", src).unwrap().unwrap();
+        let layers = vec!["Dev".to_string(), "Main".to_string()];
+        let mut params = BTreeMap::from([
+            ("calque".to_string(), toml::Value::String("Dev".into())),
+            ("intervalle_cache".to_string(), toml::Value::Integer(30)),
+            ("cible".to_string(), toml::Value::String("Main".into())),
+        ]);
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(|s| s.debug.show_interactive_widgets = true);
+        let mut f = |ui: &mut Ui| {
+            for spec in &t.params {
+                param_field(ui, "Main 1,1", &mut params, spec, &layers);
+            }
+        };
+        frame(&ctx, vec![], &mut f);
+        let label = |l: &'static str| move |i: &egui::WidgetInfo| i.label.as_deref() == Some(l);
+        assert!(click(&ctx, label("×"), &mut f));
+        assert!(click(&ctx, |i| i.role == egui::Role::ComboBox, &mut f));
+        assert!(click(&ctx, label("aucun"), &mut f));
+        drop(f);
+        assert!(!params.contains_key("intervalle_cache"), "{params:?}");
+        assert!(!params.contains_key("calque"), "{params:?}");
+        assert_eq!(params["cible"].as_str(), Some("Main"));
     }
 
     #[test]

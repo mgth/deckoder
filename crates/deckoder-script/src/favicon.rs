@@ -1,7 +1,8 @@
 //! Icons of web sites, for keys that open a page and have no icon of their own.
 //!
-//! The icon of a site is looked for in its page (`<link rel="icon">`,
-//! `apple-touch-icon`), then at `/favicon.ico`. It is kept in a cache folder,
+//! The icon of a site is looked for in its home page (`<link rel="icon">`,
+//! `apple-touch-icon`), then at `/favicon.ico`: the key's own address is never
+//! fetched, it may do something. It is kept in a cache folder,
 //! one file per site, SVG as it came and other images converted to PNG, and
 //! downloaded again only when asked.
 
@@ -13,14 +14,13 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
 use deckoder_model::is_web_url;
-use ureq::ResponseExt;
 use ureq::http::Uri;
 
-use crate::net::{MAX_BODY, agent};
+use crate::net::{MAX_BODY, send};
 
 /// Time allowed for each download.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// Icons tried, best first, before giving up.
+/// Icons declared by the page tried, best first, before `/favicon.ico`.
 const MAX_CANDIDATES: usize = 5;
 
 /// `$XDG_CACHE_HOME/deckoder/favicons`, or `~/.cache/deckoder/favicons`.
@@ -203,35 +203,30 @@ fn cached(dir: &Path, site: &str) -> Option<PathBuf> {
 
 /// Downloads the icon of `url`'s site into `dir`.
 pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
-    let start: Uri = url.parse().map_err(|e| format!("adresse invalide : {e}"))?;
-    let mut candidates = Vec::new();
+    let start: Uri = url
+        .trim()
+        .parse()
+        .map_err(|e| format!("adresse invalide : {e}"))?;
+    // The site's home page, not the key's address: that one may be a
+    // single-use link or a command.
+    let home = match (start.scheme_str(), start.authority()) {
+        (Some(scheme), Some(authority)) => format!("{scheme}://{authority}/"),
+        _ => return Err(format!("adresse invalide : {url}")),
+    };
     let mut page_error = None;
-    let base = match get(url, "text/html,application/xhtml+xml") {
-        Ok((uri, body)) => {
-            let html = String::from_utf8_lossy(&body);
-            candidates.extend(
-                icon_links(&html)
-                    .into_iter()
-                    .filter_map(|href| join(&uri, &href)),
-            );
-            uri
-        }
+    let page = match get(&home, "text/html,application/xhtml+xml") {
+        Ok((uri, body)) => Some((uri, String::from_utf8_lossy(&body).into_owned())),
         Err(e) => {
             page_error = Some(e);
-            start
+            None
         }
     };
-    if let Some(ico) = join(&base, "/favicon.ico") {
-        candidates.push(ico);
-    }
-    let mut seen = Vec::new();
-    candidates.retain(|c| {
-        let new = !seen.contains(c);
-        seen.push(c.clone());
-        new
-    });
+    let home: Uri = home
+        .parse()
+        .map_err(|e| format!("adresse invalide : {e}"))?;
     let mut last = page_error.map(|e| format!("page : {e}"));
-    for c in candidates.into_iter().take(MAX_CANDIDATES) {
+    let page = page.as_ref().map(|(uri, html)| (uri, html.as_str()));
+    for c in candidates(&home, page) {
         match get(&c, "image/svg+xml,image/png,image/*;q=0.8")
             .and_then(|(_, b)| store(dir, site, &b))
         {
@@ -242,23 +237,43 @@ pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
     Err(last.unwrap_or_else(|| "aucune icône".into()))
 }
 
+/// The icons to try for the site at `home`, given its page as it answered
+/// (address reached, HTML): at most [`MAX_CANDIDATES`] the page declares, then
+/// `/favicon.ico`. A site reached over https never gets its icon over http.
+fn candidates(home: &Uri, page: Option<(&Uri, &str)>) -> Vec<String> {
+    let secure = |u: &str| {
+        u.get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    };
+    let https = secure(&home.to_string());
+    let mut out: Vec<String> = Vec::new();
+    let base = page.map_or(home, |(uri, _)| uri);
+    if let Some((uri, html)) = page {
+        for c in icon_links(html).iter().filter_map(|h| join(uri, h)) {
+            if out.len() == MAX_CANDIDATES {
+                break;
+            }
+            if (!https || secure(&c)) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    if let Some(ico) = join(base, "/favicon.ico")
+        && (!https || secure(&ico))
+        && !out.contains(&ico)
+    {
+        out.push(ico);
+    }
+    out
+}
+
 /// GET `url`: the address reached after redirects, and the body.
 fn get(url: &str, accept: &str) -> Result<(Uri, Vec<u8>), String> {
-    let req = ureq::http::Request::builder()
-        .uri(url)
-        .header("Accept", accept)
-        .body(())
-        .map_err(|e| e.to_string())?;
-    let agent = agent();
-    let req = agent
-        .configure_request(req)
-        .timeout_global(Some(TIMEOUT))
-        .build();
-    let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+    let headers = [("Accept".to_owned(), accept.to_owned())];
+    let (uri, mut resp) = send("GET", url, &headers, None, TIMEOUT)?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
-    let uri = resp.get_uri().clone();
     let body = resp
         .body_mut()
         .with_config()
@@ -282,10 +297,8 @@ fn store(dir: &Path, site: &str, data: &[u8]) -> Result<PathBuf, String> {
     };
     std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
     let path = dir.join(format!("{site}.{ext}"));
-    let tmp = dir.join(format!(".{site}.{ext}.part"));
-    std::fs::write(&tmp, &bytes)
-        .and_then(|()| std::fs::rename(&tmp, &path))
-        .map_err(|e| format!("{} : {e}", path.display()))?;
+    // A unique temporary file: the daemon and the editor may store the same icon.
+    deckoder_model::write_atomic(&path, &bytes).map_err(|e| format!("{} : {e}", path.display()))?;
     let other = dir.join(format!(
         "{site}.{}",
         if ext == "svg" { "png" } else { "svg" }
@@ -400,7 +413,7 @@ fn attributes(tag: &str) -> Vec<(String, String)> {
 }
 
 /// `href` made absolute against the page at `base`; only web addresses.
-fn join(base: &Uri, href: &str) -> Option<String> {
+pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
     let href = href.trim();
     if is_web_url(href) {
         return Some(href.to_owned());
@@ -531,8 +544,18 @@ mod tests {
 
     /// Serves `routes` (path → body) to `n` requests; other paths get 404.
     fn serve(routes: Vec<(&'static str, Vec<u8>)>, n: usize) -> u16 {
+        serve_logged(routes, n).0
+    }
+
+    /// [`serve`], with the paths asked for.
+    fn serve_logged(
+        routes: Vec<(&'static str, Vec<u8>)>,
+        n: usize,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let paths = log.clone();
         std::thread::spawn(move || {
             for _ in 0..n {
                 let Ok((mut s, _)) = listener.accept() else {
@@ -546,6 +569,7 @@ mod tests {
                     .nth(1)
                     .unwrap_or_default()
                     .to_owned();
+                paths.lock().unwrap().push(path.clone());
                 loop {
                     let mut h = String::new();
                     if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
@@ -569,9 +593,10 @@ mod tests {
                 }
             }
         });
-        port
+        (port, log)
     }
 
+    /// The home page is read, never the key's own address.
     #[test]
     fn the_page_icon_is_downloaded_and_cached() {
         let dir = tempfile::tempdir().unwrap();
@@ -579,13 +604,49 @@ mod tests {
             <link rel="apple-touch-icon" href="img/touch.png">"#
             .to_vec();
         // The page, the missing icon, then the next one.
-        let port = serve(vec![("/site/", page), ("/site/img/touch.png", png(48))], 3);
-        let url = format!("http://127.0.0.1:{port}/site/");
+        let (port, paths) = serve_logged(vec![("/", page), ("/img/touch.png", png(48))], 3);
+        let url = format!("http://127.0.0.1:{port}/porte/ouvrir?jeton=1");
         let path = fetch(&url, dir.path(), "local").unwrap();
         assert_eq!(path, dir.path().join("local.png"));
         let img = image::open(&path).unwrap();
         assert_eq!((img.width(), img.height()), (48, 48));
         assert_eq!(cached(dir.path(), "local"), Some(path));
+        assert_eq!(
+            *paths.lock().unwrap(),
+            ["/", "/missing.png", "/img/touch.png"]
+        );
+    }
+
+    /// `/favicon.ico` keeps its try after the page's icons, however many.
+    #[test]
+    fn the_site_favicon_is_always_tried() {
+        let home: Uri = "http://ex.org/".parse().unwrap();
+        let html: String = (1..=7)
+            .map(|i| format!(r#"<link rel="icon" href="/i{i}.png">"#))
+            .collect();
+        let c = candidates(&home, Some((&home, &html)));
+        assert_eq!(c.len(), MAX_CANDIDATES + 1);
+        assert_eq!(c[0], "http://ex.org/i1.png");
+        assert_eq!(c.last().unwrap(), "http://ex.org/favicon.ico");
+        // Declared by the page: tried once.
+        let html = r#"<link rel="icon" href="/favicon.ico">"#;
+        assert_eq!(
+            candidates(&home, Some((&home, html))),
+            ["http://ex.org/favicon.ico"]
+        );
+        assert_eq!(candidates(&home, None), ["http://ex.org/favicon.ico"]);
+    }
+
+    /// An https site never gets its icon over http.
+    #[test]
+    fn https_sites_keep_https_icons() {
+        let home: Uri = "https://ex.org/".parse().unwrap();
+        let html = r#"<link rel="icon" href="http://ex.org/a.png" sizes="512x512">
+            <link rel="icon" href="//cdn.ex.org/b.png">"#;
+        assert_eq!(
+            candidates(&home, Some((&home, html))),
+            ["https://cdn.ex.org/b.png", "https://ex.org/favicon.ico"]
+        );
     }
 
     #[test]
