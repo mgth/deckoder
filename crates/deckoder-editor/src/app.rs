@@ -102,6 +102,8 @@ pub struct EditorApp {
     _watcher: Option<notify::RecommendedWatcher>,
     ignore_fs_until: Instant,
     disk_changed: bool,
+    /// The last write of the profile failed; autosave keeps trying.
+    save_failed: bool,
     quit_confirmed: bool,
     scripts: Scripts,
     /// Name typed for a new script parameter.
@@ -152,6 +154,7 @@ impl EditorApp {
             _watcher: watcher,
             ignore_fs_until: Instant::now(),
             disk_changed: false,
+            save_failed: false,
             quit_confirmed: false,
             scripts: Scripts::default(),
             new_param: String::new(),
@@ -160,7 +163,7 @@ impl EditorApp {
         app.pick_edit_layer();
         if !app.dir.exists() {
             app.info(format!(
-                "Nouveau profil : {} sera créé à l'enregistrement",
+                "Nouveau profil : {} sera créé à la première modification",
                 app.dir.display()
             ));
         }
@@ -250,7 +253,7 @@ impl EditorApp {
             p.layers.insert(n, layer);
         });
         self.info(format!(
-            "« {name} » est maintenant un calque écrit : enregistrer crée layers/{name}.toml et garde le script en {name}.luau.bak"
+            "« {name} » est maintenant un calque écrit, layers/{name}.toml ; le script est gardé en {name}.luau.bak (Ctrl+Z le remet)"
         ));
     }
 
@@ -278,38 +281,112 @@ impl EditorApp {
         });
     }
 
-    /// Unsaved changes in the profile or in a script.
+    /// Changes not on disk: a profile change waiting for its autosave, or the
+    /// text of a script (saved by hand only).
     fn is_dirty(&self) -> bool {
         self.doc.is_dirty() || self.scripts.is_dirty()
     }
 
+    /// Ctrl+S: writes the profile now, and the scripts.
     fn save(&mut self) {
         if self.blocked.is_some() {
             return;
         }
-        self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
+        self.before_write();
         let result = self.doc.save().and_then(|msg| {
             let n = self.scripts.save(&self.doc.profile)?;
             Ok(match n {
                 0 => msg,
-                n if msg == "rien à enregistrer" => {
-                    format!("{n} script(s) enregistré(s)")
-                }
+                n if msg == "profil à jour" => format!("{n} script(s) enregistré(s)"),
                 n => format!("{msg}, {n} script(s)"),
             })
         });
         match result {
             Ok(msg) => {
+                // Ctrl+S with the banner up: the user keeps their version.
                 self.disk_changed = false;
-                if self._watcher.is_none() {
-                    let (tx, rx) = channel();
-                    self._watcher = watch(&self.dir, tx);
-                    self.fs_rx = rx;
-                }
+                self.after_write();
                 self.info(msg);
             }
-            Err(e) => self.error(format!("Enregistrement impossible : {e}")),
+            Err(e) => self.save_failed(e),
         }
+    }
+
+    /// Writes the profile once its last change has settled. Undo and redo are
+    /// changes too: going back in the history goes back on disk.
+    fn autosave(&mut self, ctx: &egui::Context) {
+        // A change from outside waits for the user's choice (banner).
+        if self.blocked.is_some() || self.disk_changed {
+            return;
+        }
+        if let Some(left) = self.doc.autosave_in()
+            && left > Duration::ZERO
+        {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        self.before_write();
+        match self.doc.autosave() {
+            None => {}
+            Some(Ok(_)) => {
+                self.after_write();
+                if self.save_failed {
+                    self.info("Profil enregistré");
+                }
+                self.save_failed = false;
+            }
+            Some(Err(e)) => {
+                self.save_failed(e);
+                if let Some(left) = self.doc.autosave_in() {
+                    ctx.request_repaint_after(left);
+                }
+            }
+        }
+    }
+
+    /// Writes a pending profile change at once (quitting, opening another
+    /// profile). False if it could not be written.
+    fn flush(&mut self) -> bool {
+        // A new profile nobody changed is not written.
+        if self.blocked.is_some() || self.doc.autosave_in().is_none() {
+            return true;
+        }
+        if self.disk_changed {
+            self.error(
+                "Le profil a changé sur le disque : choisissez d'abord quelle version garder",
+            );
+            return false;
+        }
+        self.before_write();
+        match self.doc.save() {
+            Ok(_) => {
+                self.after_write();
+                true
+            }
+            Err(e) => {
+                self.save_failed(e);
+                false
+            }
+        }
+    }
+
+    fn before_write(&mut self) {
+        // Our own writes are not changes from outside.
+        self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
+    }
+
+    fn after_write(&mut self) {
+        // A new profile: its directory exists now.
+        if self._watcher.is_none() {
+            let (tx, rx) = channel();
+            self._watcher = watch(&self.dir, tx);
+            self.fs_rx = rx;
+        }
+    }
+
+    fn save_failed(&mut self, e: std::io::Error) {
+        self.save_failed = true;
+        self.error(format!("Enregistrement impossible : {e}"));
     }
 
     fn reload_from_disk(&mut self) {
@@ -327,6 +404,9 @@ impl EditorApp {
     }
 
     fn open_profile(&mut self, dir: PathBuf) {
+        if !self.flush() {
+            return;
+        }
         match open_document(&dir) {
             Ok(doc) => {
                 self.doc = doc;
@@ -358,18 +438,36 @@ impl EditorApp {
                 changed = true;
             }
         }
-        if !changed || Instant::now() < self.ignore_fs_until {
+        if !changed {
+            return;
+        }
+        // Just after a write the events are most likely ours: ignored if the
+        // disk holds what was written, so that a change from outside made in
+        // the meantime is not missed (autosave writes often).
+        if Instant::now() < self.ignore_fs_until
+            && Profile::load(&self.dir).is_ok_and(|p| p == *self.doc.saved())
+        {
             return;
         }
         if self.is_dirty() {
             self.disk_changed = true;
-        } else if let Ok(p) = Profile::load(&self.dir) {
-            self.doc.reload(p.clone());
-            self.scripts.refresh_from_disk(&p);
-            self.engine.reload(p);
-            self.blocked = None;
-            self.pick_edit_layer();
-            self.info("Profil modifié sur le disque : rechargé");
+            return;
+        }
+        match Profile::load(&self.dir) {
+            Ok(p) => {
+                self.doc.reload(p.clone());
+                self.scripts.refresh_from_disk(&p);
+                self.engine.reload(p);
+                self.blocked = None;
+                self.pick_edit_layer();
+                self.info("Profil modifié sur le disque : rechargé");
+            }
+            // Being edited by hand, maybe: autosave waits rather than
+            // writing over it.
+            Err(e) => {
+                self.disk_changed = true;
+                self.error(format!("Le profil sur le disque ne se lit pas : {e}"));
+            }
         }
     }
 
@@ -683,8 +781,13 @@ impl EditorApp {
                 }
             }
             ui.separator();
-            if self.is_dirty() {
-                ui.label(RichText::new("● non enregistré").color(SELECTED));
+            if self.save_failed {
+                ui.label(RichText::new("● profil non enregistré").color(SELECTED))
+                    .on_hover_text(&self.status.text);
+            }
+            if self.scripts.is_dirty() {
+                ui.label(RichText::new("● script non enregistré").color(SELECTED))
+                    .on_hover_text("Ctrl+S enregistre les scripts");
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(RichText::new(self.dir.display().to_string()).weak());
@@ -1484,7 +1587,7 @@ impl EditorApp {
                 Dialog::DeleteLayer { name, refs } => {
                     ui.heading(format!("Supprimer « {name} » ?"));
                     ui.label(
-                        "Son fichier sera supprimé à l'enregistrement (Ctrl+Z pour annuler avant).",
+                        "Son fichier est gardé en .bak ; Ctrl+Z le remet en place.",
                     );
                     if !refs.is_empty() {
                         ui.colored_label(
@@ -1573,7 +1676,11 @@ impl EditorApp {
                     });
                 }
                 Dialog::Quit => {
-                    ui.heading("Modifications non enregistrées");
+                    ui.heading(if self.scripts.is_dirty() {
+                        "Scripts non enregistrés"
+                    } else {
+                        "Profil non enregistré"
+                    });
                     ui.horizontal(|ui| {
                         if ui.button("Enregistrer et quitter").clicked() {
                             self.save();
@@ -1630,9 +1737,9 @@ impl eframe::App for EditorApp {
         self.poll_files();
         self.poll_live();
         if ctx.input(|i| i.viewport().close_requested())
-            && self.is_dirty()
             && self.blocked.is_none()
             && !self.quit_confirmed
+            && (!self.flush() || self.scripts.is_dirty())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.dialog = Some(Dialog::Quit);
@@ -1663,12 +1770,20 @@ impl eframe::App for EditorApp {
                 ui.horizontal(|ui| {
                     ui.colored_label(
                         SELECTED,
-                        "Le profil a changé sur le disque pendant que vous l'éditiez.",
+                        "Le profil a changé sur le disque pendant que vous l'éditiez : l'enregistrement automatique attend.",
                     );
-                    if ui.button("Relire (perdre mes modifications)").clicked() {
+                    if ui
+                        .button("Relire le disque")
+                        .on_hover_text("Ctrl+Z revient ensuite à votre version du profil ; le texte non enregistré des scripts est perdu")
+                        .clicked()
+                    {
                         self.reload_from_disk();
                     }
-                    if ui.button("Garder les miennes").clicked() {
+                    if ui
+                        .button("Garder les miennes")
+                        .on_hover_text("Votre version est enregistrée par-dessus")
+                        .clicked()
+                    {
                         self.disk_changed = false;
                     }
                 });
@@ -1708,6 +1823,7 @@ impl eframe::App for EditorApp {
             .inner;
         self.dropped_files(&ctx, hovered);
         self.dialogs(&ctx);
+        self.autosave(&ctx);
         self.refresh_textures(&ctx);
         if self.drag_from.is_some() || self.pressed.is_some() {
             ctx.request_repaint();
