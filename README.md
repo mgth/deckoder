@@ -111,6 +111,16 @@ params = { titre = "Cafés", pas = 1 }
 `tick` est appelé après `init`, après chaque appui ou relâchement, quand les
 calques visibles changent, et toutes les `every` secondes.
 
+Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
+autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou
+`false` pour ne plus rien faire jusqu'à ce qu'elle réapparaisse ; elle fait
+alors un `tick` aussitôt. Sans `every_hidden`, rien ne change. Comme `every`,
+il se règle pour tout le script ou touche par touche (`key.every_hidden`).
+
+`key.icon` accepte aussi du SVG écrit par le script (`"<svg …>…</svg>"`) : avec
+`key.icon_scale = 1` et sans texte, il dessine toute la touche. Le script `pve`
+s'en sert pour son voyant et ses barres.
+
 | Côté touche | |
 |---|---|
 | `key.text`, `key.icon`, `key.background`, `key.text_color`, `key.icon_scale`, `key.text_size`, `key.bold`, `key.text_position` | apparence, par-dessus celle du bouton |
@@ -139,9 +149,14 @@ perdre `key.state`.
 
 Les scripts sont relancés (`tick`) quand la fenêtre active change.
 
-Exemples dans `examples/profile/scripts` : `horloge`, `chrono` (touche tenue une seconde :
-remise à zéro), `compteur`, `volume` (appui : couper, appui long : niveau fixe),
-`meteo` (réseau, ci-dessous).
+Exemples dans `examples/profile/scripts` : `horloge`, `chrono` et `compteur`
+(touche tenue une seconde : remise à zéro), `volume` (appui : couper, appui long : niveau fixe),
+`meteo` (réseau, ci-dessous), `pve` (état d'un serveur Proxmox VE, ou d'une
+de ses VM ou conteneurs par numéro ou nom : voyant vert ou rouge, et, avec un
+jeton d'API en lecture seule, CPU et mémoire en barres ; sans nœud ni VM, santé
+du cluster : nœuds en ligne et VM de `vms` démarrées ; un appui peut aussi
+afficher un calque (`calque`) ; en pause quand la touche
+est cachée).
 
 ### Réseau
 
@@ -202,6 +217,7 @@ return {
             { name = "url", kind = "text", label = "Adresse" },
             { name = "titre", kind = "text?" },                       -- ? : facultatif
             { name = "icone", kind = "icon", default = "internet-web-browser" },
+            { name = "jeton", kind = "secret?" },                     -- nom dans le trousseau
         },
     },
     tick = function(key) key.icon = key.params.icone; key.text = key.params.titre end,
@@ -210,8 +226,16 @@ return {
 ```
 
 Les `kind` : `text`, `number`, `bool`, `icon`, `layer`, `color`, `keys`,
-`program`. `key.params` reçoit les valeurs par défaut que le bouton ne fixe pas ;
-un paramètre obligatoire absent met la touche en erreur. Exemples : `site`
+`program`, `secret`. `key.params` reçoit les valeurs par défaut que le bouton ne fixe pas ;
+un paramètre obligatoire absent met la touche en erreur.
+
+Un paramètre `secret` (jeton d'API, mot de passe) ne met dans le profil qu'un
+nom ; la valeur est dans le trousseau du bureau (KWallet, ou tout service
+Secret Service), et le script la reçoit dans `key.params`. Dans l'éditeur, le
+champ de la valeur est masqué (« Voir » pour l'afficher) et « Enregistrer » la range
+dans le trousseau ; plusieurs touches peuvent partager un même nom. Un secret
+absent, ou un trousseau verrouillé, met la touche en erreur ; le démon réessaie
+toutes les 30 secondes. Voir aussi `docs/crypto.md`. Exemples : `site`
 (Net, 2,7) et `raccourci` (Dev, 2,6).
 
 ### Calques générés
@@ -308,6 +332,14 @@ action = { type = "open", target = "https://…", browser = ["firefox", "-P", "v
 ```
 
 Dans un script : `deck.open(url)` ou `deck.open(url, { "firefox", "-P", "vpn" })`.
+
+Une touche web sans `icon` prend l'icône du site : celle que déclare la page
+(`<link rel="icon">`, `apple-touch-icon`, le SVG puis la plus grande), sinon
+`/favicon.ico`. Elle est téléchargée une fois, en arrière-plan, puis gardée dans
+`~/.cache/deckoder/favicons` (un fichier par site, SVG ou PNG). En attendant, ou
+si le site n'en a pas, la touche montre une icône de navigateur. Le bouton
+« Rafraîchir » de l'éditeur, sous la cible, la télécharge de nouveau, pour
+l'aperçu comme pour le deck.
 
 Les touches se nomment comme dans XKB (`a`, `F5`, `Return`, `Escape`, `Delete`,
 `Prior`, `XF86AudioMute`…), avec les modificateurs `ctrl`, `shift`, `alt`,

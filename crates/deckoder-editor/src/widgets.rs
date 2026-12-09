@@ -16,6 +16,8 @@ pub struct Context<'a> {
     /// Profile-wide style, shown where the button leaves a value unset.
     pub defaults: &'a Appearance,
     pub profile_dir: &'a Path,
+    /// Icons of web sites, for the keys that open one.
+    pub favicons: Option<&'a deckoder_engine::Favicons>,
 }
 
 pub fn to_egui(c: Color) -> Color32 {
@@ -563,6 +565,9 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 row(ui, "Navigateur", |ui| {
                     browser_field(ui, browser, "celui du deck")
                 });
+                if let Some(f) = cx.favicons {
+                    row(ui, "Icône du site", |ui| favicon_row(ui, f, target));
+                }
             }
         }
         Some(Action::Layer { op, layer }) => {
@@ -635,6 +640,36 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
                 .on_hover_text("Le deck reste utilisable pendant l'attente");
             });
         }
+    }
+}
+
+/// State of the icon of a web key's site, and a button to download it again.
+fn favicon_row(ui: &mut Ui, favicons: &deckoder_engine::Favicons, url: &str) {
+    use deckoder_engine::FaviconStatus;
+    let status = favicons.status(url);
+    let fetching = status == FaviconStatus::Fetching;
+    if ui
+        .add_enabled(!fetching, egui::Button::new("Rafraîchir"))
+        .on_hover_text(
+            "Télécharge de nouveau l'icône du site.\n\
+             Elle s'affiche quand la touche n'a pas d'icône à elle.",
+        )
+        .clicked()
+    {
+        favicons.refresh(url);
+    }
+    match status {
+        FaviconStatus::Fetching => {
+            ui.spinner();
+        }
+        FaviconStatus::Ready(path) => {
+            ui.weak("trouvée").on_hover_text(path.display().to_string());
+        }
+        FaviconStatus::Failed(e) => {
+            ui.colored_label(ui.visuals().warn_fg_color, "introuvable")
+                .on_hover_text(e);
+        }
+        FaviconStatus::None => {}
     }
 }
 
@@ -1020,6 +1055,7 @@ mod tests {
                     layers: &layers,
                     defaults: &defaults,
                     profile_dir: &dir,
+                    favicons: None,
                 };
                 let r = egui::Panel::right("inspector")
                     .resizable(true)

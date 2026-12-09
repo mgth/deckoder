@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use deckoder_engine::{Engine, Grid};
+use deckoder_engine::{Engine, Grid, favicon};
 use deckoder_ipc::Request;
 use deckoder_model::{Button, Color, LayerOp, Pos, Profile};
 use deckoder_platform::RecordingPlatform;
@@ -122,7 +122,10 @@ impl EditorApp {
             Err(e) => (Document::new(empty_profile(&dir)), Some(e)),
         };
         let recorder = Arc::new(RecordingPlatform::default());
-        let engine = Engine::new(doc.profile.clone(), grid, Box::new(recorder.clone()));
+        let mut engine = Engine::new(doc.profile.clone(), grid, Box::new(recorder.clone()));
+        if let Some(dir) = favicon::cache_dir() {
+            engine.enable_favicons(dir);
+        }
         let (fs_tx, fs_rx) = channel();
         let watcher = watch(&dir, fs_tx);
         let mut app = Self {
@@ -925,10 +928,12 @@ impl EditorApp {
         let layers = self.layer_names();
         let defaults = self.doc.profile.settings.style.clone();
         let dir = self.dir.clone();
+        let favicons = self.engine.favicons();
         let cx = WContext {
             layers: &layers,
             defaults: &defaults,
             profile_dir: &dir,
+            favicons: Some(&favicons),
         };
         let mut status = None;
 
@@ -1715,6 +1720,16 @@ impl EditorApp {
     fn run_scripts(&mut self, ctx: &egui::Context) {
         self.sync_engine();
         self.engine.set_script_sources(self.scripts.sources());
+        // Icons refreshed from the inspector: the deck downloads them too.
+        for url in self.engine.favicons().take_requested() {
+            self.live.send(&Request::RefreshFavicon { url });
+        }
+        // A secret stored from a parameter field: the preview and the deck read
+        // the keyring again.
+        if crate::code::take_secrets_changed(ctx) {
+            self.engine.forget_secrets();
+            self.live.send(&Request::SecretsChanged);
+        }
         let now = Instant::now();
         self.engine.tick(now);
         if let Some(next) = self.engine.next_tick() {

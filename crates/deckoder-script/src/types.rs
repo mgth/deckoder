@@ -36,10 +36,12 @@ pub enum ParamKind {
     Keys,
     /// A program to launch.
     Program,
+    /// The name of a secret in the desktop's keyring; the script sees its value.
+    Secret,
 }
 
 impl ParamKind {
-    pub const ALL: [ParamKind; 8] = [
+    pub const ALL: [ParamKind; 9] = [
         ParamKind::Text,
         ParamKind::Number,
         ParamKind::Bool,
@@ -48,6 +50,7 @@ impl ParamKind {
         ParamKind::Color,
         ParamKind::Keys,
         ParamKind::Program,
+        ParamKind::Secret,
     ];
 
     pub fn name(self) -> &'static str {
@@ -60,6 +63,7 @@ impl ParamKind {
             ParamKind::Color => "color",
             ParamKind::Keys => "keys",
             ParamKind::Program => "program",
+            ParamKind::Secret => "secret",
         }
     }
 

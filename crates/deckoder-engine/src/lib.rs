@@ -9,7 +9,8 @@ use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,6 +22,12 @@ use deckoder_model::{
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
 pub use deckoder_script::ScriptError;
+
+/// How often finished icon downloads are looked for.
+const FAVICON_POLL: Duration = Duration::from_millis(200);
+/// How long before looking again for secrets the keyring did not give.
+const SECRETS_RETRY: Duration = Duration::from_secs(30);
+pub use deckoder_script::favicon::{self, FaviconStatus, Favicons};
 use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
 
@@ -65,6 +72,8 @@ pub struct Engine {
     script_sources: HashMap<String, String>,
     /// Visible layers at the last tick: scripts redraw when they change.
     ticked_visible: Vec<String>,
+    /// When to look again for missing secrets.
+    secrets_retry: Option<Instant>,
     /// The window that has the focus, as reported by the desktop.
     window: Option<WindowInfo>,
     /// Layers shown because their application has the focus; hidden when it
@@ -81,6 +90,8 @@ pub struct Engine {
     generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
     /// The rest of sequences paused by a `wait`, and when to resume them.
     waiting: Vec<(Instant, Vec<Action>)>,
+    /// Icons of the sites that keys without an icon open.
+    favicons: Rc<Favicons>,
 }
 
 impl Engine {
@@ -88,9 +99,11 @@ impl Engine {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
         let platform: Arc<dyn Platform> = Arc::from(platform);
-        let scripts = ScriptHost::new();
+        let mut scripts = ScriptHost::new();
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
+        let p = platform.clone();
+        scripts.set_secret_reader(Box::new(move |name| p.secret(name)));
         let mut engine = Self {
             given: profile.clone(),
             profile,
@@ -104,6 +117,7 @@ impl Engine {
             scripts,
             script_sources: HashMap::new(),
             ticked_visible: Vec::new(),
+            secrets_retry: None,
             window: None,
             focus_shown: BTreeSet::new(),
             locked: false,
@@ -111,6 +125,7 @@ impl Engine {
             color_errors: Vec::new(),
             generated: HashMap::new(),
             waiting: Vec::new(),
+            favicons: Rc::default(),
         };
         engine.sync_scripts();
         engine
@@ -385,19 +400,50 @@ impl Engine {
         };
         let visible = self.stack.visible();
         self.scripts.sync(&bindings, &read, &visible);
+        // A secret not found, e.g. in a locked keyring, is looked for again later.
+        self.secrets_retry = self
+            .scripts
+            .secrets_missing()
+            .then(|| Instant::now() + SECRETS_RETRY);
+        self.update_shown(Instant::now());
         self.apply_script_effects();
+    }
+
+    /// Tells the scripts which of their keys are on the deck's screen.
+    fn update_shown(&mut self, now: Instant) {
+        let shown = (0..self.grid.key_count())
+            .map(|i| Pos::from_index(i, self.grid.cols))
+            .filter_map(|pos| match self.stack.resolve(&self.profile, pos) {
+                Cell::Button { layer, button } if button.script.is_some() => {
+                    Some((layer.name.clone(), pos))
+                }
+                _ => None,
+            })
+            .collect();
+        self.scripts.set_shown(shown, now);
     }
 
     /// Runs the script ticks that are due. Returns whether a key may have changed.
     pub fn tick(&mut self, now: Instant) -> bool {
+        if self.secrets_retry.is_some_and(|t| t <= now) {
+            self.sync_scripts();
+        }
         let visible = self.stack.visible();
         if visible != self.ticked_visible {
+            self.update_shown(now);
             self.scripts.tick_all_soon(now);
             self.ticked_visible = visible.clone();
         }
         let changed = self.scripts.tick(now, &visible);
         let resumed = self.resume_sequences(now);
-        self.apply_script_effects() || changed || resumed
+        // A site's icon may replace an older file of the same name.
+        let icons = self.favicons.poll();
+        if icons {
+            self.renderer.clear_cache();
+            self.cache.clear();
+            self.invalidate();
+        }
+        self.apply_script_effects() || changed || resumed || icons
     }
 
     /// Runs the sequences whose `wait` is over; true if there were any.
@@ -429,7 +475,14 @@ impl Engine {
     /// When [`Engine::tick`] has work to do next.
     pub fn next_tick(&self) -> Option<Instant> {
         let waits = self.waiting.iter().map(|(at, _)| *at);
-        self.scripts.next_deadline().into_iter().chain(waits).min()
+        let icons = self.favicons.busy().then(|| Instant::now() + FAVICON_POLL);
+        self.scripts
+            .next_deadline()
+            .into_iter()
+            .chain(waits)
+            .chain(icons)
+            .chain(self.secrets_retry)
+            .min()
     }
 
     /// Current script problems.
@@ -639,8 +692,32 @@ impl Engine {
         }
     }
 
+    /// Looks for the icons of web sites in `dir`, downloading the missing ones.
+    pub fn enable_favicons(&mut self, dir: PathBuf) {
+        self.favicons = Rc::new(Favicons::new(Some(dir)));
+        self.invalidate();
+    }
+
+    /// The icons of web sites, shared with the editor's widgets.
+    pub fn favicons(&self) -> Rc<Favicons> {
+        self.favicons.clone()
+    }
+
+    /// Reads the secrets of the keyring again, e.g. after the editor stored one.
+    pub fn forget_secrets(&mut self) {
+        self.scripts.forget_secrets();
+        self.sync_scripts();
+    }
+
+    /// Downloads the icon of `url`'s site again; the keys follow once it is there.
+    pub fn refresh_favicon(&mut self, url: &str) {
+        self.favicons.refresh(url);
+        self.favicons.take_requested();
+    }
+
     /// Appearance of `pos` after composition, with automatic icons: a launcher
-    /// without an icon shows its program's icon, a URL a browser icon.
+    /// without an icon shows its program's icon, a web page its site's icon,
+    /// else a browser icon.
     pub fn appearance(&self, pos: Pos) -> Option<Appearance> {
         let mut a = self.stack.appearance(&self.profile, pos)?;
         if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
@@ -655,7 +732,10 @@ impl Engine {
             a.icon = match &button.action {
                 Some(Action::Launch { program, .. }) => self.program_icon(program),
                 Some(Action::Open { target, .. }) if target.contains("://") => {
-                    Some("internet-web-browser".into())
+                    Some(self.favicons.icon(target).map_or_else(
+                        || "internet-web-browser".into(),
+                        |p| p.display().to_string(),
+                    ))
                 }
                 _ => None,
             };
@@ -726,6 +806,11 @@ impl Engine {
         panel
     }
 
+    /// Images kept rendered before the cache is trimmed.
+    fn max_cached(&self) -> usize {
+        self.grid.key_count() * 4 + 32
+    }
+
     fn hash(&self, a: &Option<Appearance>, marked: bool) -> u64 {
         let mut h = DefaultHasher::new();
         a.hash(&mut h);
@@ -735,6 +820,12 @@ impl Engine {
     }
 
     fn image_for(&mut self, hash: u64, a: Option<&Appearance>, marked: bool) -> &RgbaImage {
+        // Keys that change often (clocks, scripts) would fill the cache: past a
+        // few images per key, only the ones on the keys stay.
+        if !self.cache.contains_key(&hash) && self.cache.len() >= self.max_cached() {
+            let shown: BTreeSet<u64> = self.shown.iter().flatten().copied().collect();
+            self.cache.retain(|h, _| shown.contains(h));
+        }
         let size = self.grid.key_size;
         let (renderer, dir) = (&mut self.renderer, &self.profile.dir);
         self.cache.entry(hash).or_insert_with(|| match a {
@@ -781,6 +872,9 @@ mod tests {
         }
         fn volume(&self, device: deckoder_model::AudioDevice) -> Option<deckoder_platform::Volume> {
             self.0.volume(device)
+        }
+        fn secret(&self, name: &str) -> Result<Option<String>, String> {
+            self.0.secret(name)
         }
     }
 
@@ -951,6 +1045,94 @@ mod tests {
         assert_eq!(e.profile().layers["Pavé"].buttons.len(), 8);
     }
 
+    /// A `secret` parameter holds a name; the script sees the keyring's value,
+    /// or nothing and an error while the keyring lacks it.
+    #[test]
+    fn secret_params_come_from_the_keyring() {
+        let mut p = profile();
+        let at: Pos = "2,2".parse().unwrap();
+        let mut b = Button {
+            script: Some("s".into()),
+            ..Default::default()
+        };
+        b.params
+            .insert("jeton".into(), toml::Value::String("pve".into()));
+        p.layers.get_mut("Main").unwrap().buttons.insert(at, b);
+        let rec = Arc::new(RecordingPlatform::default());
+        *rec.secrets.lock().unwrap() = Some(HashMap::new());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([(
+            "s".to_string(),
+            r#"return {
+                button = { label = "S", params = { { name = "jeton", kind = "secret" } } },
+                tick = function(key) key.text = key.params.jeton or "aucun" end,
+            }"#
+            .to_string(),
+        )]));
+        let text = |e: &Engine| e.scripts.overlay("Main", at).and_then(|a| a.text.clone());
+        e.tick(Instant::now());
+        assert_eq!(text(&e).as_deref(), Some("aucun"));
+        let errors = e.script_errors();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0]
+                .message
+                .contains("secret « pve » absent du trousseau")
+        );
+        assert!(e.next_tick().is_some(), "looked for again later");
+        // Stored in the keyring: the editor says so.
+        rec.secrets
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert("pve".into(), "abc".into());
+        e.forget_secrets();
+        e.tick(Instant::now());
+        assert_eq!(text(&e).as_deref(), Some("abc"));
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert!(e.secrets_retry.is_none());
+    }
+
+    /// A script key on a hidden layer, or covered by another layer, keeps the
+    /// hidden pace of its script, here a pause; it ticks again once shown.
+    #[test]
+    fn hidden_script_keys_pause() {
+        let mut p = profile();
+        let at: Pos = "2,2".parse().unwrap();
+        let b = Button {
+            script: Some("n".into()),
+            ..Default::default()
+        };
+        p.layers.get_mut("Dev").unwrap().buttons.insert(at, b);
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_script_sources(HashMap::from([(
+            "n".to_string(),
+            "return { every = 0.05, every_hidden = false,
+                tick = function(key) key.state.n = (key.state.n or 0) + 1; key.text = tostring(key.state.n) end }"
+                .to_string(),
+        )]));
+        let text = |e: &Engine| {
+            e.scripts
+                .overlay("Dev", at)
+                .and_then(|a| a.text.clone())
+                .unwrap_or_default()
+        };
+        // Dev is hidden: one tick at most, then none.
+        let now = Instant::now();
+        e.tick(now);
+        e.tick(now + Duration::from_millis(100));
+        let paused = text(&e);
+        assert!(e.next_tick().is_none(), "nothing left to tick");
+        e.tick(now + Duration::from_secs(1));
+        assert_eq!(text(&e), paused);
+        // Shown: it ticks again, at its own pace.
+        e.layer_op(LayerOp::Show, "Dev");
+        e.tick(Instant::now());
+        assert_ne!(text(&e), paused);
+        assert!(e.next_tick().is_some());
+    }
+
     #[test]
     fn scripted_key_draws_reacts_and_reports_errors() {
         let mut p = profile();
@@ -1104,6 +1286,42 @@ mod tests {
         assert!(e.tick(resume));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
         assert_eq!(e.next_tick(), None);
+    }
+
+    /// A web key without an icon shows its site's icon once it is in the
+    /// cache, and a browser icon until then.
+    #[test]
+    fn web_keys_show_their_site_icon() {
+        let dir = std::env::temp_dir().join(format!("deckoder-favicons-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let icon = dir.join("example.org.png");
+        std::fs::write(&icon, b"png").unwrap();
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(profile(), Grid::XL, Box::new(Shared(rec)));
+        // Layer Dev, key 2,1 opens https://example.org.
+        e.layer_op(LayerOp::Show, "Dev");
+        let at = "2,1".parse().unwrap();
+        let shown = |e: &Engine| e.appearance(at).unwrap().icon.unwrap();
+        assert_eq!(shown(&e), "internet-web-browser");
+        e.enable_favicons(dir.clone());
+        assert_eq!(shown(&e), icon.display().to_string());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A key whose text keeps changing does not grow the image cache forever.
+    #[test]
+    fn image_cache_stays_bounded() {
+        let mut p = profile();
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(RecordingPlatform::default()));
+        let at: Pos = "1,2".parse().unwrap();
+        for i in 0..200 {
+            let mut b = Button::default();
+            b.appearance.text = Some(i.to_string());
+            p.layers.get_mut("Main").unwrap().buttons.insert(at, b);
+            e.set_profile(p.clone());
+            e.updates();
+        }
+        assert!(e.cache.len() <= e.max_cached(), "{}", e.cache.len());
     }
 
     #[test]

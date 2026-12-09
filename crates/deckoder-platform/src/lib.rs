@@ -4,6 +4,7 @@
 pub mod audio;
 pub mod keys;
 pub mod kwin;
+pub mod secrets;
 pub mod session;
 
 use std::path::{Path, PathBuf};
@@ -49,6 +50,10 @@ pub trait Platform: Send {
     fn type_text(&self, text: &str) -> Result<(), PlatformError>;
     fn set_volume(&self, device: AudioDevice, change: VolumeChange) -> Result<(), PlatformError>;
     fn volume(&self, device: AudioDevice) -> Option<Volume>;
+    /// The value of a secret of the desktop's keyring, never asking the user.
+    fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        secrets::get(name)
+    }
 }
 
 impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
@@ -69,6 +74,9 @@ impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
     }
     fn volume(&self, device: AudioDevice) -> Option<Volume> {
         (**self).volume(device)
+    }
+    fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        (**self).secret(name)
     }
 }
 
@@ -199,6 +207,9 @@ pub struct RecordingPlatform {
     /// Key combinations and typed texts (`type:` prefix).
     pub keys: Mutex<Vec<String>>,
     pub volume_changes: Mutex<Vec<(AudioDevice, VolumeChange)>>,
+    /// Replaces the keyring when set (tests); otherwise secrets are read from
+    /// it, which changes nothing.
+    pub secrets: Mutex<Option<std::collections::HashMap<String, String>>>,
 }
 
 impl Platform for RecordingPlatform {
@@ -231,6 +242,13 @@ impl Platform for RecordingPlatform {
 
     fn volume(&self, device: AudioDevice) -> Option<Volume> {
         audio::get(device)
+    }
+
+    fn secret(&self, name: &str) -> Result<Option<String>, String> {
+        match &*self.secrets.lock().unwrap() {
+            Some(map) => Ok(map.get(name).cloned()),
+            None => secrets::get(name),
+        }
     }
 }
 

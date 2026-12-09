@@ -29,6 +29,10 @@ pub enum Request {
     Release { pos: Pos },
     /// Change a layer's visibility on the device.
     Layer { op: LayerOp, layer: String },
+    /// Download the icon of the site of `url` again.
+    RefreshFavicon { url: String },
+    /// A secret of the keyring changed: read them again.
+    SecretsChanged,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

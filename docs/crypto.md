@@ -5,9 +5,14 @@ Dernière revue : 2026-12-09.
 
 ## Où Deckoder en utilise
 
-Un seul endroit : `net.http` des scripts Luau, pour les adresses `https://`
-(`crates/deckoder-script/src/net.rs`). Le démon, l'éditeur, le socket IPC
-(Unix, local) et le profil n'utilisent pas de cryptographie. `net.tcp` et les
+Deux usages du même client TLS : `net.http` des scripts Luau, pour les
+adresses `https://` (`crates/deckoder-script/src/net.rs`), et le
+téléchargement des icônes des sites des touches web
+(`crates/deckoder-script/src/favicon.rs`, mêmes réglages, requêtes GET
+seulement). Le démon, l'éditeur, le socket IPC
+(Unix, local) et le profil n'utilisent pas de cryptographie. Les secrets
+(paramètres `secret` des scripts) sont confiés au trousseau du bureau, qui les
+chiffre lui-même : voir plus bas. `net.tcp` et les
 adresses `http://` circulent en clair : à réserver au réseau local.
 
 ## TLS client (`net.http`)
@@ -37,7 +42,34 @@ Contrôles :
 La configuration est choisie dans un seul fichier (`crypto_provider()` de
 `net.rs`) : changer d'algorithme ne touche pas au reste.
 
+## Secrets (trousseau du bureau)
+
+| Élément | Choix |
+|---|---|
+| Code | `crates/deckoder-platform/src/secrets.rs`, client de l'API Secret Service écrit sur zbus, sans bibliothèque cryptographique |
+| Où sont les valeurs | portefeuille par défaut du trousseau (KWallet via ksecretd ici), attributs `application = deckoder` et `deckoder-secret = <nom>` ; le profil ne contient que le nom |
+| Transport | session `plain` sur le bus de session de l'utilisateur : en clair sur ce bus local, que tout programme de l'utilisateur peut de toute façon interroger |
+| Au repos | chiffrement propre au trousseau ; le portefeuille `kdewallet` de cette machine est en Blowfish-CBC, clé dérivée par PBKDF2-SHA512 (en-tête du fichier `.kwl` : chiffre 3, hachage 2) |
+| En mémoire | le démon et l'éditeur gardent les valeurs lues tant qu'ils tournent ; elles ne sont ni journalisées ni écrites ailleurs |
+
+La session chiffrée que prévoit la spécification Secret Service
+(`dh-ietf1024-sha256-aes128-cbc-pkcs7` : Diffie-Hellman 1024 bits, AES-128)
+n'est pas utilisée : elle est en dessous des règles du projet et n'apporte rien
+sur un bus local. C'est pour l'éviter que Deckoder n'utilise pas la bibliothèque
+`secret-service`, qui l'impose à la compilation.
+
+Contrôle sur le vrai trousseau (écrit puis supprime un secret de test) :
+
+```bash
+cargo test -p deckoder-platform keyring -- --ignored
+```
+
 ## Écarts connus
+
+- Le chiffrement au repos de KWallet (Blowfish-CBC, bloc de 64 bits) n'est pas
+  dans les algorithmes retenus (AES-256-GCM, ChaCha20-Poly1305). Il dépend de
+  KDE, pas de Deckoder ; un portefeuille de type GPG le remplacerait par le
+  chiffrement de GnuPG.
 
 - Un serveur qui ne parle que TLS 1.2, ou qui n'accepte qu'AES-128-GCM, est
   refusé : la requête échoue avec une erreur de négociation. C'est voulu.

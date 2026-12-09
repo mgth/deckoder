@@ -15,6 +15,8 @@ type AudioDevice = "output" | "input"
 --- `tick` (ou `init`, `press`…) s'appliquent au prochain dessin.
 declare class Key
 	text: string?
+	--- Nom d'icône du thème, chemin d'image, ou SVG écrit par le script
+	--- (`<svg …>…</svg>`, viewBox libre) : avec `icon_scale = 1`, il couvre la touche.
 	icon: string?
 	background: Color?
 	text_color: Color?
@@ -24,6 +26,9 @@ declare class Key
 	text_position: TextPosition?
 	--- Secondes entre deux `tick` pour cette touche ; nil arrête les tick.
 	every: number?
+	--- Pareil quand la touche n'est pas affichée (calque caché ou touche
+	--- recouverte) ; false : pas de tick ; nil : comme `every`.
+	every_hidden: (number | false)?
 	--- Données libres, gardées quand le script est rechargé.
 	state: { [any]: any }
 	--- Paramètres du bouton, valeurs par défaut du type comprises.
@@ -101,8 +106,9 @@ declare net: {
 }
 
 type ParamKind =
-	"text" | "number" | "bool" | "icon" | "layer" | "color" | "keys" | "program"
+	"text" | "number" | "bool" | "icon" | "layer" | "color" | "keys" | "program" | "secret"
 	| "text?" | "number?" | "bool?" | "icon?" | "layer?" | "color?" | "keys?" | "program?"
+	| "secret?"
 
 type ParamSpec = {
 	name: string,
@@ -117,6 +123,9 @@ type ParamSpec = {
 type ButtonScript = {
 	--- Secondes entre deux `tick` (par défaut : seulement après un événement).
 	every: number?,
+	--- Secondes entre deux `tick` quand la touche n'est pas affichée ; false :
+	--- en pause jusqu'à ce qu'elle réapparaisse ; nil : comme `every`.
+	every_hidden: (number | false)?,
 	init: ((key: Key) -> ())?,
 	tick: ((key: Key, dt: number) -> ())?,
 	press: ((key: Key) -> ())?,

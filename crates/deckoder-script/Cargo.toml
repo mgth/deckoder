@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 deckoder-model.workspace = true
 ureq.workspace = true
+image.workspace = true
 rustls.workspace = true
 serde_json.workspace = true
 mlua.workspace = true

@@ -408,6 +408,7 @@ fn definitions_match_the_key_fields() {
     // Set by the host on every key.
     expected.extend(runtime_keys("key").into_iter().filter(|k| !k.is_empty()));
     expected.insert("every".into());
+    expected.insert("every_hidden".into());
     assert_eq!(declared("class Key"), expected);
 }
 
@@ -594,4 +595,328 @@ fn chrono_resets_before_the_key_is_released() {
     assert_eq!(text(&h).as_deref(), Some("Chrono\n0:00.0"));
     assert_eq!(h.overlay("Main", at).unwrap().background, None);
     assert_eq!(h.next_deadline(), None);
+}
+
+/// The example counter, like the chronometer, resets while the key is held.
+#[test]
+fn counter_resets_before_the_key_is_released() {
+    let at = Pos::new(0, 0);
+    let mut h = host_with(include_str!(
+        "../../../examples/profile/scripts/compteur.luau"
+    ));
+    h.tick(Instant::now(), &[]);
+    for _ in 0..2 {
+        h.press("Main", at, &[]);
+        h.release("Main", at, &[]);
+    }
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("Compteur\n2"));
+    assert_eq!(h.next_deadline(), None);
+    h.press("Main", at, &[]);
+    h.tick(Instant::now(), &[]);
+    assert!(h.next_deadline().is_some(), "ticks while held");
+    std::thread::sleep(Duration::from_millis(1050));
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("Compteur\n0"));
+    assert!(h.overlay("Main", at).unwrap().background.is_some());
+    // Releasing neither counts nor keeps the colour.
+    h.release("Main", at, &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(text(&h).as_deref(), Some("Compteur\n0"));
+    assert_eq!(h.overlay("Main", at).unwrap().background, None);
+    assert_eq!(h.next_deadline(), None);
+}
+
+/// A fake Proxmox VE: `/` answers, `/api2/json/nodes` only with the token.
+fn fake_pve() -> u16 {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for s in listener.incoming() {
+            let Ok(mut s) = s else { return };
+            let mut reader = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut token = false;
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                    break;
+                }
+                token |= h
+                    .to_ascii_lowercase()
+                    .starts_with("authorization: pveapitoken=deck@pve!d=s3cret");
+            }
+            let path = line.split_whitespace().nth(1).unwrap_or_default();
+            let (status, body) = match path {
+                "/" => ("200 OK", "<html></html>".to_owned()),
+                "/api2/json/nodes" if token => (
+                    "200 OK",
+                    r#"{"data":[
+                        {"node":"pve1","status":"online","cpu":0.123,"mem":4,"maxmem":8},
+                        {"node":"pve2","status":"offline"}
+                    ]}"#
+                    .to_owned(),
+                ),
+                "/api2/json/cluster/resources?type=vm" if token => (
+                    "200 OK",
+                    r#"{"data":[
+                        {"vmid":103,"type":"qemu","name":"TrueNAS","status":"running","cpu":0.05,"mem":1,"maxmem":4},
+                        {"vmid":101,"type":"lxc","name":"projects","status":"stopped"},
+                        {"vmid":120,"type":"lxc","name":"ia","status":"stopped"},
+                        {"vmid":140,"type":"qemu","name":"ia","status":"running"}
+                    ]}"#
+                    .to_owned(),
+                ),
+                "/api2/json/cluster/resources" if token => (
+                    "200 OK",
+                    r#"{"data":[
+                        {"type":"node","node":"pve1","status":"online"},
+                        {"type":"node","node":"pve2","status":"online"},
+                        {"vmid":103,"type":"qemu","name":"TrueNAS","status":"running"},
+                        {"vmid":101,"type":"lxc","name":"projects","status":"stopped"},
+                        {"type":"storage","storage":"local","status":"available"}
+                    ]}"#
+                    .to_owned(),
+                ),
+                _ => ("401 Unauthorized", String::new()),
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    port
+}
+
+#[test]
+fn pve_shows_the_state_of_a_node() {
+    let port = fake_pve();
+    // The key's SVG once the answer is in: the light is no longer grey.
+    let show = |params: &[(&str, &str)]| -> String {
+        let mut h = ScriptHost::new();
+        // The token is a secret of the keyring.
+        h.set_secret_reader(Box::new(|name| {
+            Ok(match name {
+                "pve" => Some("deck@pve!d=s3cret".into()),
+                "faux" => Some("deck@pve!d=faux".into()),
+                _ => None,
+            })
+        }));
+        let mut b = binding("pve");
+        b.params
+            .insert("hote".into(), format!("http://127.0.0.1:{port}/").into());
+        for (k, v) in params {
+            b.params.insert((*k).into(), (*v).into());
+        }
+        let src = include_str!("../../../examples/profile/scripts/pve.luau");
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        let t0 = Instant::now();
+        loop {
+            h.tick(Instant::now(), &[]);
+            assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+            let a = h.overlay("Main", Pos::new(0, 0)).unwrap();
+            assert_eq!(a.text, None);
+            let svg = a.icon.clone().unwrap();
+            if !svg.contains("#6b6b6b") || t0.elapsed() > Duration::from_secs(10) {
+                return svg;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    const GREEN: &str = "#2fbf5b";
+    const ORANGE: &str = "#f0a020";
+    const RED: &str = "#e5484d";
+    let has = |svg: &str, parts: &[&str]| {
+        for p in parts {
+            assert!(svg.contains(p), "« {p} » absent de {svg}");
+        }
+    };
+    let token = ("jeton", "pve");
+    has(&show(&[]), &[">127.0.0.1<", GREEN, ">en ligne<"]);
+    let node = show(&[token, ("noeud", "pve1")]);
+    // Bars: 84 px wide at 100 %, so 12.3 % and 50 %.
+    has(
+        &node,
+        &[
+            ">pve1<",
+            GREEN,
+            ">CPU<",
+            ">12 %<",
+            "width=\"10.3\"",
+            ">RAM<",
+            ">50 %<",
+            "width=\"42.0\"",
+        ],
+    );
+    has(&show(&[token, ("noeud", "pve2")]), &[RED, ">hors ligne<"]);
+    // Cluster health: nodes, and the VMs that must run.
+    has(
+        &show(&[token, ("titre", "Cluster")]),
+        &[">Cluster<", GREEN, ">2/2 nœuds<"],
+    );
+    has(
+        &show(&[token, ("vms", "103, TrueNAS")]),
+        &[GREEN, ">2/2 nœuds<", ">2/2 VM<"],
+    );
+    has(&show(&[token, ("vms", "103,projects")]), &[RED, ">1/2 VM<"]);
+    has(&show(&[token, ("vms", "103,999")]), &[ORANGE, ">1/2 VM<"]);
+    has(
+        &show(&[("jeton", "faux"), ("noeud", "pve1")]),
+        &[ORANGE, ">jeton refusé<"],
+    );
+    has(&show(&[("titre", "a<b")]), &[">a&lt;b<"]);
+    // VMs and containers, by number or name; the title is the VM's name.
+    has(
+        &show(&[token, ("vm", "103")]),
+        &[">TrueNAS<", GREEN, ">5 %<", ">25 %<"],
+    );
+    has(
+        &show(&[token, ("vm", "projects")]),
+        &[">projects<", RED, ">arrêtée<"],
+    );
+    has(&show(&[token, ("vm", "ia")]), &[ORANGE, ">nom en double<"]);
+    has(&show(&[token, ("vm", "140")]), &[">ia<", GREEN]);
+    has(&show(&[token, ("vm", "999")]), &[ORANGE, ">VM inconnue<"]);
+    has(&show(&[("vm", "103")]), &[ORANGE, ">jeton requis<"]);
+}
+
+/// Hidden keys tick at `every_hidden`, or not at all with `false`, and tick at
+/// once when they come back into view.
+#[test]
+fn hidden_keys_tick_at_their_own_pace() {
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let source = |hidden: &str| {
+        format!(
+            "return {{ every = 1, every_hidden = {hidden},
+                tick = function(key) key.state.n = (key.state.n or 0) + 1; key.text = tostring(key.state.n) end }}"
+        )
+    };
+    for (hidden, pace) in [("false", None), ("60", Some(60.0)), ("nil", Some(1.0))] {
+        let mut h = host_with(&source(hidden));
+        let t0 = Instant::now();
+        h.tick(t0, &[]);
+        assert_eq!(text(&h).as_deref(), Some("1"));
+        h.set_shown(HashSet::new(), t0);
+        // The tick after hiding sets the hidden pace.
+        let next = h.next_deadline().unwrap();
+        h.tick(next, &[]);
+        let after = h
+            .next_deadline()
+            .map(|d| d.duration_since(next).as_secs_f64().round());
+        assert_eq!(after, pace, "every_hidden = {hidden}");
+        // Shown again: a tick right away.
+        let n = text(&h);
+        h.set_shown(HashSet::from([at.clone()]), Instant::now());
+        h.tick(Instant::now(), &[]);
+        assert_ne!(text(&h), n, "every_hidden = {hidden}");
+        // A visibility change does not wake hidden keys.
+        h.set_shown(HashSet::new(), Instant::now());
+        h.tick(h.next_deadline().unwrap(), &[]);
+        let before = h.next_deadline();
+        h.tick_all_soon(Instant::now());
+        assert_eq!(h.next_deadline(), before, "every_hidden = {hidden}");
+    }
+}
+
+/// `key.every_hidden` overrides the script's.
+#[test]
+fn a_key_can_set_its_hidden_pace() {
+    let mut h = host_with(
+        "return { every = 1, every_hidden = false,
+            tick = function(key) key.every_hidden = 5 end }",
+    );
+    let t0 = Instant::now();
+    h.tick(t0, &[]);
+    h.set_shown(HashSet::new(), t0);
+    let next = h.next_deadline().unwrap();
+    h.tick(next, &[]);
+    let after = h
+        .next_deadline()
+        .unwrap()
+        .duration_since(next)
+        .as_secs_f64();
+    assert_eq!(after.round(), 5.0);
+}
+
+/// A `secret` parameter names a secret: the script gets its value, the profile
+/// never does; a missing secret is an error of the key, not a value.
+#[test]
+fn secret_params_hold_names() {
+    let mut h = ScriptHost::new();
+    let reads = std::rc::Rc::new(std::cell::Cell::new(0));
+    let r = reads.clone();
+    h.set_secret_reader(Box::new(move |name| {
+        r.set(r.get() + 1);
+        match name {
+            "pve" => Ok(Some("valeur".into())),
+            "verrou" => Err("trousseau verrouillé".into()),
+            _ => Ok(None),
+        }
+    }));
+    let src = r#"return {
+        button = { label = "S", params = { { name = "jeton", kind = "secret?" } } },
+        tick = function(key) key.text = key.params.jeton or "aucun" end,
+    }"#;
+    let show = |h: &mut ScriptHost, name: &str| {
+        let mut b = binding("s");
+        b.params.insert("jeton".into(), name.into());
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        h.tick(Instant::now(), &[]);
+        let text = h
+            .overlay("Main", Pos::new(0, 0))
+            .and_then(|a| a.text.clone());
+        let error = h.error("Main", Pos::new(0, 0)).map(str::to_owned);
+        (text.unwrap_or_default(), error)
+    };
+    assert_eq!(show(&mut h, "pve"), ("valeur".into(), None));
+    assert!(!h.secrets_missing());
+    // Read once, then remembered until forgotten.
+    show(&mut h, "pve");
+    assert_eq!(reads.get(), 1);
+    let (text, error) = show(&mut h, "autre");
+    assert_eq!(text, "aucun");
+    assert!(
+        error
+            .unwrap()
+            .contains("secret « autre » absent du trousseau")
+    );
+    assert!(h.secrets_missing());
+    let (_, error) = show(&mut h, "verrou");
+    assert!(error.unwrap().contains("trousseau verrouillé"));
+    h.forget_secrets();
+    show(&mut h, "pve");
+    assert_eq!(reads.get(), 4);
+}
+
+/// A Proxmox key opens the web interface, or toggles a layer when `calque` is set.
+#[test]
+fn pve_press_opens_the_interface_or_a_layer() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let press = |calque: Option<&str>| {
+        let mut h = ScriptHost::new();
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), "https://pve1:8006/".into());
+        if let Some(c) = calque {
+            b.params.insert("calque".into(), c.into());
+        }
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        h.press("Main", Pos::new(0, 0), &["Main".into()]);
+        h.take_effects()
+    };
+    assert!(
+        matches!(&press(None)[..], [Action::Open { target, .. }] if target == "https://pve1:8006"),
+        "{:?}",
+        press(None)
+    );
+    assert_eq!(
+        press(Some("Helpdesk")),
+        [Action::Layer {
+            op: LayerOp::Toggle,
+            layer: "Helpdesk".into()
+        }]
+    );
 }

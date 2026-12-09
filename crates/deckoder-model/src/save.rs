@@ -91,6 +91,10 @@ fn write_if_changed(
     // Written beside the file then renamed, so a reader never sees half a file.
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, text)?;
+    // Keeps the file's permissions: a layer holding a secret stays private.
+    if let Ok(meta) = std::fs::metadata(path) {
+        std::fs::set_permissions(&tmp, meta.permissions())?;
+    }
     std::fs::rename(&tmp, path)
 }
 
@@ -274,6 +278,20 @@ text = "Old"
         l.fill.push("1,1-1,8".parse().unwrap());
         let out = layer_to_toml(&l, None);
         assert_eq!(toml::from_str::<Layer>(&out).unwrap(), l);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewriting_a_file_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Secret.toml");
+        std::fs::write(&path, "a = 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        write_if_changed(&path, "a = 2\n", Some("a = 1\n")).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "a = 2\n");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

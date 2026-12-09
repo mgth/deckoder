@@ -159,7 +159,7 @@ pub(crate) fn crypto_provider() -> CryptoProvider {
     }
 }
 
-fn agent() -> &'static ureq::Agent {
+pub(crate) fn agent() -> &'static ureq::Agent {
     static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     AGENT.get_or_init(|| {
         let tls = ureq::tls::TlsConfig::builder()

@@ -22,6 +22,7 @@
 //! Every call runs under a time budget and the whole VM under a memory limit: a
 //! faulty script marks its key in error, it never blocks the deck.
 
+pub mod favicon;
 mod generate;
 mod net;
 mod types;
@@ -33,7 +34,7 @@ pub use types::{ButtonType, ParamKind, ParamSpec};
 pub const LUAU_DEFINITIONS: &str = include_str!("../../../assets/deckoder.d.luau");
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -93,6 +94,9 @@ struct Shared {
 }
 
 /// Reads the volume (level, muted) of a device, for `deck.volume`.
+/// Reads a secret of the keyring by name: `None` if there is none.
+pub type SecretReader = Box<dyn Fn(&str) -> Result<Option<String>, String>>;
+
 pub type VolumeQuery = Box<dyn Fn(AudioDevice) -> Option<(f32, bool)>>;
 
 struct Module {
@@ -101,6 +105,26 @@ struct Module {
     table: Result<Table, String>,
     /// The button type the script declares.
     button: Option<ButtonType>,
+}
+
+impl Module {
+    fn has_tick(&self) -> bool {
+        self.table
+            .as_ref()
+            .is_ok_and(|t| matches!(t.raw_get::<Value>("tick"), Ok(Value::Function(_))))
+    }
+}
+
+/// An interval in seconds set on the key or else on the script: `None` when
+/// neither sets it, `Some(None)` for `false` (never).
+fn interval(key: &Table, module: &Table, field: &str) -> Option<Option<f64>> {
+    let read = |t: &Table| match t.raw_get::<Value>(field) {
+        Ok(Value::Number(n)) => Some(Some(n)),
+        Ok(Value::Integer(n)) => Some(Some(n as f64)),
+        Ok(Value::Boolean(false)) => Some(None),
+        _ => None,
+    };
+    read(key).or_else(|| read(module))
 }
 
 struct Instance {
@@ -131,6 +155,13 @@ pub struct ScriptHost {
     /// Requests in flight: the key that made them and its callback.
     waiting: HashMap<u64, ((String, Pos), Function)>,
     next_request: u64,
+    /// Keys on the deck's screen; `None` until told, when all count as shown.
+    shown: Option<HashSet<(String, Pos)>>,
+    secret_reader: Option<SecretReader>,
+    /// Secrets found, by name.
+    secrets: HashMap<String, String>,
+    /// Whether a key lacks a secret at the last [`ScriptHost::sync`].
+    secrets_missing: bool,
 }
 
 impl ScriptHost {
@@ -158,7 +189,97 @@ impl ScriptHost {
             net: net::Net::new(),
             waiting: HashMap::new(),
             next_request: 0,
+            shown: None,
+            secret_reader: None,
+            secrets: HashMap::new(),
+            secrets_missing: false,
         }
+    }
+
+    /// Where `secret` parameters find their values.
+    pub fn set_secret_reader(&mut self, r: SecretReader) {
+        self.secret_reader = Some(r);
+    }
+
+    /// Forgets the secrets read: the next [`ScriptHost::sync`] reads them again.
+    pub fn forget_secrets(&mut self) {
+        self.secrets.clear();
+    }
+
+    /// Whether a key lacked a secret at the last [`ScriptHost::sync`], e.g.
+    /// because the keyring was locked: worth trying again later.
+    pub fn secrets_missing(&self) -> bool {
+        self.secrets_missing
+    }
+
+    /// Replaces the names of the secrets in `params` by their values. A secret
+    /// not found leaves its parameter out; returns why.
+    fn resolve_secrets(
+        &mut self,
+        script: &str,
+        params: &mut BTreeMap<String, toml::Value>,
+    ) -> Option<String> {
+        let names: Vec<String> = self
+            .button_type(script)
+            .map(|t| {
+                t.params
+                    .iter()
+                    .filter(|p| p.kind == ParamKind::Secret)
+                    .map(|p| p.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut errors = Vec::new();
+        for param in names {
+            let Some(v) = params.remove(&param) else {
+                continue;
+            };
+            let Some(name) = v.as_str().filter(|s| !s.is_empty()).map(str::to_owned) else {
+                errors.push(format!("« {param} » : nom de secret attendu"));
+                continue;
+            };
+            let value = match self.secrets.get(&name) {
+                Some(v) => Ok(Some(v.clone())),
+                None => self.secret_reader.as_ref().map_or(Ok(None), |r| r(&name)),
+            };
+            match value {
+                Ok(Some(v)) => {
+                    params.insert(param, toml::Value::String(v.clone()));
+                    self.secrets.insert(name, v);
+                }
+                Ok(None) => errors.push(format!("secret « {name} » absent du trousseau")),
+                Err(e) => errors.push(format!("secret « {name} » : {e}")),
+            }
+        }
+        if errors.is_empty() {
+            None
+        } else {
+            self.secrets_missing = true;
+            Some(errors.join(" ; "))
+        }
+    }
+
+    /// The script keys actually on the deck: a hidden layer's keys, or keys
+    /// covered by an upper layer, are not. Hidden keys tick at their
+    /// `every_hidden` pace; keys that come into view tick at once.
+    pub fn set_shown(&mut self, shown: HashSet<(String, Pos)>, now: Instant) {
+        if self.shown.as_ref() == Some(&shown) {
+            return;
+        }
+        for (at, inst) in &mut self.instances {
+            let was = self.shown.as_ref().is_none_or(|s| s.contains(at));
+            if shown.contains(at)
+                && !was
+                && self.modules.get(&inst.script).is_some_and(Module::has_tick)
+            {
+                inst.next_tick = Some(now);
+            }
+        }
+        self.shown = Some(shown);
+    }
+
+    fn is_shown(&self, at: &(String, Pos)) -> bool {
+        self.shown.as_ref().is_none_or(|s| s.contains(at))
     }
 
     /// Brings the scripts and keys in line with `bindings`. `read` gives the source
@@ -230,8 +351,10 @@ impl ScriptHost {
             self.generation += 1;
         }
         *self.shared.visible.borrow_mut() = visible.to_vec();
+        self.secrets_missing = false;
         for (k, b) in wanted {
-            let (effective, missing) = self.complete(&b.script, &b.params);
+            let (mut effective, missing) = self.complete(&b.script, &b.params);
+            let secret_error = self.resolve_secrets(&b.script, &mut effective);
             match self.instances.get_mut(&k) {
                 Some(inst) => {
                     inst.params = b.params.clone();
@@ -246,7 +369,7 @@ impl ScriptHost {
                         inst.effective = effective;
                         inst.next_tick = Some(now);
                     }
-                    if set_missing(inst, missing) {
+                    if set_missing(inst, missing) | set_error(inst, "secrets", secret_error) {
                         self.generation += 1;
                     }
                 }
@@ -266,6 +389,7 @@ impl ScriptHost {
                         next_tick: Some(now),
                     };
                     set_missing(&mut inst, missing);
+                    set_error(&mut inst, "secrets", secret_error);
                     self.call(&mut inst, "init", None);
                     self.instances.insert(k, inst);
                     self.generation += 1;
@@ -363,19 +487,19 @@ impl ScriptHost {
         out
     }
 
-    /// Makes every key tick at the next [`ScriptHost::tick`], e.g. because the
+    /// Makes every shown key tick at the next [`ScriptHost::tick`], e.g. because the
     /// visible layers changed.
     pub fn tick_all_soon(&mut self, now: Instant) {
-        for i in self.instances.values_mut() {
-            if i.next_tick.is_none_or(|t| t > now) {
-                let has_tick = self
-                    .modules
-                    .get(&i.script)
-                    .and_then(|m| m.table.as_ref().ok())
-                    .is_some_and(|t| matches!(t.raw_get::<Value>("tick"), Ok(Value::Function(_))));
-                if has_tick {
-                    i.next_tick = Some(now);
-                }
+        let shown = self.shown.as_ref();
+        for (at, i) in &mut self.instances {
+            // Hidden keys keep their own pace.
+            if shown.is_some_and(|s| !s.contains(at)) {
+                continue;
+            }
+            if i.next_tick.is_none_or(|t| t > now)
+                && self.modules.get(&i.script).is_some_and(Module::has_tick)
+            {
+                i.next_tick = Some(now);
             }
         }
     }
@@ -584,14 +708,16 @@ impl ScriptHost {
         // Scheduling: `tick` draws the key. It runs right after `init`, `press`,
         // `release` and a network answer, then every `every` seconds if the
         // script sets it.
+        // A hidden key ticks every `every_hidden` seconds instead, or not at all
+        // when it is `false`; without it, as when shown.
         let has_tick = matches!(module.raw_get::<Value>("tick"), Ok(Value::Function(_)));
-        let every = inst
-            .key
-            .raw_get::<Option<f64>>("every")
-            .ok()
-            .flatten()
-            .or_else(|| module.raw_get::<Option<f64>>("every").ok().flatten())
-            .map(|s| Duration::from_secs_f64(s.max(MIN_EVERY)));
+        let every = interval(&inst.key, module, "every").flatten();
+        let every = if self.is_shown(&inst.at) {
+            every
+        } else {
+            interval(&inst.key, module, "every_hidden").unwrap_or(every)
+        };
+        let every = every.map(|s| Duration::from_secs_f64(s.max(MIN_EVERY)));
         let now = Instant::now();
         inst.next_tick = match (has_tick, name, every) {
             (false, ..) => None,
@@ -610,13 +736,18 @@ fn set_missing(inst: &mut Instance, missing: Vec<String>) -> bool {
         [one] => Some(format!("paramètre « {one} » manquant")),
         many => Some(format!("paramètres manquants : {}", many.join(", "))),
     };
-    let before = inst.errors.get("params").cloned();
+    set_error(inst, "params", error)
+}
+
+/// Sets or clears the error of `slot`; returns whether it changed.
+fn set_error(inst: &mut Instance, slot: &str, error: Option<String>) -> bool {
+    let before = inst.errors.get(slot).cloned();
     match &error {
         Some(e) => {
-            inst.errors.insert("params".into(), e.clone());
+            inst.errors.insert(slot.to_owned(), e.clone());
         }
         None => {
-            inst.errors.remove("params");
+            inst.errors.remove(slot);
         }
     }
     before != error

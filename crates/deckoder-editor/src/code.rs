@@ -257,6 +257,7 @@ return {{
 
 const HELP: &str = r#"return {
   every = 1,   -- secondes entre deux tick
+  every_hidden = false, -- touche cachée
   init = function(key) end,
   tick = function(key, dt) end,
   press = function(key) end,
@@ -271,6 +272,7 @@ key.text_color  key.text_size
 key.icon_scale  key.bold
 key.text_position  top|center|bottom
 key.every   propre à la touche (nil : stop)
+key.every_hidden  cachée (false : pause)
 key.state   gardé quand le script change
 key.params  params du bouton
 key.pos  key.layer
@@ -609,6 +611,31 @@ fn param_field(
                     params.remove(&spec.name);
                 }
             }
+            ParamKind::Secret => {
+                let mut name = current
+                    .as_ref()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if ui
+                    .add(
+                        TextEdit::singleline(&mut name)
+                            .hint_text("nom du secret, ex. pve")
+                            .desired_width(ui.available_width()),
+                    )
+                    .text_menu()
+                    .on_hover_text(
+                        "Le profil ne garde que ce nom ; la valeur est dans le trousseau \
+                         (KWallet), et plusieurs touches peuvent partager le même secret.",
+                    )
+                    .changed()
+                {
+                    if name.is_empty() && !spec.required() {
+                        params.remove(&spec.name);
+                    } else {
+                        params.insert(spec.name.clone(), toml::Value::String(name));
+                    }
+                }
+            }
             ParamKind::Layer => {
                 let mut v = current
                     .as_ref()
@@ -660,6 +687,13 @@ fn param_field(
             }
         }
     });
+    if spec.kind == ParamKind::Secret {
+        let name = params
+            .get(&spec.name)
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        secret_value(ui, &spec.name, name.trim());
+    }
     if missing {
         ui.horizontal(|ui| {
             ui.add_sized([96.0, 14.0], egui::Label::new(""));
@@ -670,6 +704,107 @@ fn param_field(
             );
         });
     }
+}
+
+/// What the editor knows of a secret field: the value being typed or shown,
+/// never saved anywhere but the keyring, and whether the keyring has the name.
+#[derive(Clone, Default)]
+struct SecretField {
+    value: String,
+    reveal: bool,
+    /// The name looked up, and the answer.
+    status: Option<(String, Result<bool, String>)>,
+}
+
+fn secrets_changed_id() -> egui::Id {
+    egui::Id::unique("deckoder-secrets-changed")
+}
+
+/// Whether a secret was stored since the last call.
+pub fn take_secrets_changed(ctx: &egui::Context) -> bool {
+    ctx.data_mut(|d| d.remove_temp::<bool>(secrets_changed_id()))
+        .unwrap_or(false)
+}
+
+/// The value of the secret `name`: masked, shown on demand, stored in the
+/// keyring by « Enregistrer ».
+fn secret_value(ui: &mut Ui, param: &str, name: &str) {
+    let id = ui.make_persistent_id(("secret", param));
+    let mut f: SecretField = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    if !name.is_empty() && f.status.as_ref().is_none_or(|(n, _)| n != name) {
+        let found = deckoder_platform::secrets::get(name).map(|v| v.is_some());
+        f.status = Some((name.to_owned(), found));
+    }
+    let found = f
+        .status
+        .as_ref()
+        .filter(|(n, _)| n == name)
+        .map(|(_, r)| r.clone());
+    ui.horizontal(|ui| {
+        ui.add_sized([96.0, 18.0], egui::Label::new(""));
+        let hint = match &found {
+            Some(Ok(true)) => "••••••",
+            _ => "valeur",
+        };
+        ui.add(
+            TextEdit::singleline(&mut f.value)
+                .password(!f.reveal)
+                .hint_text(hint)
+                .desired_width(ui.available_width() - 150.0),
+        )
+        .text_menu();
+        let eye = if f.reveal { "Masquer" } else { "Voir" };
+        if ui
+            .small_button(eye)
+            .on_hover_text("Affiche la valeur, celle du trousseau si rien n'est saisi")
+            .clicked()
+        {
+            f.reveal = !f.reveal;
+            // Shows the stored value when nothing is typed.
+            if f.reveal && f.value.is_empty() && matches!(found, Some(Ok(true))) {
+                match deckoder_platform::secrets::get(name) {
+                    Ok(Some(v)) => f.value = v,
+                    Ok(None) => {}
+                    Err(e) => f.status = Some((name.to_owned(), Err(e))),
+                }
+            }
+        }
+        let can_save = !name.is_empty() && !f.value.is_empty();
+        if ui
+            .add_enabled(can_save, egui::Button::new("Enregistrer"))
+            .on_hover_text("Range la valeur dans le trousseau sous ce nom")
+            .clicked()
+        {
+            match deckoder_platform::secrets::set(name, &f.value) {
+                Ok(()) => {
+                    f.value.clear();
+                    f.reveal = false;
+                    f.status = Some((name.to_owned(), Ok(true)));
+                    ui.data_mut(|d| d.insert_temp(secrets_changed_id(), true));
+                }
+                Err(e) => f.status = Some((name.to_owned(), Err(e))),
+            }
+        }
+    });
+    if !name.is_empty() {
+        ui.horizontal(|ui| {
+            ui.add_sized([96.0, 14.0], egui::Label::new(""));
+            let (text, color) = match &found {
+                Some(Ok(true)) => (
+                    "dans le trousseau".to_owned(),
+                    Color32::from_rgb(90, 190, 110),
+                ),
+                Some(Ok(false)) => (
+                    "absent du trousseau : saisis la valeur et enregistre".to_owned(),
+                    Color32::from_rgb(240, 160, 60),
+                ),
+                Some(Err(e)) => (e.clone(), Color32::from_rgb(240, 90, 90)),
+                None => (String::new(), Color32::GRAY),
+            };
+            ui.label(RichText::new(text).small().color(color));
+        });
+    }
+    ui.data_mut(|d| d.insert_temp(id, f));
 }
 
 fn value_text(v: &toml::Value) -> String {

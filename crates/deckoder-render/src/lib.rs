@@ -22,6 +22,14 @@ const DEFAULT_TEXT_SIZE: f32 = 0.2;
 const PADDING: f32 = 0.06;
 const LINE_HEIGHT: f32 = 1.15;
 const ICON_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
+/// SVG icons written by scripts kept parsed; past this, the cache starts over.
+const MAX_INLINE_ICONS: usize = 64;
+
+/// Whether an icon is SVG markup rather than a name or a path.
+pub fn is_inline_svg(icon: &str) -> bool {
+    let t = icon.trim_start();
+    t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg"))
+}
 
 /// A rendered key and what went wrong while drawing it.
 pub struct Rendered {
@@ -40,6 +48,8 @@ pub struct Renderer {
     fonts: usvg::FontdbResolver,
     /// Loaded icons by resolved path; `None` for files that failed to load.
     icons: HashMap<PathBuf, Option<Rc<Icon>>>,
+    /// SVG icons given as markup, by hash of the markup.
+    inline: HashMap<u64, Option<Rc<Icon>>>,
     /// Colour correction for the deck's screen, when rendering for it.
     lut: Option<color::Lut>,
     cleartype: Option<color::ClearType>,
@@ -57,6 +67,7 @@ impl Renderer {
             icon_theme,
             fonts: usvg::FontdbResolver::system(),
             icons: HashMap::new(),
+            inline: HashMap::new(),
             lut: None,
             cleartype: None,
         }
@@ -103,6 +114,7 @@ impl Renderer {
     /// Forgets loaded icons, so that edited files are read again.
     pub fn clear_cache(&mut self) {
         self.icons.clear();
+        self.inline.clear();
     }
 
     /// Draws a key `size` pixels wide. Relative icon paths start at `base_dir`.
@@ -181,6 +193,9 @@ impl Renderer {
     }
 
     fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Icon>, String> {
+        if is_inline_svg(name) {
+            return self.inline_icon(name);
+        }
         let path = self
             .resolve_icon(name, base_dir)
             .ok_or_else(|| format!("icône introuvable : « {name} »"))?;
@@ -198,6 +213,29 @@ impl Renderer {
         entry
             .clone()
             .ok_or_else(|| format!("icône illisible : {}", path.display()))
+    }
+
+    /// An icon given as SVG markup, e.g. drawn by a script.
+    fn inline_icon(&mut self, svg: &str) -> Result<Rc<Icon>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        svg.hash(&mut h);
+        let key = h.finish();
+        if self.inline.len() >= MAX_INLINE_ICONS && !self.inline.contains_key(&key) {
+            self.inline.clear();
+        }
+        let fonts = &self.fonts;
+        let entry =
+            self.inline
+                .entry(key)
+                .or_insert_with(|| match svg_tree(svg.as_bytes(), None, fonts) {
+                    Ok(tree) => Some(Rc::new(Icon::Svg(Box::new(tree)))),
+                    Err(e) => {
+                        tracing::warn!("icône SVG : {e}");
+                        None
+                    }
+                });
+        entry.clone().ok_or_else(|| "icône SVG illisible".into())
     }
 
     /// A file path if `name` looks like one, otherwise an icon of the theme.
@@ -306,6 +344,24 @@ impl Renderer {
     }
 }
 
+/// Parses an SVG; its text uses the system fonts, its images are read from
+/// `resources_dir`.
+fn svg_tree(
+    data: &[u8],
+    resources_dir: Option<&Path>,
+    fonts: &usvg::FontdbResolver,
+) -> Result<usvg::Tree, String> {
+    let opt = usvg::Options {
+        resources_dir: resources_dir.map(Path::to_path_buf),
+        ..Default::default()
+    };
+    let resolvers = usvg::Resolvers {
+        font: fonts,
+        ..Default::default()
+    };
+    usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())
+}
+
 /// Loads an SVG or raster icon; SVG text uses the system fonts.
 fn load_icon(path: &Path, fonts: &usvg::FontdbResolver) -> Result<Icon, String> {
     let ext = path
@@ -315,15 +371,7 @@ fn load_icon(path: &Path, fonts: &usvg::FontdbResolver) -> Result<Icon, String> 
         .to_ascii_lowercase();
     let data = std::fs::read(path).map_err(|e| e.to_string())?;
     if ext == "svg" || ext == "svgz" {
-        let opt = usvg::Options {
-            resources_dir: path.parent().map(Path::to_path_buf),
-            ..Default::default()
-        };
-        let resolvers = usvg::Resolvers {
-            font: fonts,
-            ..Default::default()
-        };
-        let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(|e| e.to_string())?;
+        let tree = svg_tree(&data, path.parent(), fonts)?;
         return Ok(Icon::Svg(Box::new(tree)));
     }
     let img = image::load_from_memory(&data)
@@ -511,6 +559,37 @@ mod tests {
             [0, 0, 0, 255],
             "outside the half-size icon"
         );
+    }
+
+    /// A script can draw its key: the icon is SVG markup, here filling the key.
+    #[test]
+    fn svg_markup_is_an_icon() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="50" height="100" fill="#0000ff"/></svg>"##;
+        let a = Appearance {
+            icon: Some(svg.into()),
+            icon_scale: Some(1.0),
+            ..Default::default()
+        };
+        let mut r = renderer();
+        let out = r.render(&a, Path::new("."), 96);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(out.image.get_pixel(10, 48).0, [0, 0, 255, 255]);
+        assert_eq!(out.image.get_pixel(80, 48).0, [0, 0, 0, 255]);
+        // Broken markup is reported like a missing icon.
+        let bad = Appearance {
+            icon: Some("<svg".into()),
+            ..Default::default()
+        };
+        assert!(!r.render(&bad, Path::new("."), 96).warnings.is_empty());
+        // The cache of markup stays bounded.
+        for i in 0..MAX_INLINE_ICONS * 2 {
+            let a = Appearance {
+                icon: Some(svg.replace("50", &i.to_string())),
+                ..Default::default()
+            };
+            r.render(&a, Path::new("."), 8);
+        }
+        assert!(r.inline.len() <= MAX_INLINE_ICONS);
     }
 
     #[test]

@@ -774,6 +774,7 @@ dependencies = [
  "deckoder-render",
  "deckoder-script",
  "image",
+ "toml",
  "tracing",
 ]
 
@@ -805,6 +806,7 @@ version = "0.1.0"
 dependencies = [
  "deckoder-model",
  "evdev",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
@@ -829,6 +831,7 @@ name = "deckoder-script"
 version = "0.1.0"
 dependencies = [
  "deckoder-model",
+ "image",
  "mlua",
  "rustls",
  "serde_json",

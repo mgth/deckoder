@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
-use deckoder_engine::{Engine, Grid};
+use deckoder_engine::{Engine, Grid, favicon};
 use deckoder_ipc::{Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
@@ -280,6 +280,9 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
     let platform = Arc::new(SystemPlatform::new(kwin, layout));
     let mut engine = Engine::new(profile, Grid::XL, Box::new(platform.clone()));
+    if let Some(dir) = favicon::cache_dir() {
+        engine.enable_favicons(dir);
+    }
     engine.set_device_colors(true);
 
     let (fs_tx, fs_rx) = channel();
@@ -360,6 +363,8 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 Request::Press { pos } => engine.press(pos),
                 Request::Release { pos } => engine.release(pos),
                 Request::Layer { op, layer } => engine.layer_op(op, &layer),
+                Request::RefreshFavicon { url } => engine.refresh_favicon(&url),
+                Request::SecretsChanged => engine.forget_secrets(),
             },
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("le thread du Stream Deck s'est arrêté"),

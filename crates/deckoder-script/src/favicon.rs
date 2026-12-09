@@ -1,0 +1,672 @@
+//! Icons of web sites, for keys that open a page and have no icon of their own.
+//!
+//! The icon of a site is looked for in its page (`<link rel="icon">`,
+//! `apple-touch-icon`), then at `/favicon.ico`. It is kept in a cache folder,
+//! one file per site, SVG as it came and other images converted to PNG, and
+//! downloaded again only when asked.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use deckoder_model::is_web_url;
+use ureq::ResponseExt;
+use ureq::http::Uri;
+
+use crate::net::{MAX_BODY, agent};
+
+/// Time allowed for each download.
+const TIMEOUT: Duration = Duration::from_secs(10);
+/// Icons tried, best first, before giving up.
+const MAX_CANDIDATES: usize = 5;
+
+/// `$XDG_CACHE_HOME/deckoder/favicons`, or `~/.cache/deckoder/favicons`.
+pub fn cache_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("deckoder").join("favicons"))
+}
+
+/// The site of a web address, as a file name: `www.example.org`, `localhost_8080`.
+pub fn site(url: &str) -> Option<String> {
+    if !is_web_url(url) {
+        return None;
+    }
+    let uri: Uri = url.trim().parse().ok()?;
+    let host = uri.host()?.to_ascii_lowercase();
+    let mut name: String = host
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if name.is_empty() {
+        return None;
+    }
+    if name.starts_with('.') {
+        name.insert(0, '_');
+    }
+    if let Some(port) = uri.port_u16() {
+        name = format!("{name}_{port}");
+    }
+    Some(name)
+}
+
+/// Where a site's icon is, once downloaded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FaviconStatus {
+    /// Not a web page, or icons are not looked for.
+    None,
+    Fetching,
+    Ready(PathBuf),
+    /// The last download failed; an older icon may still be used.
+    Failed(String),
+}
+
+/// The icons of the sites keys open, downloaded in the background.
+pub struct Favicons {
+    dir: Option<PathBuf>,
+    sites: RefCell<HashMap<String, FaviconStatus>>,
+    tx: Sender<(String, Result<PathBuf, String>)>,
+    rx: Receiver<(String, Result<PathBuf, String>)>,
+    requested: RefCell<Vec<String>>,
+}
+
+impl Default for Favicons {
+    /// Looks for no icon.
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl Favicons {
+    /// Icons kept in `dir`; `None` looks for no icon.
+    pub fn new(dir: Option<PathBuf>) -> Self {
+        let (tx, rx) = channel();
+        Self {
+            dir,
+            sites: RefCell::default(),
+            tx,
+            rx,
+            requested: RefCell::default(),
+        }
+    }
+
+    /// State of the icon of `url`'s site; starts downloading it the first time
+    /// it is not in the cache.
+    pub fn status(&self, url: &str) -> FaviconStatus {
+        let (Some(dir), Some(site)) = (&self.dir, site(url)) else {
+            return FaviconStatus::None;
+        };
+        let mut sites = self.sites.borrow_mut();
+        if let Some(s) = sites.get(&site) {
+            return s.clone();
+        }
+        let s = match cached(dir, &site) {
+            Some(p) => FaviconStatus::Ready(p),
+            None => {
+                self.spawn(dir, &site, url);
+                FaviconStatus::Fetching
+            }
+        };
+        sites.insert(site, s.clone());
+        s
+    }
+
+    /// The icon file of `url`'s site, if there is one yet.
+    pub fn icon(&self, url: &str) -> Option<PathBuf> {
+        match self.status(url) {
+            FaviconStatus::Ready(p) => Some(p),
+            FaviconStatus::None => None,
+            // The previous icon, while a new one is downloaded or if that failed.
+            _ => cached(self.dir.as_ref()?, &site(url)?),
+        }
+    }
+
+    /// Downloads the icon of `url`'s site again.
+    pub fn refresh(&self, url: &str) {
+        let (Some(dir), Some(site)) = (&self.dir, site(url)) else {
+            return;
+        };
+        let mut sites = self.sites.borrow_mut();
+        if sites.get(&site) == Some(&FaviconStatus::Fetching) {
+            return;
+        }
+        self.spawn(dir, &site, url);
+        sites.insert(site, FaviconStatus::Fetching);
+        self.requested.borrow_mut().push(url.to_owned());
+    }
+
+    /// The addresses [`Favicons::refresh`] was called for since the last call.
+    pub fn take_requested(&self) -> Vec<String> {
+        std::mem::take(&mut self.requested.borrow_mut())
+    }
+
+    /// Takes the finished downloads; true if an icon changed.
+    pub fn poll(&self) -> bool {
+        let mut any = false;
+        while let Ok((site, result)) = self.rx.try_recv() {
+            let status = match result {
+                Ok(p) => {
+                    tracing::info!("icône du site {site} : {}", p.display());
+                    FaviconStatus::Ready(p)
+                }
+                Err(e) => {
+                    tracing::warn!("icône du site {site} : {e}");
+                    FaviconStatus::Failed(e)
+                }
+            };
+            self.sites.borrow_mut().insert(site, status);
+            any = true;
+        }
+        any
+    }
+
+    /// Whether downloads are under way.
+    pub fn busy(&self) -> bool {
+        self.sites
+            .borrow()
+            .values()
+            .any(|s| *s == FaviconStatus::Fetching)
+    }
+
+    fn spawn(&self, dir: &Path, site: &str, url: &str) {
+        let (tx, dir, site, url) = (
+            self.tx.clone(),
+            dir.to_owned(),
+            site.to_owned(),
+            url.trim().to_owned(),
+        );
+        std::thread::spawn(move || {
+            let r = fetch(&url, &dir, &site);
+            let _ = tx.send((site, r));
+        });
+    }
+}
+
+/// The icon file of `site` in `dir`.
+fn cached(dir: &Path, site: &str) -> Option<PathBuf> {
+    ["svg", "png"]
+        .map(|ext| dir.join(format!("{site}.{ext}")))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Downloads the icon of `url`'s site into `dir`.
+pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
+    let start: Uri = url.parse().map_err(|e| format!("adresse invalide : {e}"))?;
+    let mut candidates = Vec::new();
+    let mut page_error = None;
+    let base = match get(url, "text/html,application/xhtml+xml") {
+        Ok((uri, body)) => {
+            let html = String::from_utf8_lossy(&body);
+            candidates.extend(
+                icon_links(&html)
+                    .into_iter()
+                    .filter_map(|href| join(&uri, &href)),
+            );
+            uri
+        }
+        Err(e) => {
+            page_error = Some(e);
+            start
+        }
+    };
+    if let Some(ico) = join(&base, "/favicon.ico") {
+        candidates.push(ico);
+    }
+    let mut seen = Vec::new();
+    candidates.retain(|c| {
+        let new = !seen.contains(c);
+        seen.push(c.clone());
+        new
+    });
+    let mut last = page_error.map(|e| format!("page : {e}"));
+    for c in candidates.into_iter().take(MAX_CANDIDATES) {
+        match get(&c, "image/svg+xml,image/png,image/*;q=0.8")
+            .and_then(|(_, b)| store(dir, site, &b))
+        {
+            Ok(p) => return Ok(p),
+            Err(e) => last = Some(format!("{c} : {e}")),
+        }
+    }
+    Err(last.unwrap_or_else(|| "aucune icône".into()))
+}
+
+/// GET `url`: the address reached after redirects, and the body.
+fn get(url: &str, accept: &str) -> Result<(Uri, Vec<u8>), String> {
+    let req = ureq::http::Request::builder()
+        .uri(url)
+        .header("Accept", accept)
+        .body(())
+        .map_err(|e| e.to_string())?;
+    let agent = agent();
+    let req = agent
+        .configure_request(req)
+        .timeout_global(Some(TIMEOUT))
+        .build();
+    let mut resp = agent.run(req).map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status().as_u16()));
+    }
+    let uri = resp.get_uri().clone();
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_BODY)
+        .read_to_vec()
+        .map_err(|e| e.to_string())?;
+    Ok((uri, body))
+}
+
+/// Writes an icon as `site.svg`, or `site.png` for any other image, replacing
+/// the previous one.
+fn store(dir: &Path, site: &str, data: &[u8]) -> Result<PathBuf, String> {
+    let (ext, bytes) = if looks_like_svg(data) {
+        ("svg", data.to_vec())
+    } else {
+        let img = image::load_from_memory(data).map_err(|e| format!("image illisible : {e}"))?;
+        let mut png = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        ("png", png)
+    };
+    std::fs::create_dir_all(dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    let path = dir.join(format!("{site}.{ext}"));
+    let tmp = dir.join(format!(".{site}.{ext}.part"));
+    std::fs::write(&tmp, &bytes)
+        .and_then(|()| std::fs::rename(&tmp, &path))
+        .map_err(|e| format!("{} : {e}", path.display()))?;
+    let other = dir.join(format!(
+        "{site}.{}",
+        if ext == "svg" { "png" } else { "svg" }
+    ));
+    let _ = std::fs::remove_file(other);
+    Ok(path)
+}
+
+fn looks_like_svg(data: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&data[..data.len().min(1024)]).to_ascii_lowercase();
+    let head = head.trim_start_matches('\u{feff}').trim_start();
+    (head.starts_with("<svg") || head.starts_with("<?xml") || head.starts_with("<!--"))
+        && head.contains("<svg")
+}
+
+/// Icon addresses declared by a page, best first: SVG, then the largest.
+fn icon_links(html: &str) -> Vec<String> {
+    // ASCII lowercasing keeps byte offsets, so positions match `html`.
+    let lower = html.to_ascii_lowercase();
+    let mut found: Vec<(u32, String)> = Vec::new();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find("<link") {
+        let start = from + i + "<link".len();
+        let Some(len) = lower[start..].find('>') else {
+            break;
+        };
+        let end = start + len;
+        from = end;
+        let attrs = attributes(&html[start..end]);
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let rel = get("rel").unwrap_or_default().to_ascii_lowercase();
+        let rels: Vec<&str> = rel.split_whitespace().collect();
+        let apple = rels
+            .iter()
+            .any(|r| matches!(*r, "apple-touch-icon" | "apple-touch-icon-precomposed"));
+        if !apple && !rels.contains(&"icon") {
+            continue;
+        }
+        let Some(href) = get("href").map(str::trim).filter(|h| !h.is_empty()) else {
+            continue;
+        };
+        if href.to_ascii_lowercase().starts_with("data:") {
+            continue;
+        }
+        let path = href.split(['?', '#']).next().unwrap_or_default();
+        let svg = get("type").is_some_and(|t| t.eq_ignore_ascii_case("image/svg+xml"))
+            || path.to_ascii_lowercase().ends_with(".svg");
+        let size = get("sizes")
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|s| {
+                if s.eq_ignore_ascii_case("any") {
+                    return Some(1000);
+                }
+                s.split(['x', 'X']).next()?.parse::<u32>().ok()
+            })
+            .max()
+            .unwrap_or(if apple { 180 } else { 32 });
+        let score = if svg { u32::MAX } else { size };
+        found.push((score, href.to_owned()));
+    }
+    // Stable: equal scores keep the page's order.
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, h)| h).collect()
+}
+
+/// Attributes of a tag, names in lowercase, `&amp;` decoded in values.
+fn attributes(tag: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut rest = tag;
+    loop {
+        rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '/');
+        if rest.is_empty() {
+            break;
+        }
+        let name_len = rest
+            .find(|c: char| c.is_whitespace() || c == '=' || c == '/')
+            .unwrap_or(rest.len());
+        let name = rest[..name_len].to_ascii_lowercase();
+        rest = rest[name_len..].trim_start();
+        let mut value = String::new();
+        if let Some(r) = rest.strip_prefix('=') {
+            let r = r.trim_start();
+            let (v, after) = match r.chars().next() {
+                Some(q @ ('"' | '\'')) => match r[1..].find(q) {
+                    Some(e) => (&r[1..1 + e], &r[2 + e..]),
+                    None => (&r[1..], ""),
+                },
+                _ => {
+                    let e = r.find(char::is_whitespace).unwrap_or(r.len());
+                    (&r[..e], &r[e..])
+                }
+            };
+            value = v.replace("&amp;", "&");
+            rest = after;
+        }
+        if name.is_empty() {
+            // A stray character: skip it.
+            let mut chars = rest.chars();
+            chars.next();
+            rest = chars.as_str();
+            continue;
+        }
+        out.push((name, value));
+    }
+    out
+}
+
+/// `href` made absolute against the page at `base`; only web addresses.
+fn join(base: &Uri, href: &str) -> Option<String> {
+    let href = href.trim();
+    if is_web_url(href) {
+        return Some(href.to_owned());
+    }
+    let scheme = base.scheme_str()?;
+    if let Some(rest) = href.strip_prefix("//") {
+        let url = format!("{scheme}://{rest}");
+        return is_web_url(&url).then_some(url);
+    }
+    if href
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|first| first.contains(':'))
+    {
+        // Another scheme: `javascript:`, `data:`…
+        return None;
+    }
+    let authority = base.authority()?;
+    let (path, query) = match href.find(['?', '#']) {
+        Some(i) => (&href[..i], &href[i..]),
+        None => (href, ""),
+    };
+    let full = if path.starts_with('/') {
+        path.to_owned()
+    } else {
+        let page = base.path();
+        let dir = &page[..page.rfind('/').map_or(0, |i| i + 1)];
+        let dir = if dir.is_empty() { "/" } else { dir };
+        format!("{dir}{path}")
+    };
+    // Resolve `.` and `..`.
+    let mut segs: Vec<&str> = Vec::new();
+    let parts: Vec<&str> = full.split('/').collect();
+    for (i, s) in parts.iter().enumerate() {
+        match *s {
+            "." => {}
+            ".." => {
+                segs.pop();
+            }
+            "" if i > 0 && i + 1 < parts.len() => {}
+            s => segs.push(s),
+        }
+    }
+    let mut path = segs.join("/");
+    if !path.starts_with('/') {
+        path.insert(0, '/');
+    }
+    if matches!(parts.last(), Some(&".") | Some(&"..")) {
+        path.push('/');
+    }
+    Some(format!("{scheme}://{authority}{path}{query}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn sites_are_safe_file_names() {
+        assert_eq!(
+            site("https://www.YouTube.com/watch?v=1").as_deref(),
+            Some("www.youtube.com")
+        );
+        assert_eq!(
+            site("http://localhost:8080/").as_deref(),
+            Some("localhost_8080")
+        );
+        let v6 = site("http://[::1]:8080/").unwrap();
+        assert!(!v6.contains([':', '/']) && v6.ends_with("_8080"), "{v6}");
+        assert_eq!(site("~/plan.pdf"), None);
+        assert_eq!(site("ftp://example.org"), None);
+    }
+
+    #[test]
+    fn page_links_are_ranked() {
+        let html = r#"<html><head>
+            <LINK rel="icon" href="/small.png" sizes="16x16">
+            <link rel=stylesheet href=/s.css>
+            <link href="/apple.png" rel="apple-touch-icon">
+            <link rel='shortcut icon' href='/big.png?v=1&amp;x=2' sizes="192x192 32x32"/>
+            <link rel="icon" href="data:image/png;base64,AAAA">
+            <link rel="mask-icon" href="/mask.svg">
+            <link rel="icon" type="image/svg+xml" href="logo">
+        </head>"#;
+        assert_eq!(
+            icon_links(html),
+            ["logo", "/big.png?v=1&x=2", "/apple.png", "/small.png"]
+        );
+        assert!(icon_links("<link rel=icon").is_empty());
+    }
+
+    #[test]
+    fn relative_addresses_follow_the_page() {
+        let base: Uri = "https://ex.org/a/b/page.html?q=1".parse().unwrap();
+        let j = |h: &str| join(&base, h);
+        assert_eq!(j("/i.png").as_deref(), Some("https://ex.org/i.png"));
+        assert_eq!(j("i.png").as_deref(), Some("https://ex.org/a/b/i.png"));
+        assert_eq!(
+            j("../i.png?v=2").as_deref(),
+            Some("https://ex.org/a/i.png?v=2")
+        );
+        assert_eq!(
+            j("./x/../i.png").as_deref(),
+            Some("https://ex.org/a/b/i.png")
+        );
+        assert_eq!(
+            j("//cdn.ex.org/i.png").as_deref(),
+            Some("https://cdn.ex.org/i.png")
+        );
+        assert_eq!(
+            j("http://other.org/i.png").as_deref(),
+            Some("http://other.org/i.png")
+        );
+        assert_eq!(j("javascript:alert(1)"), None);
+        let root: Uri = "http://ex.org".parse().unwrap();
+        assert_eq!(join(&root, "i.ico").as_deref(), Some("http://ex.org/i.ico"));
+    }
+
+    fn png(size: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(size, size, image::Rgba([200, 30, 30, 255]));
+        let mut out = Vec::new();
+        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    /// Serves `routes` (path → body) to `n` requests; other paths get 404.
+    fn serve(routes: Vec<(&'static str, Vec<u8>)>, n: usize) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut s, _)) = listener.accept() else {
+                    return;
+                };
+                let mut reader = BufReader::new(s.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_owned();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap() == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b);
+                let head = match body {
+                    Some(b) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        b.len()
+                    ),
+                    None => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .into()
+                    }
+                };
+                s.write_all(head.as_bytes()).unwrap();
+                if let Some(b) = body {
+                    s.write_all(b).unwrap();
+                }
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn the_page_icon_is_downloaded_and_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let page = br#"<link rel="icon" href="/missing.png" sizes="512x512">
+            <link rel="apple-touch-icon" href="img/touch.png">"#
+            .to_vec();
+        // The page, the missing icon, then the next one.
+        let port = serve(vec![("/site/", page), ("/site/img/touch.png", png(48))], 3);
+        let url = format!("http://127.0.0.1:{port}/site/");
+        let path = fetch(&url, dir.path(), "local").unwrap();
+        assert_eq!(path, dir.path().join("local.png"));
+        let img = image::open(&path).unwrap();
+        assert_eq!((img.width(), img.height()), (48, 48));
+        assert_eq!(cached(dir.path(), "local"), Some(path));
+    }
+
+    #[test]
+    fn without_links_the_site_favicon_is_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let svg = b"<?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"/>".to_vec();
+        let port = serve(
+            vec![("/", b"<p>rien</p>".to_vec()), ("/favicon.ico", svg)],
+            2,
+        );
+        let path = fetch(&format!("http://127.0.0.1:{port}/"), dir.path(), "s").unwrap();
+        assert_eq!(path, dir.path().join("s.svg"));
+        // A PNG later replaces the SVG.
+        store(dir.path(), "s", &png(8)).unwrap();
+        assert_eq!(cached(dir.path(), "s"), Some(dir.path().join("s.png")));
+        assert!(!dir.path().join("s.svg").exists());
+    }
+
+    #[test]
+    fn a_site_without_icon_fails_and_keeps_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = serve(vec![("/", b"<p>rien</p>".to_vec())], 2);
+        let e = fetch(&format!("http://127.0.0.1:{port}/"), dir.path(), "s").unwrap_err();
+        assert!(e.contains("404"), "{e}");
+        assert_eq!(cached(dir.path(), "s"), None);
+    }
+
+    #[test]
+    fn downloads_run_in_the_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let port = serve(vec![("/", b"".to_vec()), ("/favicon.ico", png(16))], 4);
+        let url = format!("http://127.0.0.1:{port}/");
+        let f = Favicons::new(Some(dir.path().to_owned()));
+        assert_eq!(f.status(&url), FaviconStatus::Fetching);
+        assert!(f.busy());
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !f.poll() {
+            assert!(std::time::Instant::now() < deadline, "pas de réponse");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let site = format!("127.0.0.1_{port}");
+        let icon = dir.path().join(format!("{site}.png"));
+        assert_eq!(f.status(&url), FaviconStatus::Ready(icon.clone()));
+        assert_eq!(f.icon(&url), Some(icon.clone()));
+        // A refresh keeps showing the old icon meanwhile, and is reported once.
+        f.refresh(&url);
+        assert_eq!(f.status(&url), FaviconStatus::Fetching);
+        assert_eq!(f.icon(&url), Some(icon));
+        assert_eq!(f.take_requested(), std::slice::from_ref(&url));
+        assert!(f.take_requested().is_empty());
+        // Not a web page, or no cache: nothing.
+        assert_eq!(f.status("~/plan.pdf"), FaviconStatus::None);
+        assert_eq!(Favicons::default().status(&url), FaviconStatus::None);
+    }
+}
+
+#[cfg(test)]
+mod live {
+    /// Needs the network: `cargo test -p deckoder-script favicon -- --ignored --nocapture`.
+    /// `FAVICON_SITES` lists the pages to try, separated by spaces.
+    #[test]
+    #[ignore]
+    fn real_sites_have_icons() {
+        let dir = tempfile::tempdir().unwrap();
+        let sites =
+            std::env::var("FAVICON_SITES").unwrap_or_else(|_| "https://www.rust-lang.org/".into());
+        for url in sites.split_whitespace() {
+            let site = super::site(url).unwrap();
+            match super::fetch(url, dir.path(), &site) {
+                Ok(p) => {
+                    let len = std::fs::metadata(&p).unwrap().len();
+                    let dims = image::image_dimensions(&p)
+                        .map(|(w, h)| format!("{w}×{h}"))
+                        .unwrap_or_else(|_| "svg".into());
+                    println!(
+                        "{url} → {} ({dims}, {len} o)",
+                        p.file_name().unwrap().display()
+                    );
+                }
+                Err(e) => println!("{url} → échec : {e}"),
+            }
+        }
+    }
+}
