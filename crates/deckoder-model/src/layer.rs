@@ -1,0 +1,122 @@
+//! Layers and buttons.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Action, Appearance, Color, Pos, Zone};
+
+/// A key definition inside a layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Button {
+    #[serde(flatten)]
+    pub appearance: Appearance,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<Action>,
+    /// Style applied on top of `appearance` while a given layer is visible, e.g. to
+    /// highlight the menu entry of the layer currently shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active: Option<ActiveStyle>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ActiveStyle {
+    /// Name of the layer whose visibility activates this style.
+    pub when: String,
+    #[serde(flatten)]
+    pub style: Appearance,
+}
+
+/// One layer: a sparse grid of buttons plus zones it covers even where it has no
+/// button. A layer hides the layers below it only where it has a button or a fill
+/// zone; elsewhere it is transparent.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Layer {
+    /// Name of the layer: the stem of its file name. Not stored in the file.
+    #[serde(skip)]
+    pub name: String,
+    /// Zones this layer covers (Automation's `Fill`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fill: Vec<Zone>,
+    /// Colour of the covered keys that have no button.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background: Option<Color>,
+    #[serde(default)]
+    pub buttons: BTreeMap<Pos, Button>,
+}
+
+impl Layer {
+    /// Whether this layer hides what is below it at `pos`.
+    pub fn covers(&self, pos: Pos) -> bool {
+        self.buttons.contains_key(&pos) || self.fill.iter().any(|z| z.contains(pos))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{LayerOp, TextPosition};
+
+    #[test]
+    fn parses_a_layer_file() {
+        let src = r##"
+            fill = ["2,1-2,8"]
+            background = "#101010"
+
+            [buttons."2,1"]
+            icon = "code"
+            text = "LBM"
+            text_position = "bottom"
+            action = { type = "launch", program = "code", args = ["~/dev/lbm"] }
+
+            [buttons."4,2"]
+            icon = "icons/dev.svg"
+            icon_scale = 0.5
+            action = { type = "layer", op = "show", layer = "Dev" }
+            active = { when = "Dev", icon_scale = 0.8 }
+        "##;
+        let layer: Layer = toml::from_str(src).unwrap();
+        assert!(layer.covers(Pos::new(1, 7)));
+        assert!(layer.covers(Pos::new(3, 1)));
+        assert!(!layer.covers(Pos::new(0, 0)));
+
+        let lbm = &layer.buttons[&Pos::new(1, 0)];
+        assert_eq!(lbm.appearance.text_position, Some(TextPosition::Bottom));
+        assert!(matches!(lbm.action, Some(Action::Launch { .. })));
+
+        let dev = &layer.buttons[&Pos::new(3, 1)];
+        assert_eq!(dev.appearance.icon_scale, Some(0.5));
+        let active = dev.active.as_ref().unwrap();
+        assert_eq!(active.when, "Dev");
+        assert_eq!(active.style.icon_scale, Some(0.8));
+        assert_eq!(
+            dev.action,
+            Some(Action::Layer {
+                op: LayerOp::Show,
+                layer: "Dev".into()
+            })
+        );
+    }
+
+    #[test]
+    fn roundtrips_through_toml() {
+        let mut layer = Layer::default();
+        layer.fill.push("1,1-3,8".parse().unwrap());
+        layer.buttons.insert(
+            Pos::new(0, 1),
+            Button {
+                appearance: Appearance {
+                    icon: Some("firefox".into()),
+                    ..Default::default()
+                },
+                action: Some(Action::Open {
+                    target: "https://example.org".into(),
+                }),
+                active: None,
+            },
+        );
+        let text = toml::to_string(&layer).unwrap();
+        let back: Layer = toml::from_str(&text).unwrap();
+        assert_eq!(back, layer);
+    }
+}

@@ -1,0 +1,39 @@
+# Lignes 1 à 3 : lanceurs de tous les jours.
+fill = ["1,1-3,8"]
+
+[buttons."1,2"]
+action = { type = "launch", program = "bitwarden", mode = "single" }
+
+[buttons."1,3"]
+action = { type = "launch", program = "dolphin", mode = "single" }
+
+[buttons."1,4"]
+action = { type = "launch", program = "firefox", mode = "toggle" }
+
+[buttons."1,6"]
+icon = "weather-few-clouds"
+text = "Météo"
+action = { type = "open", target = "https://meteofrance.com/previsions-meteo-france/neuville/63160" }
+
+[buttons."3,2"]
+icon = "internet-web-browser"
+text = "WhatsApp"
+action = { type = "open", target = "https://web.whatsapp.com" }
+
+[buttons."3,4"]
+action = { type = "launch", program = "vlc", mode = "single" }
+
+[buttons."3,5"]
+action = { type = "launch", program = "kate", mode = "single" }
+
+[buttons."3,6"]
+icon = "utilities-terminal"
+action = { type = "launch", program = "konsole" }
+
+[buttons."3,7"]
+icon = "libreoffice-writer"
+action = { type = "launch", program = "libreoffice", args = ["--writer"] }
+
+[buttons."3,8"]
+icon = "libreoffice-calc"
+action = { type = "launch", program = "libreoffice", args = ["--calc"] }

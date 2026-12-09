@@ -1,0 +1,121 @@
+//! What a key does when pressed.
+
+use serde::{Deserialize, Serialize};
+
+/// A built-in action. Written in TOML as an inline table with a `type` field:
+///
+/// ```toml
+/// action = { type = "launch", program = "firefox", mode = "single" }
+/// action = { type = "open", target = "https://example.org" }
+/// action = { type = "layer", op = "show", layer = "Dev" }
+/// action = { type = "unstack_to", layer = "Menu" }
+/// ```
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    /// Start a program.
+    Launch {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        mode: LaunchMode,
+        #[serde(default)]
+        working_dir: Option<String>,
+    },
+    /// Open a URL or a file with the desktop's default application.
+    Open { target: String },
+    /// Change the visibility of a layer.
+    Layer { op: LayerOp, layer: String },
+    /// Hide every layer above `layer` (and `layer` itself if `included`).
+    UnstackTo {
+        layer: String,
+        #[serde(default)]
+        included: bool,
+    },
+    /// Run several actions in order.
+    Sequence { actions: Vec<Action> },
+}
+
+impl Action {
+    /// Names of the layers this action refers to, for validation.
+    pub fn layer_refs(&self) -> Vec<&str> {
+        match self {
+            Action::Layer { layer, .. } | Action::UnstackTo { layer, .. } => vec![layer.as_str()],
+            Action::Sequence { actions } => actions.iter().flat_map(Action::layer_refs).collect(),
+            Action::Launch { .. } | Action::Open { .. } => vec![],
+        }
+    }
+}
+
+/// What to do when the program is already running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchMode {
+    /// Always start a new instance.
+    #[default]
+    Multiple,
+    /// Start it only if it is not running; otherwise bring it to the front.
+    Single,
+    /// Like `single`, but minimise it when it is already in front.
+    Toggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerOp {
+    /// Bring the layer to the top of the stack and make it visible. The other
+    /// layers of its exclusive groups are hidden.
+    Show,
+    Hide,
+    /// Hide it if visible, show it otherwise.
+    Toggle,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Deserialize)]
+    struct W {
+        action: Action,
+    }
+
+    fn parse(s: &str) -> Result<Action, toml::de::Error> {
+        toml::from_str::<W>(s).map(|w| w.action)
+    }
+
+    #[test]
+    fn parses_each_kind() {
+        assert_eq!(
+            parse(r#"action = { type = "launch", program = "kate", mode = "single" }"#).unwrap(),
+            Action::Launch {
+                program: "kate".into(),
+                args: vec![],
+                mode: LaunchMode::Single,
+                working_dir: None
+            }
+        );
+        assert_eq!(
+            parse(r#"action = { type = "layer", op = "toggle", layer = "Dev" }"#).unwrap(),
+            Action::Layer {
+                op: LayerOp::Toggle,
+                layer: "Dev".into()
+            }
+        );
+        let seq = parse(
+            r#"action = { type = "sequence", actions = [
+                { type = "unstack_to", layer = "Menu" },
+                { type = "open", target = "https://example.org" },
+            ] }"#,
+        )
+        .unwrap();
+        assert_eq!(seq.layer_refs(), vec!["Menu"]);
+    }
+
+    #[test]
+    fn rejects_typos() {
+        assert!(parse(r#"action = { type = "launch", programme = "kate" }"#).is_err());
+        assert!(parse(r#"action = { type = "lanch", program = "kate" }"#).is_err());
+    }
+}

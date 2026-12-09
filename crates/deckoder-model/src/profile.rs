@@ -1,0 +1,263 @@
+//! A profile is a directory:
+//!
+//! ```text
+//! deck.toml          settings, initial layer stack, exclusive groups, default style
+//! layers/<name>.toml one file per layer; the file stem is the layer name
+//! icons/…            any files the layers refer to
+//! ```
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::{Appearance, Layer};
+
+pub const DECK_FILE: &str = "deck.toml";
+pub const LAYERS_DIR: &str = "layers";
+
+/// Contents of `deck.toml`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeckSettings {
+    /// Screen brightness, 0–100.
+    pub brightness: u8,
+    /// Layers visible at start-up, from bottom to top.
+    pub stack: Vec<String>,
+    /// Exclusive groups: showing one layer of a group hides the others.
+    pub groups: BTreeMap<String, Vec<String>>,
+    /// Default appearance of every key.
+    pub style: Appearance,
+    pub render: RenderOptions,
+}
+
+impl Default for DeckSettings {
+    fn default() -> Self {
+        Self {
+            brightness: 80,
+            stack: Vec::new(),
+            groups: BTreeMap::new(),
+            style: Appearance::default(),
+            render: RenderOptions::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RenderOptions {
+    /// Radius of the key corners relative to the key size; 0 for square keys.
+    pub corner_radius: f32,
+    /// Icon theme used for icon names; empty for the desktop's default.
+    pub icon_theme: String,
+    /// Font families tried in order for labels.
+    pub fonts: Vec<String>,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self {
+            corner_radius: 0.18,
+            icon_theme: String::new(),
+            fonts: vec![
+                "Noto Sans".into(),
+                "DejaVu Sans".into(),
+                "sans-serif".into(),
+            ],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Profile {
+    /// Directory the profile was loaded from; relative icon paths start here.
+    pub dir: PathBuf,
+    pub settings: DeckSettings,
+    pub layers: BTreeMap<String, Layer>,
+}
+
+/// One file of the profile that could not be read.
+#[derive(Debug, Clone)]
+pub struct FileError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl fmt::Display for FileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} : {}", self.path.display(), self.message.trim_end())
+    }
+}
+
+/// Every file of the profile that failed to load.
+#[derive(Debug, Clone, thiserror::Error)]
+pub struct LoadError(pub Vec<FileError>);
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, e) in self.0.iter().enumerate() {
+            if i > 0 {
+                writeln!(f)?;
+            }
+            write!(f, "{e}")?;
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    /// Loads a profile directory. Fails, listing every broken file, if any file does
+    /// not parse: a daemon reloading a half-edited profile keeps the previous one.
+    pub fn load(dir: impl AsRef<Path>) -> Result<Profile, LoadError> {
+        let dir = dir.as_ref().to_path_buf();
+        let mut errors = Vec::new();
+
+        let deck_path = dir.join(DECK_FILE);
+        let settings = match std::fs::read_to_string(&deck_path) {
+            Ok(text) => toml::from_str(&text).unwrap_or_else(|e: toml::de::Error| {
+                errors.push(FileError {
+                    path: deck_path.clone(),
+                    message: e.to_string(),
+                });
+                DeckSettings::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DeckSettings::default(),
+            Err(e) => {
+                errors.push(FileError {
+                    path: deck_path.clone(),
+                    message: e.to_string(),
+                });
+                DeckSettings::default()
+            }
+        };
+
+        let mut layers = BTreeMap::new();
+        let layers_dir = dir.join(LAYERS_DIR);
+        let mut paths: Vec<PathBuf> = match std::fs::read_dir(&layers_dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().is_some_and(|x| x == "toml"))
+                .collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                errors.push(FileError {
+                    path: layers_dir.clone(),
+                    message: e.to_string(),
+                });
+                Vec::new()
+            }
+        };
+        paths.sort();
+        for path in paths {
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else {
+                continue;
+            };
+            let parsed = std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|t| toml::from_str::<Layer>(&t).map_err(|e| e.to_string()));
+            match parsed {
+                Ok(mut layer) => {
+                    layer.name = name.clone();
+                    layers.insert(name, layer);
+                }
+                Err(message) => errors.push(FileError { path, message }),
+            }
+        }
+
+        if errors.is_empty() {
+            Ok(Profile {
+                dir,
+                settings,
+                layers,
+            })
+        } else {
+            Err(LoadError(errors))
+        }
+    }
+
+    /// Problems that do not prevent using the profile: references to layers that do
+    /// not exist.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut check = |name: &str, context: String| {
+            if !self.layers.contains_key(name) {
+                out.push(format!("{context} : le calque « {name} » n'existe pas"));
+            }
+        };
+        for name in &self.settings.stack {
+            check(name, format!("{DECK_FILE}, stack"));
+        }
+        for (group, members) in &self.settings.groups {
+            for name in members {
+                check(name, format!("{DECK_FILE}, groupe « {group} »"));
+            }
+        }
+        for layer in self.layers.values() {
+            for (pos, button) in &layer.buttons {
+                let context = format!("calque « {} », touche {pos}", layer.name);
+                if let Some(action) = &button.action {
+                    for name in action.layer_refs() {
+                        check(name, context.clone());
+                    }
+                }
+                if let Some(active) = &button.active {
+                    check(&active.when, context.clone());
+                }
+            }
+        }
+        out
+    }
+
+    /// The exclusive groups `layer` belongs to.
+    pub fn groups_of<'a>(&'a self, layer: &'a str) -> impl Iterator<Item = &'a Vec<String>> + 'a {
+        self.settings
+            .groups
+            .values()
+            .filter(move |members| members.iter().any(|m| m == layer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn loads_a_directory_and_reports_dangling_refs() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "deck.toml",
+            "brightness = 50\nstack = [\"Main\", \"Ghost\"]\n",
+        );
+        write(
+            tmp.path(),
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\naction = { type = \"layer\", op = \"show\", layer = \"Nope\" }\n",
+        );
+        let p = Profile::load(tmp.path()).unwrap();
+        assert_eq!(p.settings.brightness, 50);
+        assert_eq!(p.layers["Main"].name, "Main");
+        let w = p.warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w.iter().any(|m| m.contains("Ghost")));
+        assert!(w.iter().any(|m| m.contains("Nope") && m.contains("1,1")));
+    }
+
+    #[test]
+    fn lists_every_broken_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "deck.toml", "brigthness = 50\n");
+        write(tmp.path(), "layers/A.toml", "[buttons.\"0,1\"]\n");
+        write(tmp.path(), "layers/B.toml", "fill = []\n");
+        let err = Profile::load(tmp.path()).unwrap_err();
+        assert_eq!(err.0.len(), 2, "{err}");
+    }
+}

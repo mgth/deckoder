@@ -1,0 +1,11 @@
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+action = { type = "launch", program = "gimp", mode = "single" }
+
+[buttons."2,2"]
+icon = "org.inkscape.Inkscape"
+action = { type = "launch", program = "inkscape", mode = "single" }
+
+[buttons."2,3"]
+action = { type = "launch", program = "krita", mode = "single" }

@@ -1,0 +1,11 @@
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+icon = "internet-web-browser"
+text = "Printables"
+action = { type = "open", target = "https://www.printables.com" }
+
+[buttons."2,2"]
+icon = "internet-web-browser"
+text = "Thingiverse"
+action = { type = "open", target = "https://www.thingiverse.com" }

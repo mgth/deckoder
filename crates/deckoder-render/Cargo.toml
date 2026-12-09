@@ -1,0 +1,16 @@
+[package]
+name = "deckoder-render"
+description = "Deckoder key renderer: background, icon (SVG/raster/theme), text, rounded corners"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+image.workspace = true
+resvg.workspace = true
+freedesktop-icons.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

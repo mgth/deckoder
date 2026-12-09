@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.dependencies]
+deckoder-model = { path = "crates/deckoder-model" }
+deckoder-render = { path = "crates/deckoder-render" }
+deckoder-device = { path = "crates/deckoder-device" }
+deckoder-platform = { path = "crates/deckoder-platform" }
+deckoder-engine = { path = "crates/deckoder-engine" }
+
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+thiserror = "2.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4.6", features = ["derive"] }
+notify = "9.0"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+resvg = "0.51"
+freedesktop-icons = "0.4"
+elgato-streamdeck = { version = "0.14", default-features = false }
+tempfile = "3"
+
+[profile.dev.package."*"]
+opt-level = 2

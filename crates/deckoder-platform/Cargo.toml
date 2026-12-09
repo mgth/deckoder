@@ -1,0 +1,11 @@
+[package]
+name = "deckoder-platform"
+description = "Deckoder platform services: launching programs and opening URLs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+tracing.workspace = true
+thiserror.workspace = true

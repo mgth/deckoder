@@ -1,0 +1,50 @@
+# Ligne 4 : le menu. Chaque entrée ouvre ou ferme un calque du groupe « menu » ;
+# l'entrée du calque affiché est mise en avant.
+fill = ["4,1-4,8"]
+
+[buttons."4,1"]
+icon = "icons/home.svg"
+icon_scale = 0.5
+action = { type = "unstack_to", layer = "Menu" }
+
+[buttons."4,2"]
+icon = "icons/dev.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "Dev" }
+active = { when = "Dev", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,3"]
+icon = "icons/gfx.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "Gfx" }
+active = { when = "Gfx", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,4"]
+icon = "icons/music.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "Music" }
+active = { when = "Music", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,5"]
+icon = "icons/maintenance.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "Helpdesk" }
+active = { when = "Helpdesk", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,6"]
+icon = "icons/net.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "Net" }
+active = { when = "Net", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,7"]
+icon = "icons/cad.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "CAD" }
+active = { when = "CAD", icon_scale = 0.8, background = "#1d2b3a" }
+
+[buttons."4,8"]
+icon = "icons/sys.svg"
+icon_scale = 0.5
+action = { type = "layer", op = "toggle", layer = "SYS" }
+active = { when = "SYS", icon_scale = 0.8, background = "#1d2b3a" }

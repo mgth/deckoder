@@ -1,0 +1,25 @@
+# Ligne 2 : projets. Le remplissage cache la ligne 2 de Main.
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+text = "LBM"
+action = { type = "launch", program = "code", args = ["~/dev/lbm"] }
+
+[buttons."2,2"]
+text = "Piano"
+action = { type = "launch", program = "code", args = ["~/dev/piano"] }
+
+[buttons."2,3"]
+text = "Deckoder"
+action = { type = "launch", program = "code", args = ["~/dev/deckoder"] }
+
+[buttons."2,4"]
+text = "Spatial"
+action = { type = "launch", program = "code", args = ["~/dev/spatial-renderer"] }
+
+[buttons."2,7"]
+action = { type = "launch", program = "kate", mode = "single" }
+
+[buttons."2,8"]
+icon = "utilities-terminal"
+action = { type = "launch", program = "konsole", working_dir = "~/dev" }

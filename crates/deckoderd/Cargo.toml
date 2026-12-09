@@ -1,0 +1,17 @@
+[package]
+name = "deckoderd"
+description = "Deckoder daemon: drives the Stream Deck from a profile directory, with hot reload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+deckoder-device.workspace = true
+deckoder-engine.workspace = true
+deckoder-platform.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+notify.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

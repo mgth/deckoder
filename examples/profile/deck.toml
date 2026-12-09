@@ -1,0 +1,20 @@
+# Profil Deckoder d'exemple, repris d'Automation (Program.cs).
+# Positions « ligne,colonne » numérotées à partir de 1, comme dans Automation.
+
+brightness = 80
+
+# Calques visibles au démarrage, du bas vers le haut.
+stack = ["Main", "Menu"]
+
+# Groupe exclusif : afficher un de ces calques cache les autres.
+[groups]
+menu = ["Dev", "Gfx", "Music", "Helpdesk", "Net", "CAD", "SYS"]
+
+# Apparence par défaut de toutes les touches.
+[style]
+background = "#000000"
+text_color = "#ffffff"
+text_size = 0.17
+
+[render]
+corner_radius = 0.18

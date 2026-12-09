@@ -1,0 +1,13 @@
+[package]
+name = "deckoder-engine"
+description = "Deckoder engine: routes key presses to actions, tracks the layer stack, computes frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+deckoder-render.workspace = true
+deckoder-platform.workspace = true
+image.workspace = true
+tracing.workspace = true

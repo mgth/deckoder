@@ -1,0 +1,418 @@
+//! The engine: holds the profile and the layer stack, runs the actions of pressed
+//! keys and works out which key images changed.
+//!
+//! It knows nothing about the device: it takes key indices in and hands images out,
+//! so the daemon, tests and a future editor drive it the same way.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::Path;
+
+use deckoder_model::{Action, Appearance, Cell, LayerStack, Pos, Profile};
+use deckoder_platform::{LaunchRequest, Platform};
+use deckoder_render::Renderer;
+use image::{Rgba, RgbaImage};
+
+/// Size of the deck being driven.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Grid {
+    pub rows: u8,
+    pub cols: u8,
+    pub key_size: u32,
+}
+
+impl Grid {
+    /// Stream Deck XL, the deck Automation was written for.
+    pub const XL: Grid = Grid {
+        rows: 4,
+        cols: 8,
+        key_size: 96,
+    };
+
+    pub fn key_count(&self) -> usize {
+        self.rows as usize * self.cols as usize
+    }
+}
+
+pub struct Engine {
+    profile: Profile,
+    stack: LayerStack,
+    renderer: Renderer,
+    platform: Box<dyn Platform>,
+    grid: Grid,
+    /// Rendered images by hash of (appearance, size).
+    cache: HashMap<u64, RgbaImage>,
+    /// Hash of the image last handed out for each key; `None` forces a redraw.
+    shown: Vec<Option<u64>>,
+    /// Program → icon name, found in desktop entries once per program.
+    program_icons: RefCell<HashMap<String, Option<String>>>,
+}
+
+impl Engine {
+    pub fn new(profile: Profile, grid: Grid, platform: Box<dyn Platform>) -> Self {
+        let stack = LayerStack::new(&profile);
+        let renderer = Renderer::new(profile.settings.render.clone());
+        Self {
+            profile,
+            stack,
+            renderer,
+            platform,
+            grid,
+            cache: HashMap::new(),
+            shown: vec![None; grid.key_count()],
+            program_icons: RefCell::default(),
+        }
+    }
+
+    pub fn profile(&self) -> &Profile {
+        &self.profile
+    }
+
+    pub fn stack(&self) -> &LayerStack {
+        &self.stack
+    }
+
+    pub fn grid(&self) -> Grid {
+        self.grid
+    }
+
+    /// Switches to another deck geometry; every key is redrawn.
+    pub fn set_grid(&mut self, grid: Grid) {
+        self.grid = grid;
+        self.invalidate();
+    }
+
+    /// Forces every key to be handed out again by [`Engine::updates`].
+    pub fn invalidate(&mut self) {
+        self.shown = vec![None; self.grid.key_count()];
+    }
+
+    /// Replaces the profile, keeping the stack state of the layers that still exist.
+    /// Icons are read again.
+    pub fn reload(&mut self, profile: Profile) {
+        if profile.settings.render != self.profile.settings.render {
+            self.renderer = Renderer::new(profile.settings.render.clone());
+        } else {
+            self.renderer.clear_cache();
+        }
+        self.stack.sync_with(&profile);
+        self.profile = profile;
+        self.cache.clear();
+        self.program_icons.borrow_mut().clear();
+        self.invalidate();
+    }
+
+    /// A key went down, by device index.
+    pub fn key_down(&mut self, index: usize) {
+        if index < self.grid.key_count() {
+            self.press(Pos::from_index(index, self.grid.cols));
+        }
+    }
+
+    /// Runs the action of the key shown at `pos`.
+    pub fn press(&mut self, pos: Pos) {
+        let action = match self.stack.resolve(&self.profile, pos) {
+            Cell::Button { button, layer } => {
+                tracing::debug!("touche {pos} → calque « {} »", layer.name);
+                button.action.clone()
+            }
+            _ => None,
+        };
+        if let Some(action) = action {
+            self.run(&action);
+        }
+    }
+
+    fn run(&mut self, action: &Action) {
+        match action {
+            Action::Launch {
+                program,
+                args,
+                mode,
+                working_dir,
+            } => {
+                let req = LaunchRequest {
+                    program: program.clone(),
+                    args: args.clone(),
+                    mode: *mode,
+                    working_dir: working_dir.clone(),
+                };
+                if let Err(e) = self.platform.launch(&req) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Action::Open { target } => {
+                if let Err(e) = self.platform.open(target) {
+                    tracing::warn!("{e}");
+                }
+            }
+            Action::Layer { op, layer } => self.stack.apply(&self.profile, *op, layer),
+            Action::UnstackTo { layer, included } => self.stack.unstack_to(layer, *included),
+            Action::Sequence { actions } => {
+                for a in actions {
+                    self.run(a);
+                }
+            }
+        }
+    }
+
+    /// Appearance of `pos` after composition, with automatic icons: a launcher
+    /// without an icon shows its program's icon, a URL a browser icon.
+    pub fn appearance(&self, pos: Pos) -> Option<Appearance> {
+        let mut a = self.stack.appearance(&self.profile, pos)?;
+        if a.icon.is_none()
+            && let Cell::Button { button, .. } = self.stack.resolve(&self.profile, pos)
+        {
+            a.icon = match &button.action {
+                Some(Action::Launch { program, .. }) => self.program_icon(program),
+                Some(Action::Open { target }) if target.contains("://") => {
+                    Some("internet-web-browser".into())
+                }
+                _ => None,
+            };
+        }
+        Some(a)
+    }
+
+    /// Icon of a program from its desktop entry, else its executable name.
+    fn program_icon(&self, program: &str) -> Option<String> {
+        let mut icons = self.program_icons.borrow_mut();
+        icons
+            .entry(program.to_owned())
+            .or_insert_with(|| {
+                deckoder_platform::program_icon(program).or_else(|| {
+                    Path::new(program)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_owned)
+                })
+            })
+            .clone()
+    }
+
+    /// Image of the key at `pos`; transparent where nothing covers it.
+    pub fn key_image(&mut self, pos: Pos) -> RgbaImage {
+        let appearance = self.appearance(pos);
+        let hash = self.hash(&appearance);
+        self.image_for(hash, appearance.as_ref()).clone()
+    }
+
+    /// Keys whose image changed since the last call, by device index.
+    pub fn updates(&mut self) -> Vec<(usize, RgbaImage)> {
+        let mut out = Vec::new();
+        for i in 0..self.grid.key_count() {
+            let pos = Pos::from_index(i, self.grid.cols);
+            let appearance = self.appearance(pos);
+            let hash = self.hash(&appearance);
+            if self.shown[i] != Some(hash) {
+                self.shown[i] = Some(hash);
+                out.push((i, self.image_for(hash, appearance.as_ref()).clone()));
+            }
+        }
+        out
+    }
+
+    /// The whole deck as one picture, keys on a dark panel.
+    pub fn snapshot(&mut self) -> RgbaImage {
+        let k = self.grid.key_size;
+        let gap = (k / 6).max(2);
+        let w = self.grid.cols as u32 * (k + gap) + gap;
+        let h = self.grid.rows as u32 * (k + gap) + gap;
+        let mut panel = RgbaImage::from_pixel(w, h, Rgba([32, 32, 36, 255]));
+        for row in 0..self.grid.rows {
+            for col in 0..self.grid.cols {
+                let pos = Pos::new(row, col);
+                let x = gap + col as u32 * (k + gap);
+                let y = gap + row as u32 * (k + gap);
+                let img = if self.appearance(pos).is_some() {
+                    self.key_image(pos)
+                } else {
+                    RgbaImage::from_pixel(k, k, Rgba([0, 0, 0, 255]))
+                };
+                image::imageops::overlay(&mut panel, &img, x as i64, y as i64);
+            }
+        }
+        panel
+    }
+
+    fn hash(&self, a: &Option<Appearance>) -> u64 {
+        let mut h = DefaultHasher::new();
+        a.hash(&mut h);
+        self.grid.key_size.hash(&mut h);
+        h.finish()
+    }
+
+    fn image_for(&mut self, hash: u64, a: Option<&Appearance>) -> &RgbaImage {
+        let size = self.grid.key_size;
+        let (renderer, dir) = (&mut self.renderer, &self.profile.dir);
+        self.cache.entry(hash).or_insert_with(|| match a {
+            None => RgbaImage::new(size, size),
+            Some(a) => {
+                let r = renderer.render(a, dir, size);
+                for w in r.warnings {
+                    tracing::warn!("{w}");
+                }
+                r.image
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use deckoder_model::{Button, DeckSettings, Layer, LayerOp};
+    use deckoder_platform::RecordingPlatform;
+    use std::sync::Arc;
+
+    struct Shared(Arc<RecordingPlatform>);
+
+    impl Platform for Shared {
+        fn launch(&self, req: &LaunchRequest) -> Result<(), deckoder_platform::PlatformError> {
+            self.0.launch(req)
+        }
+        fn open(&self, target: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.0.open(target)
+        }
+    }
+
+    fn button(action: Action) -> Button {
+        Button {
+            action: Some(action),
+            ..Default::default()
+        }
+    }
+
+    fn profile() -> Profile {
+        let mut main = Layer {
+            name: "Main".into(),
+            fill: vec!["1,1-3,8".parse().unwrap()],
+            ..Default::default()
+        };
+        main.buttons.insert(
+            "1,1".parse().unwrap(),
+            button(Action::Launch {
+                program: "kate".into(),
+                args: vec![],
+                mode: Default::default(),
+                working_dir: None,
+            }),
+        );
+        let mut menu = Layer {
+            name: "Menu".into(),
+            fill: vec!["4,1-4,8".parse().unwrap()],
+            ..Default::default()
+        };
+        menu.buttons.insert(
+            "4,2".parse().unwrap(),
+            button(Action::Layer {
+                op: LayerOp::Toggle,
+                layer: "Dev".into(),
+            }),
+        );
+        let mut dev = Layer {
+            name: "Dev".into(),
+            fill: vec!["2,1-2,8".parse().unwrap()],
+            ..Default::default()
+        };
+        dev.buttons.insert(
+            "2,1".parse().unwrap(),
+            button(Action::Open {
+                target: "https://example.org".into(),
+            }),
+        );
+        Profile {
+            dir: ".".into(),
+            settings: DeckSettings {
+                stack: vec!["Main".into(), "Menu".into()],
+                ..Default::default()
+            },
+            layers: [main, menu, dev]
+                .into_iter()
+                .map(|l| (l.name.clone(), l))
+                .collect(),
+        }
+    }
+
+    fn engine() -> (Engine, Arc<RecordingPlatform>) {
+        let rec = Arc::new(RecordingPlatform::default());
+        let grid = Grid {
+            rows: 4,
+            cols: 8,
+            key_size: 24,
+        };
+        (
+            Engine::new(profile(), grid, Box::new(Shared(rec.clone()))),
+            rec,
+        )
+    }
+
+    #[test]
+    fn first_update_draws_every_key_then_only_changes() {
+        let (mut e, _) = engine();
+        assert_eq!(e.updates().len(), 32);
+        assert!(e.updates().is_empty());
+        // Menu 4,2 toggles Dev, which only covers row 2.
+        e.key_down(Pos::new(3, 1).index(8));
+        assert!(e.stack().is_visible("Dev"));
+        let changed: Vec<usize> = e.updates().into_iter().map(|(i, _)| i).collect();
+        assert_eq!(
+            changed,
+            vec![8],
+            "only 2,1 changes: Dev's button replaces a blank"
+        );
+    }
+
+    #[test]
+    fn actions_reach_the_platform() {
+        let (mut e, rec) = engine();
+        e.press("1,1".parse().unwrap());
+        assert_eq!(rec.launched.lock().unwrap()[0].program, "kate");
+        e.press("4,2".parse().unwrap());
+        e.press("2,1".parse().unwrap());
+        assert_eq!(
+            rec.opened.lock().unwrap().as_slice(),
+            ["https://example.org"]
+        );
+        // Empty and blank keys do nothing.
+        e.press("3,3".parse().unwrap());
+        e.press("1,8".parse().unwrap());
+    }
+
+    #[test]
+    fn launcher_without_icon_uses_program_icon() {
+        let (e, _) = engine();
+        let a = e.appearance("1,1".parse().unwrap()).unwrap();
+        assert_eq!(a.icon.as_deref(), Some("kate"));
+        assert!(
+            e.appearance("4,8".parse().unwrap()).is_some(),
+            "blank in fill"
+        );
+        let mut p = profile();
+        p.settings.stack = vec!["Menu".into()];
+        let e2 = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        assert!(
+            e2.appearance("1,1".parse().unwrap()).is_none(),
+            "nothing covers it"
+        );
+    }
+
+    #[test]
+    fn reload_keeps_visible_layers_and_redraws_all() {
+        let (mut e, _) = engine();
+        e.updates();
+        e.press("4,2".parse().unwrap());
+        e.reload(profile());
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(e.updates().len(), 32);
+    }
+
+    #[test]
+    fn snapshot_has_panel_size() {
+        let (mut e, _) = engine();
+        let img = e.snapshot();
+        assert_eq!(img.dimensions(), (8 * (24 + 4) + 4, 4 * (24 + 4) + 4));
+    }
+}

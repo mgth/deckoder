@@ -1,0 +1,487 @@
+//! Renders the image of a key from its [`Appearance`].
+//!
+//! Keys are drawn at `SUPERSAMPLE` times their final size, then scaled down, which is
+//! what Automation did (288 px for 96 px keys). The result keeps an alpha channel
+//! (transparent outside the rounded corners): the device composes it onto black, an
+//! editor onto its own background.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
+use image::RgbaImage;
+use resvg::tiny_skia::{self, Mask, MaskType, Pixmap, PixmapPaint, Transform};
+use resvg::usvg;
+
+const SUPERSAMPLE: u32 = 3;
+const DEFAULT_ICON_SCALE: f32 = 0.8;
+const DEFAULT_TEXT_SIZE: f32 = 0.2;
+const PADDING: f32 = 0.06;
+const LINE_HEIGHT: f32 = 1.15;
+const ICON_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
+
+/// A rendered key and what went wrong while drawing it.
+pub struct Rendered {
+    pub image: RgbaImage,
+    pub warnings: Vec<String>,
+}
+
+enum Icon {
+    Svg(Box<usvg::Tree>),
+    Raster(Pixmap),
+}
+
+pub struct Renderer {
+    options: RenderOptions,
+    icon_theme: String,
+    fonts: usvg::FontdbResolver,
+    /// Loaded icons by resolved path; `None` for files that failed to load.
+    icons: HashMap<PathBuf, Option<Rc<Icon>>>,
+}
+
+impl Renderer {
+    pub fn new(options: RenderOptions) -> Self {
+        let icon_theme = if options.icon_theme.is_empty() {
+            desktop_icon_theme()
+        } else {
+            options.icon_theme.clone()
+        };
+        Self {
+            options,
+            icon_theme,
+            fonts: usvg::FontdbResolver::system(),
+            icons: HashMap::new(),
+        }
+    }
+
+    pub fn options(&self) -> &RenderOptions {
+        &self.options
+    }
+
+    /// Forgets loaded icons, so that edited files are read again.
+    pub fn clear_cache(&mut self) {
+        self.icons.clear();
+    }
+
+    /// Draws a key `size` pixels wide. Relative icon paths start at `base_dir`.
+    pub fn render(&mut self, a: &Appearance, base_dir: &Path, size: u32) -> Rendered {
+        let mut warnings = Vec::new();
+        let s = (size.max(1) * SUPERSAMPLE) as f32;
+        let mut pix = Pixmap::new(s as u32, s as u32).expect("non-zero key size");
+        pix.fill(skia_color(a.background.unwrap_or(Color::BLACK)));
+
+        let text = a.text.as_deref().filter(|t| !t.is_empty());
+        let position = a.text_position.unwrap_or_default();
+        let font_size = a.text_size.unwrap_or(DEFAULT_TEXT_SIZE).clamp(0.02, 1.0) * s;
+        let lines = text.map_or(0, |t| t.lines().count().max(1));
+        let text_height = lines as f32 * font_size * LINE_HEIGHT;
+
+        if let Some(name) = a.icon.as_deref().filter(|n| !n.is_empty()) {
+            // The icon fills the space the label leaves, centred in it.
+            let (top, bottom) = match (text.is_some(), position) {
+                (true, TextPosition::Bottom) => (0.0, s - text_height - PADDING * s),
+                (true, TextPosition::Top) => (text_height + PADDING * s, s),
+                _ => (0.0, s),
+            };
+            let room = (bottom - top).max(1.0);
+            let box_size =
+                (a.icon_scale.unwrap_or(DEFAULT_ICON_SCALE).clamp(0.0, 1.0) * s).min(room);
+            match self.icon(name, base_dir) {
+                Ok(icon) => draw_icon(&mut pix, &icon, s / 2.0, top + room / 2.0, box_size),
+                Err(e) => {
+                    warnings.push(e);
+                    draw_error_mark(&mut pix, s);
+                }
+            }
+        }
+
+        if let Some(text) = text {
+            let color = a.text_color.unwrap_or(Color::WHITE);
+            if let Err(e) = self.draw_text(
+                &mut pix,
+                text,
+                position,
+                font_size,
+                color,
+                a.bold.unwrap_or(false),
+            ) {
+                warnings.push(e);
+            }
+        }
+
+        if self.options.corner_radius > 0.0 {
+            round_corners(&mut pix, self.options.corner_radius * s);
+        }
+
+        Rendered {
+            image: downscale(pix, size),
+            warnings,
+        }
+    }
+
+    fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Icon>, String> {
+        let path = self
+            .resolve_icon(name, base_dir)
+            .ok_or_else(|| format!("icône introuvable : « {name} »"))?;
+        let fonts = &self.fonts;
+        let entry =
+            self.icons
+                .entry(path.clone())
+                .or_insert_with(|| match load_icon(&path, fonts) {
+                    Ok(icon) => Some(Rc::new(icon)),
+                    Err(e) => {
+                        tracing::warn!("{}: {e}", path.display());
+                        None
+                    }
+                });
+        entry
+            .clone()
+            .ok_or_else(|| format!("icône illisible : {}", path.display()))
+    }
+
+    /// A file path if `name` looks like one, otherwise an icon of the theme.
+    fn resolve_icon(&self, name: &str, base_dir: &Path) -> Option<PathBuf> {
+        let looks_like_path = name.contains('/')
+            || Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| ICON_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        if looks_like_path {
+            let path = expand_home(name);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                base_dir.join(path)
+            };
+            return path.is_file().then_some(path);
+        }
+        freedesktop_icons::lookup(name)
+            .with_theme(&self.icon_theme)
+            .with_size(256)
+            .with_cache()
+            .find()
+    }
+
+    fn draw_text(
+        &self,
+        pix: &mut Pixmap,
+        text: &str,
+        position: TextPosition,
+        font_size: f32,
+        color: Color,
+        bold: bool,
+    ) -> Result<(), String> {
+        let s = pix.width() as f32;
+        let mut size = font_size;
+        // Shrinks the font until the widest line fits.
+        for _ in 0..4 {
+            let tree = self.text_tree(text, position, size, color, bold, s)?;
+            let width = tree.root().bounding_box().map_or(0.0, |b| b.width());
+            let max = s * (1.0 - 2.0 * PADDING);
+            if width <= max || size < 4.0 {
+                resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+                return Ok(());
+            }
+            size *= max / width * 0.98;
+        }
+        let tree = self.text_tree(text, position, size, color, bold, s)?;
+        resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+        Ok(())
+    }
+
+    fn text_tree(
+        &self,
+        text: &str,
+        position: TextPosition,
+        font_size: f32,
+        color: Color,
+        bold: bool,
+        s: f32,
+    ) -> Result<usvg::Tree, String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len().max(1) as f32;
+        let line = font_size * LINE_HEIGHT;
+        // Baseline of the first line; 0.8 em approximates the ascent.
+        let first = match position {
+            TextPosition::Top => PADDING * s + font_size * 0.8,
+            TextPosition::Center => (s - n * line) / 2.0 + font_size * 0.8,
+            TextPosition::Bottom => s - PADDING * s - (n - 1.0) * line - font_size * 0.25,
+        };
+        let families = self
+            .options
+            .fonts
+            .iter()
+            .map(|f| {
+                if f.contains(' ') {
+                    format!("'{f}'")
+                } else {
+                    f.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}"><text font-family="{}" font-size="{font_size}" font-weight="{}" fill="{}" fill-opacity="{}" text-anchor="middle">"#,
+            escape(&families),
+            if bold { "bold" } else { "normal" },
+            hex(color),
+            color.a as f32 / 255.0,
+        );
+        for (i, l) in lines.iter().enumerate() {
+            svg.push_str(&format!(
+                r#"<tspan x="{}" y="{}">{}</tspan>"#,
+                s / 2.0,
+                first + i as f32 * line,
+                escape(l)
+            ));
+        }
+        svg.push_str("</text></svg>");
+        let resolvers = usvg::Resolvers {
+            font: &self.fonts,
+            ..Default::default()
+        };
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)
+            .map_err(|e| format!("texte « {text} » : {e}"))
+    }
+}
+
+/// Loads an SVG or raster icon; SVG text uses the system fonts.
+fn load_icon(path: &Path, fonts: &usvg::FontdbResolver) -> Result<Icon, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if ext == "svg" || ext == "svgz" {
+        let opt = usvg::Options {
+            resources_dir: path.parent().map(Path::to_path_buf),
+            ..Default::default()
+        };
+        let resolvers = usvg::Resolvers {
+            font: fonts,
+            ..Default::default()
+        };
+        let tree = usvg::Tree::from_data(&data, &opt, &resolvers).map_err(|e| e.to_string())?;
+        return Ok(Icon::Svg(Box::new(tree)));
+    }
+    let img = image::load_from_memory(&data)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut data = img.into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        for c in &mut px[..3] {
+            *c = ((*c as u16 * a + 127) / 255) as u8;
+        }
+    }
+    let size = tiny_skia::IntSize::from_wh(w, h).ok_or("image vide")?;
+    Pixmap::from_vec(data, size)
+        .map(Icon::Raster)
+        .ok_or_else(|| "image invalide".into())
+}
+
+/// Draws `icon` scaled to fit a `box_size` square centred on (`cx`, `cy`).
+fn draw_icon(pix: &mut Pixmap, icon: &Icon, cx: f32, cy: f32, box_size: f32) {
+    let (w, h) = match icon {
+        Icon::Svg(t) => (t.size().width(), t.size().height()),
+        Icon::Raster(p) => (p.width() as f32, p.height() as f32),
+    };
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let k = box_size / w.max(h);
+    let t = Transform::from_row(k, 0.0, 0.0, k, cx - w * k / 2.0, cy - h * k / 2.0);
+    match icon {
+        Icon::Svg(tree) => resvg::render(tree, t, &mut pix.as_mut()),
+        Icon::Raster(p) => pix.draw_pixmap(
+            0,
+            0,
+            p.as_ref(),
+            &PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            t,
+            None,
+        ),
+    }
+}
+
+/// A red triangle in the top-right corner: the key has a problem.
+fn draw_error_mark(pix: &mut Pixmap, s: f32) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(s * 0.62, 0.0);
+    pb.line_to(s, 0.0);
+    pb.line_to(s, s * 0.38);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(220, 40, 40, 255);
+        pix.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn round_corners(pix: &mut Pixmap, radius: f32) {
+    let s = pix.width() as f32;
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}"><rect width="{s}" height="{s}" rx="{radius}"/></svg>"#
+    );
+    let Ok(tree) =
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
+    else {
+        return;
+    };
+    let Some(mut shape) = Pixmap::new(pix.width(), pix.height()) else {
+        return;
+    };
+    resvg::render(&tree, Transform::identity(), &mut shape.as_mut());
+    pix.apply_mask(&Mask::from_pixmap(shape.as_ref(), MaskType::Alpha));
+}
+
+/// Scales the supersampled premultiplied pixmap down and returns straight RGBA.
+fn downscale(pix: Pixmap, size: u32) -> RgbaImage {
+    let (w, h) = (pix.width(), pix.height());
+    let big = RgbaImage::from_raw(w, h, pix.take()).expect("pixmap size");
+    let mut img = image::imageops::resize(&big, size, size, image::imageops::FilterType::Lanczos3);
+    for px in img.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            for c in &mut px.0[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    img
+}
+
+fn skia_color(c: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn hex(c: Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+/// The icon theme of the desktop: KDE's setting, else Breeze.
+fn desktop_icon_theme() -> String {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
+    let from_kde = config
+        .and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok())
+        .and_then(|text| {
+            let mut in_icons = false;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    in_icons = line == "[Icons]";
+                } else if in_icons && let Some(v) = line.strip_prefix("Theme=") {
+                    return Some(v.trim().to_owned());
+                }
+            }
+            None
+        });
+    from_kde.unwrap_or_else(|| "breeze".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer() -> Renderer {
+        Renderer::new(RenderOptions::default())
+    }
+
+    #[test]
+    fn background_and_corners() {
+        let a = Appearance {
+            background: Some(Color::rgb(200, 0, 0)),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert_eq!(r.image.dimensions(), (96, 96));
+        assert!(r.warnings.is_empty());
+        assert_eq!(r.image.get_pixel(48, 48).0, [200, 0, 0, 255]);
+        assert_eq!(r.image.get_pixel(0, 0).0[3], 0, "corner is transparent");
+    }
+
+    #[test]
+    fn svg_icon_from_profile_dir_is_drawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("dot.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#00ff00"/></svg>"##,
+        )
+        .unwrap();
+        let a = Appearance {
+            icon: Some("dot.svg".into()),
+            icon_scale: Some(0.5),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, tmp.path(), 96);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.image.get_pixel(48, 48).0, [0, 255, 0, 255]);
+        assert_eq!(
+            r.image.get_pixel(15, 48).0,
+            [0, 0, 0, 255],
+            "outside the half-size icon"
+        );
+    }
+
+    #[test]
+    fn missing_icon_is_reported_and_marked() {
+        let a = Appearance {
+            icon: Some("nope/missing.svg".into()),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert_eq!(r.warnings.len(), 1);
+        let px = r.image.get_pixel(88, 12).0;
+        assert!(px[0] > 150 && px[1] < 100, "red mark, got {px:?}");
+    }
+
+    #[test]
+    fn text_draws_something_white() {
+        let a = Appearance {
+            text: Some("Hello\nworld".into()),
+            text_position: Some(TextPosition::Center),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let bright = r
+            .image
+            .pixels()
+            .filter(|p| p.0[0] > 200 && p.0[3] == 255)
+            .count();
+        assert!(
+            bright > 50,
+            "only {bright} bright pixels: are system fonts available?"
+        );
+    }
+}

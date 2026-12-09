@@ -1,0 +1,16 @@
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+icon = "preferences-system"
+text = "Réglages"
+action = { type = "launch", program = "systemsettings", mode = "single" }
+
+[buttons."2,2"]
+icon = "utilities-system-monitor"
+action = { type = "launch", program = "plasma-systemmonitor", mode = "single" }
+
+[buttons."2,3"]
+icon = "utilities-terminal"
+text = "htop"
+bold = true
+action = { type = "launch", program = "konsole", args = ["-e", "htop"] }
