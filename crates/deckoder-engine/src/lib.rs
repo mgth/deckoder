@@ -638,6 +638,17 @@ impl Engine {
         self.apply_script_effects();
     }
 
+    /// Calls off the press held at `pos`, if any, e.g. because the editor that
+    /// pressed it went away: its script gets `cancel` instead of `release`.
+    pub fn cancel(&mut self, pos: Pos) {
+        let Some(layer) = self.pressed.remove(&pos) else {
+            return;
+        };
+        let visible = self.stack.visible();
+        self.scripts.cancel(&layer, pos, &visible);
+        self.apply_script_effects();
+    }
+
     /// Calls off every press held, e.g. when the session locks or the deck goes
     /// away: no script stays in a long press, and none acts as if its key were
     /// released; each gets `cancel` instead of `release`.
@@ -1492,6 +1503,59 @@ mod tests {
             assert_eq!(rec.volume_changes.lock().unwrap().len(), 1, "lock: {lock}");
             assert_eq!(text(&e, "Haut"), "");
         }
+        // One key called off (its editor went away): the same, for it alone.
+        e.layer_op(LayerOp::Hide, "Haut");
+        e.press(at);
+        e.cancel(at);
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "libre");
+        e.release(at);
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+        assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
+    }
+
+    /// A key rebuilt while held (new source, new parameters) never got the
+    /// press: the release does not reach it.
+    #[test]
+    fn rebuilt_keys_get_no_release() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(Shared(rec.clone())));
+        let src = |n: u32| {
+            format!(
+                "-- version {n}\nreturn {{ press = function(key) end, \
+                 release = function(key) deck.keys('ctrl+v') end }}"
+            )
+        };
+        e.set_script_sources(HashMap::from([("s".to_string(), src(1))]));
+        e.press(at);
+        e.set_script_sources(HashMap::from([("s".to_string(), src(2))]));
+        e.release(at);
+        assert!(rec.keys.lock().unwrap().is_empty(), "new source");
+        e.press(at);
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .get_mut(&at)
+            .unwrap()
+            .params
+            .insert("x".into(), toml::Value::Integer(1));
+        e.reload(p);
+        e.release(at);
+        assert!(rec.keys.lock().unwrap().is_empty(), "new parameters");
+        // A press of the rebuilt key is released as usual.
+        e.press(at);
+        e.release(at);
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
     }
 
     /// An offline engine sends nothing, from the first `init` on.

@@ -32,6 +32,15 @@ return {
 
     every = 60,
 
+    -- Relancé quand le script est rechargé ou que les paramètres changent :
+    -- la réponse attendue par l'ancienne version ne viendra plus, on redemande
+    -- au premier tick au lieu d'attendre le prochain quart d'heure.
+    init = function(key)
+        if key.state.attente then
+            key.state.demande, key.state.attente = nil, nil
+        end
+    end,
+
     tick = function(key)
         local s, p = key.state, key.params
         -- Un autre lieu : l'ancienne mesure ne vaut plus, on redemande.
@@ -40,8 +49,8 @@ return {
             s.lieu, s.temp, s.mesure, s.demande, s.erreur = lieu, nil, nil, nil, nil
         end
         if not s.demande or deck.now() - s.demande >= RAFRAICHIR then
-            s.demande = deck.now()
             net.http(string.format(URL, p.latitude, p.longitude), function(key, r)
+                key.state.attente = nil
                 -- Réponse à une demande pour un lieu changé depuis : ignorée.
                 if key.state.lieu ~= lieu then
                     return
@@ -57,6 +66,7 @@ return {
                 key.state.icone = icone(c.weather_code, c.is_day == 1)
                 key.state.mesure = deck.now()
             end)
+            s.demande, s.attente = deck.now(), true
         end
         if s.temp then
             -- Mesure périmée : dernier échec, ou plus de deux rafraîchissements.

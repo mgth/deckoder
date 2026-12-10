@@ -1556,3 +1556,208 @@ fn read_only_hosts_send_only_reads() {
         std::thread::sleep(Duration::from_millis(5));
     }
 }
+
+/// A key rebuilt while held (new source, new parameters) never got the press:
+/// no release reaches it.
+#[test]
+fn rebuilt_keys_forget_the_press() {
+    let src = "return { press = function(key) end,
+        release = function(key) key.text = 'relâché sans appui' end }";
+    for change in ["source", "params"] {
+        let mut h = host_with(src);
+        h.press("Main", Pos::new(0, 0), &[]);
+        let mut b = binding("s");
+        let new = if change == "source" {
+            format!("-- v2\n{src}")
+        } else {
+            b.params.insert("x".into(), toml::Value::Integer(1));
+            src.to_owned()
+        };
+        h.sync(&[b], &move |_| Ok(new.clone()), &[]);
+        assert!(!h.release("Main", Pos::new(0, 0), &[]), "{change}");
+        assert!(!h.cancel("Main", Pos::new(0, 0), &[]), "{change}");
+        assert_eq!(text(&h), None, "{change}");
+        // The rebuilt key gets its own presses and releases.
+        h.press("Main", Pos::new(0, 0), &[]);
+        assert!(h.release("Main", Pos::new(0, 0), &[]), "{change}");
+    }
+}
+
+/// The requests `cancel` asks for are dropped like its deck actions: none is
+/// sent, none is answered.
+#[test]
+fn cancelled_presses_send_no_request() {
+    let src = "return { press = function(key) end,
+        cancel = function(key)
+            net.tcp('127.0.0.1', 9, '', function(key) key.state.got = true end)
+            net.http('http://127.0.0.1:9/', function(key) key.state.got = true end)
+        end,
+        tick = function(key) key.text = if key.state.got then 'répondu' else 'rien' end }";
+    let mut h = ScriptHost::new();
+    // Offline, a request still waits for its refusal: dropped, it does not.
+    h.set_network(Network::Offline("essai".into()));
+    h.sync(&[binding("s")], &|_| Ok(src.into()), &[]);
+    h.press("Main", Pos::new(0, 0), &[]);
+    h.cancel("Main", Pos::new(0, 0), &[]);
+    assert!(h.waiting.is_empty());
+    assert_eq!(h.next_request, 0);
+    for _ in 0..3 {
+        h.tick(Instant::now(), &[]);
+    }
+    assert_eq!(text(&h).as_deref(), Some("rien"));
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
+    // Other calls still send theirs.
+    let asks = src.replace("cancel = function", "release = function");
+    h.sync(&[binding("s")], &move |_| Ok(asks.clone()), &[]);
+    h.press("Main", Pos::new(0, 0), &[]);
+    h.release("Main", Pos::new(0, 0), &[]);
+    assert_eq!(h.next_request, 2);
+}
+
+/// A rebuild sets `key.params`, `key.pos` and `key.layer` again from the
+/// profile, whatever the old code did to them; `key.state` stays.
+#[test]
+fn rebuilds_restore_the_host_fields() {
+    let old = "return { init = function(key)
+        key.params.label = string.lower(key.params.label)
+        key.params.extra = true
+        key.pos, key.layer = 'ailleurs', 'Autre'
+        key.state.n = 1
+    end }";
+    let new = "return { init = function(key)
+        key.text = string.format('%s %s %s %s %s', key.params.label,
+            tostring(key.params.extra), key.pos, key.layer, tostring(key.state.n))
+    end }";
+    for change in ["source", "params"] {
+        let mut h = ScriptHost::new();
+        let mut b = binding("s");
+        b.params.insert("label".into(), "Configured".into());
+        h.sync(&[b.clone()], &|_| Ok(old.into()), &[]);
+        if change == "params" {
+            // Same source: the new parameters come with new code first.
+            h.sync(&[b.clone()], &|_| Ok(new.into()), &[]);
+            b.params.insert("autre".into(), toml::Value::Integer(1));
+        }
+        h.sync(&[b], &|_| Ok(new.into()), &[]);
+        assert_eq!(
+            text(&h),
+            Some(format!("Configured nil {} Main 1", Pos::new(0, 0))),
+            "{change}"
+        );
+    }
+}
+
+/// Seconds `deck.now()` gives from here on, for a simulated clock.
+fn set_clock(h: &ScriptHost, start: Instant, seconds: u64) {
+    h.shared
+        .started
+        .set(Some(start - Duration::from_secs(seconds)));
+}
+
+/// The Proxmox key asks at the pace of its ticks: `intervalle_cache` while
+/// hidden, `intervalle` while shown.
+#[test]
+fn pve_asks_at_the_pace_it_ticks() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    for (hidden, expected) in [(true, 7), (false, 2)] {
+        let mut h = ScriptHost::new();
+        h.set_network(Network::Offline("essai".into()));
+        let shown = if hidden {
+            HashSet::new()
+        } else {
+            HashSet::from([("Main".to_owned(), Pos::new(0, 0))])
+        };
+        h.set_shown(shown, Instant::now());
+        let mut b = binding("pve");
+        b.params
+            .insert("hote".into(), "https://pve.invalid:8006".into());
+        b.params
+            .insert("intervalle".into(), toml::Value::Integer(30));
+        b.params
+            .insert("intervalle_cache".into(), toml::Value::Integer(5));
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        let start = Instant::now();
+        for t in (0..=30).step_by(5) {
+            set_clock(&h, start, t);
+            h.tick(start + Duration::from_secs(t), &[]);
+        }
+        assert_eq!(h.next_request, expected, "hidden: {hidden}");
+        assert!(h.errors().is_empty(), "{:?}", h.errors());
+    }
+}
+
+/// A Proxmox key moved to another host and VM forgets the answer it had: a
+/// press opens the new host, not the old VM there, and it asks again at once
+/// even though its old request was still waiting.
+#[test]
+fn pve_forgets_the_answer_of_other_params() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    let binding_for = |host: &str, vm: &str| {
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), host.into());
+        b.params.insert("vm".into(), vm.into());
+        b
+    };
+    let old = binding_for("https://pve1:8006", "101");
+    h.sync(std::slice::from_ref(&old), &|_| Ok(src.into()), &[]);
+    // What the answer for VM 101 left, and a request still in flight.
+    let state: Table = h.instances[&at].key.raw_get("state").unwrap();
+    let etat = h.lua.create_table().unwrap();
+    etat.raw_set("vm", "qemu/101").unwrap();
+    state.raw_set("etat", etat).unwrap();
+    state.raw_set("attente", true).unwrap();
+    state.raw_set("demande", 0.0).unwrap();
+    let opened = |h: &mut ScriptHost| {
+        h.press("Main", Pos::new(0, 0), &[]);
+        h.release("Main", Pos::new(0, 0), &[]);
+        match &h.take_effects()[..] {
+            [Action::Open { target, .. }] => target.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    // The same parameters (an edited source) keep the answer.
+    let edited = format!("-- v2\n{src}");
+    h.sync(&[old], &move |_| Ok(edited.clone()), &[]);
+    assert!(opened(&mut h).contains("qemu%2F101"));
+    state.raw_set("attente", true).unwrap();
+    h.sync(
+        &[binding_for("https://pve2:8006", "202")],
+        &|_| Ok(src.into()),
+        &[],
+    );
+    assert_eq!(opened(&mut h), "https://pve2:8006");
+    let before = h.next_request;
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 1, "asked again at once");
+}
+
+/// The weather key asks again after a reload dropped the answer it waited
+/// for, instead of waiting a quarter of an hour.
+#[test]
+fn meteo_asks_again_after_a_reload() {
+    let src = include_str!("../../../examples/profile/scripts/meteo.luau");
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    let mut b = binding("meteo");
+    b.params.insert("latitude".into(), toml::Value::Float(45.7));
+    b.params.insert("longitude".into(), toml::Value::Float(3.1));
+    h.sync(&[b.clone()], &|_| Ok(src.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, 1);
+    // Reloaded before the answer came: its callback is dropped.
+    let edited = format!("-- v2\n{src}");
+    h.sync(&[b.clone()], &move |_| Ok(edited.clone()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, 2, "asked again");
+    // Answered (a failure, offline): a reload then waits for the next quarter.
+    for _ in 0..3 {
+        h.tick(Instant::now(), &[]);
+    }
+    h.sync(&[b], &|_| Ok(src.into()), &[]);
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, 2, "no request in flight: no new one");
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
+}

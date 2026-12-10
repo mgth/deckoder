@@ -32,24 +32,25 @@ pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
 }
 
 /// Checks that `path`, a file of a directory of the profile `root`, stays in
-/// that directory once symbolic links are followed. What does not exist yet is
-/// accepted: the editor creates it there.
+/// it once symbolic links are followed: the directory must lead somewhere
+/// inside the profile (`scripts` may be a link to `shared/scripts`), and the
+/// file somewhere inside that directory (a link to a file of a subdirectory is
+/// fine). What does not exist yet is accepted: the editor creates it there.
 pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
     let outside = || "lien symbolique vers l'extérieur du profil, refusé".to_owned();
-    let (Some(dir), Some(kind)) = (path.parent(), path.parent().and_then(Path::file_name)) else {
+    let Some(dir) = path.parent().filter(|d| d.file_name().is_some()) else {
         return Err(outside());
     };
     let Some(root) = resolve(root)? else {
         return Ok(());
     };
-    let expected = root.join(kind);
-    match resolve(dir)? {
-        Some(d) if d == expected => {}
+    let dir = match resolve(dir)? {
+        Some(d) if d.starts_with(&root) => d,
         Some(_) => return Err(outside()),
         None => return Ok(()),
-    }
+    };
     match resolve(path)? {
-        Some(f) if f.parent() == Some(expected.as_path()) => Ok(()),
+        Some(f) if f.starts_with(&dir) && f != dir => Ok(()),
         Some(_) => Err(outside()),
         None => Ok(()),
     }
@@ -1223,9 +1224,37 @@ mod tests {
             assert!(script_file(&profile, name).is_err(), "{name}");
         }
         assert!(script_file(&profile, "alias").is_ok());
+        // A link to a file of a subdirectory of `scripts/`.
+        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
+        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
+        symlink("outils/minuteur.luau", dir.join("scripts/minuteur.luau")).unwrap();
+        assert!(script_file(&profile, "minuteur").is_ok());
         // Reached through a link to the profile itself: still inside.
         symlink(&dir, tmp.path().join("raccourci")).unwrap();
         assert!(script_file(&empty_profile(&tmp.path().join("raccourci")), "horloge").is_ok());
+
+        // Directories that are links to other directories of the profile.
+        let shared = tmp.path().join("partagé");
+        std::fs::create_dir_all(shared.join("shared/scripts")).unwrap();
+        std::fs::create_dir_all(shared.join("shared/layers")).unwrap();
+        std::fs::write(shared.join("shared/scripts/horloge.luau"), "return {}\n").unwrap();
+        std::fs::write(shared.join("shared/layers/Pavé.luau"), "return {}\n").unwrap();
+        symlink("shared/scripts", shared.join("scripts")).unwrap();
+        symlink("shared/layers", shared.join("layers")).unwrap();
+        let profile = empty_profile(&shared);
+        for name in ["horloge", "layers/Pavé", "neuf"] {
+            assert!(script_file(&profile, name).is_ok(), "{name}");
+        }
+        // But a file there that leads out of the directory is still refused.
+        symlink(outside.join("x.luau"), shared.join("shared/scripts/x.luau")).unwrap();
+        symlink(
+            "../layers/Pavé.luau",
+            shared.join("shared/scripts/voisin.luau"),
+        )
+        .unwrap();
+        for name in ["x", "voisin"] {
+            assert!(script_file(&profile, name).is_err(), "{name}");
+        }
 
         // A script opened before its directory became a link is not written
         // there.

@@ -98,6 +98,9 @@ pub type ClientId = u64;
 pub enum ServerEvent {
     Connected(ClientId),
     Request(ClientId, Request),
+    /// The client closed its connection, or it broke: what it started (keys
+    /// held down) is to be called off.
+    Disconnected(ClientId),
 }
 
 /// Listening socket plus the connected clients' write halves.
@@ -236,6 +239,7 @@ impl Server {
                             }
                         }
                         registry.lock().unwrap().retain(|(c, _)| *c != id);
+                        let _ = events.send(wrap(ServerEvent::Disconnected(id)));
                     });
                 }
             })
@@ -395,13 +399,16 @@ mod tests {
             op: LayerOp::Show,
             layer: "Dev".into()
         }));
-        // The AlreadyRunning probe above connected too: the client is the last one.
-        let mut last = None;
+        // The AlreadyRunning probe above connected too, and its disconnection
+        // may be reported before or after the client connects: the client is
+        // the last one connected when its request arrives.
+        let mut alive = Vec::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
-                ServerEvent::Connected(c) => last = Some(c),
+                ServerEvent::Connected(c) => alive.push(c),
+                ServerEvent::Disconnected(c) => alive.retain(|&a| a != c),
                 ServerEvent::Request(c, Request::Layer { layer, .. }) => {
-                    assert_eq!((Some(c), layer.as_str()), (last, "Dev"));
+                    assert_eq!((Some(&c), layer.as_str()), (alive.last(), "Dev"));
                     break;
                 }
                 other => panic!("{other:?}"),
@@ -416,6 +423,22 @@ mod tests {
             nrx.recv_timeout(Duration::from_secs(3)).unwrap(),
             Some(notice)
         );
+        // A client that goes away is reported, so that its keys held are
+        // called off.
+        let raw = UnixStream::connect(&path).unwrap();
+        let id = loop {
+            if let ServerEvent::Connected(c) = rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                break c;
+            }
+        };
+        drop(raw);
+        loop {
+            if let ServerEvent::Disconnected(c) = rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                && c == id
+            {
+                break;
+            }
+        }
         let mode = std::fs::metadata(path.parent().unwrap())
             .unwrap()
             .permissions()
