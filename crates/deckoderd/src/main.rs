@@ -8,7 +8,6 @@
 //! deckoderd luau-defs [-o file]        type definitions of the script API, for luau-lsp
 //! ```
 
-use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -18,8 +17,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
-use deckoder_engine::{Engine, Grid, Network, favicon};
-use deckoder_ipc::{ClientId, InstanceLock, Notice, Request, Server, ServerEvent};
+use deckoder_engine::{Engine, Grid, Input, Network, favicon};
+use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
 use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
@@ -288,35 +287,6 @@ fn snapshot(
     Ok(())
 }
 
-/// Keys held down through the editor, by client: a client that goes away
-/// never sends their release, so its presses are called off.
-#[derive(Default)]
-struct RemotePresses(HashMap<ClientId, BTreeSet<Pos>>);
-
-impl RemotePresses {
-    /// `pos` went down, pressed by `client`, or by the deck for `None`: the
-    /// press held there is now theirs (the engine ends the previous one).
-    fn press(&mut self, client: Option<ClientId>, pos: Pos) {
-        self.release(pos);
-        if let Some(c) = client {
-            self.0.entry(c).or_default().insert(pos);
-        }
-    }
-
-    /// `pos` went up, whoever released it.
-    fn release(&mut self, pos: Pos) {
-        self.0.retain(|_, held| {
-            held.remove(&pos);
-            !held.is_empty()
-        });
-    }
-
-    /// The keys `client` still holds, now forgotten.
-    fn take(&mut self, client: ClientId) -> BTreeSet<Pos> {
-        self.0.remove(&client).unwrap_or_default()
-    }
-}
-
 /// Everything the daemon's main loop reacts to.
 enum Event {
     Device(DeviceEvent),
@@ -426,7 +396,6 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     };
     let mut last_stack = stack_notice(&engine);
     let mut reload_at: Option<Instant> = None;
-    let mut remote = RemotePresses::default();
     loop {
         // Wake up for the next script tick, and at least every 50 ms for the
         // file watcher.
@@ -447,8 +416,9 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.broadcast(&device_notice);
             }
             Ok(Event::Device(DeviceEvent::Disconnected)) => {
-                // Keys held when the deck went away will never be released.
-                engine.release_all();
+                // Keys held when the deck went away will never be released;
+                // those an editor holds still will be.
+                engine.cancel_from(Input::Deck);
                 device_notice = Notice::Device {
                     connected: false,
                     model: None,
@@ -467,33 +437,19 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 let _ = commands.send(DeviceCommand::SetBrightness(b));
             }
             Ok(Event::Device(DeviceEvent::Failed(e))) => bail!("Stream Deck : {e}"),
-            Ok(Event::Device(DeviceEvent::KeyDown(i))) => {
-                remote.press(None, Pos::from_index(i as usize, engine.grid().cols));
-                engine.key_down(i as usize);
-            }
-            Ok(Event::Device(DeviceEvent::KeyUp(i))) => {
-                remote.release(Pos::from_index(i as usize, engine.grid().cols));
-                engine.key_up(i as usize);
-            }
+            Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
+            Ok(Event::Device(DeviceEvent::KeyUp(i))) => engine.key_up(i as usize),
             Ok(Event::Ipc(ServerEvent::Connected(id))) => {
                 server.send_to(id, &device_notice);
                 server.send_to(id, &last_stack);
             }
             Ok(Event::Ipc(ServerEvent::Disconnected(id))) => {
                 // The editor went away with keys held: no release will come.
-                for pos in remote.take(id) {
-                    engine.cancel(pos);
-                }
+                engine.cancel_from(Input::Client(id));
             }
             Ok(Event::Ipc(ServerEvent::Request(id, req))) => match req {
-                Request::Press { pos } => {
-                    remote.press(Some(id), pos);
-                    engine.press(pos);
-                }
-                Request::Release { pos } => {
-                    remote.release(pos);
-                    engine.release(pos);
-                }
+                Request::Press { pos } => engine.press_from(Input::Client(id), pos),
+                Request::Release { pos } => engine.release_from(Input::Client(id), pos),
                 Request::Layer { op, layer } => engine.layer_op(op, &layer),
                 Request::RefreshFavicon { url } => engine.refresh_favicon(&url),
                 Request::SecretsChanged => engine.forget_secrets(),
@@ -695,6 +651,38 @@ mod tests {
         assert!(!check(dir.to_path_buf()).unwrap());
     }
 
+    /// An image inside a visible SVG icon whose header reads but whose pixels
+    /// do not (a truncated PNG) is a problem of the key too: the deck draws
+    /// the icon without it.
+    #[test]
+    fn check_sees_broken_images_of_an_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,3\"]\nicon = \"icons/cadre.svg\"\n",
+        );
+        write(
+            dir,
+            "icons/cadre.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="coupee.png"/></svg>"#,
+        );
+        // A PNG cut after its header: the signature and IHDR, 8 by 8 RGBA.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 8, 8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        std::fs::write(dir.join("icons/coupee.png"), png).unwrap();
+        let (_, problems) = find_problems(open(dir).unwrap());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("touche 1,3 : ") && problems[0].contains("« coupee.png »"),
+            "{problems:?}"
+        );
+        assert!(!check(dir.to_path_buf()).unwrap());
+    }
+
     /// Two layers of an exclusive group in the start-up stack: only the one the
     /// daemon shows is announced as visible.
     #[test]
@@ -721,24 +709,5 @@ mod tests {
         };
         assert!(visible("Main") && visible("B"), "{lines:?}");
         assert!(!visible("A"), "{lines:?}");
-    }
-
-    /// An editor that goes away calls off the keys it still holds, not those
-    /// released since, nor those the deck or another editor pressed since.
-    #[test]
-    fn editors_that_leave_call_off_their_keys() {
-        let (a, b, c) = (Pos::new(0, 0), Pos::new(0, 1), Pos::new(1, 0));
-        let mut r = RemotePresses::default();
-        for pos in [a, b, c] {
-            r.press(Some(1), pos);
-        }
-        r.press(None, b);
-        r.press(Some(2), c);
-        r.release(a);
-        assert!(r.take(1).is_empty());
-        r.press(Some(1), a);
-        assert_eq!(r.take(1), BTreeSet::from([a]));
-        assert!(r.take(1).is_empty());
-        assert_eq!(r.take(2), BTreeSet::from([c]));
     }
 }

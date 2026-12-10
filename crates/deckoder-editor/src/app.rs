@@ -259,7 +259,8 @@ impl EditorApp {
     }
 
     /// Replaces a generated layer by a written copy of what it shows now. Saving
-    /// writes `layers/<name>.toml` and keeps the script as `<name>.luau.bak`.
+    /// writes `layers/<name>.toml` and keeps the script aside as
+    /// `<name>.luau.bak` (`.bak.<n>` when that name is taken).
     fn convert_layer(&mut self, name: &str) {
         let Some(mut layer) = self.engine.profile().layers.get(name).cloned() else {
             return;
@@ -270,7 +271,7 @@ impl EditorApp {
             p.layers.insert(n, layer);
         });
         self.info(format!(
-            "« {name} » est maintenant un calque écrit, layers/{name}.toml ; le script est gardé en {name}.luau.bak (Ctrl+Z le remet)"
+            "« {name} » est maintenant un calque écrit, layers/{name}.toml ; le script est gardé de côté ({name}.luau.bak, Ctrl+Z le remet)"
         ));
     }
 

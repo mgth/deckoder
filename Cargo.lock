@@ -774,6 +774,7 @@ dependencies = [
  "deckoder-render",
  "deckoder-script",
  "image",
+ "tempfile",
  "toml",
  "tracing",
 ]
@@ -820,10 +821,13 @@ version = "0.1.0"
 dependencies = [
  "deckoder-model",
  "freedesktop-icons",
+ "gif",
  "image",
+ "image-webp",
  "resvg",
  "tempfile",
  "tracing",
+ "zune-jpeg",
 ]
 
 [[package]]

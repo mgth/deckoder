@@ -24,7 +24,8 @@ return {
         st.appui, st.remis = nil, false
     end,
 
-    -- Appui interrompu (deck débranché, session verrouillée) : oublié, sans
+    -- Appui interrompu (deck débranché, session verrouillée, touche modifiée
+    -- pendant l'appui) : oublié, sans
     -- compter ni remettre à zéro.
     cancel = function(key)
         key.state.appui, key.state.remis = nil, false

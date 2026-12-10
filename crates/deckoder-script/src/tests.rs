@@ -1583,6 +1583,78 @@ fn rebuilt_keys_forget_the_press() {
     }
 }
 
+/// The supplied counter and stopwatch rebuilt while held (new source, new
+/// parameters): the old code calls the press off, so the release that never
+/// comes leaves no long-press mark for the next tick to act on.
+#[test]
+fn rebuilt_examples_forget_the_press() {
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    for (name, src) in [
+        (
+            "compteur",
+            include_str!("../../../examples/profile/scripts/compteur.luau"),
+        ),
+        (
+            "chrono",
+            include_str!("../../../examples/profile/scripts/chrono.luau"),
+        ),
+    ] {
+        for change in ["source", "params"] {
+            let mut h = ScriptHost::new();
+            let start = Instant::now();
+            set_clock(&h, start, 10);
+            let mut b = binding(name);
+            h.sync(std::slice::from_ref(&b), &|_| Ok(src.into()), &[]);
+            // Counted once, or started; then held.
+            h.press("Main", at.1, &[]);
+            h.release("Main", at.1, &[]);
+            h.press("Main", at.1, &[]);
+            let new = if change == "source" {
+                format!("-- v2\n{src}")
+            } else {
+                b.params.insert("titre".into(), "Autre".into());
+                src.to_owned()
+            };
+            h.sync(&[b], &move |_| Ok(new.clone()), &[]);
+            assert!(!h.release("Main", at.1, &[]), "{name} {change}");
+            // Long after: a press still marked would reset the key.
+            set_clock(&h, start, 20);
+            h.tick(start + Duration::from_secs(60), &[]);
+            let state: Table = h.instances[&at].key.raw_get("state").unwrap();
+            assert_eq!(state.raw_get::<Value>("appui").unwrap(), Value::Nil);
+            if name == "compteur" {
+                assert_eq!(state.raw_get::<i64>("n").unwrap(), 1, "{change}");
+            } else {
+                assert!(state.raw_get::<f64>("depart").is_ok(), "still running");
+            }
+            assert!(h.take_effects().is_empty());
+            assert!(h.errors().is_empty(), "{:?}", h.errors());
+        }
+    }
+}
+
+/// A key that goes away while held (its binding removed) calls its press off
+/// too: here the script counts the keys held among all of its keys.
+#[test]
+fn removed_keys_call_off_their_press() {
+    let src = "local tenues = 0
+        return { press = function(key) tenues += 1 end,
+            release = function(key) tenues -= 1 end,
+            cancel = function(key) tenues -= 1 end,
+            tick = function(key) key.text = tostring(tenues) end }";
+    let mut h = ScriptHost::new();
+    let other = Binding {
+        pos: Pos::new(0, 1),
+        ..binding("s")
+    };
+    h.sync(&[binding("s"), other.clone()], &|_| Ok(src.into()), &[]);
+    h.press("Main", Pos::new(0, 0), &[]);
+    h.sync(std::slice::from_ref(&other), &|_| Ok(src.into()), &[]);
+    h.tick(Instant::now() + Duration::from_secs(1), &[]);
+    let shown = h.overlay("Main", Pos::new(0, 1)).unwrap().text.clone();
+    assert_eq!(shown.as_deref(), Some("0"));
+}
+
 /// The requests `cancel` asks for are dropped like its deck actions: none is
 /// sent, none is answered.
 #[test]
@@ -1732,6 +1804,58 @@ fn pve_forgets_the_answer_of_other_params() {
     let before = h.next_request;
     h.tick(Instant::now(), &[]);
     assert_eq!(h.next_request, before + 1, "asked again at once");
+}
+
+/// A Proxmox key given another API token forgets the VM the old one found:
+/// the token counts by its ID (`user@realm!name`, what Proxmox grants rights
+/// to), whichever keyring entry holds it, and its secret is never kept.
+#[test]
+fn pve_forgets_the_answer_of_another_token() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    h.set_secret_reader(Box::new(|name| {
+        Ok(match name {
+            "pve-a" => Some("deck@pve!a=1111".into()),
+            "pve-a2" => Some("deck@pve!a=2222".into()),
+            "pve-b" => Some("deck@pve!b=3333".into()),
+            _ => None,
+        })
+    }));
+    let binding_for = |secret: &str| {
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), "https://pve1:8006".into());
+        b.params.insert("vm".into(), "101".into());
+        b.params.insert("jeton".into(), secret.into());
+        b
+    };
+    let opened = |h: &mut ScriptHost| {
+        h.press("Main", Pos::new(0, 0), &[]);
+        h.release("Main", Pos::new(0, 0), &[]);
+        match &h.take_effects()[..] {
+            [Action::Open { target, .. }] => target.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let answered = |h: &ScriptHost| {
+        let state: Table = h.instances[&at].key.raw_get("state").unwrap();
+        let etat = h.lua.create_table().unwrap();
+        etat.raw_set("vm", "qemu/101").unwrap();
+        state.raw_set("etat", etat).unwrap();
+        state
+    };
+    h.sync(&[binding_for("pve-a")], &|_| Ok(src.into()), &[]);
+    let state = answered(&h);
+    // Another entry holding the same token: the answer still holds.
+    h.sync(&[binding_for("pve-a2")], &|_| Ok(src.into()), &[]);
+    assert!(opened(&mut h).contains("qemu%2F101"));
+    let pour: String = state.raw_get("pour").unwrap();
+    assert!(!pour.contains("1111") && !pour.contains("2222"), "{pour}");
+    // Another token: it may not see that VM.
+    h.sync(&[binding_for("pve-b")], &|_| Ok(src.into()), &[]);
+    assert_eq!(opened(&mut h), "https://pve1:8006");
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
 }
 
 /// The weather key asks again after a reload dropped the answer it waited
