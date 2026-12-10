@@ -266,11 +266,17 @@ impl Renderer {
         }
         let fonts = &self.fonts;
         let entry = self.inline.entry(key).or_insert_with(|| {
-            match svg_tree(svg.as_bytes(), Resources::Embedded, fonts) {
-                Ok((tree, problems)) => Some(Rc::new(Loaded {
-                    icon: Icon::Svg(Box::new(tree)),
-                    problems,
-                })),
+            match svg_tree(svg.as_bytes(), Resources::Inline, fonts) {
+                Ok((tree, problems)) => {
+                    // Logged here, once per load, not at each frame drawn.
+                    for p in &problems {
+                        tracing::warn!("icône SVG : {p}");
+                    }
+                    Some(Rc::new(Loaded {
+                        icon: Icon::Svg(Box::new(tree)),
+                        problems,
+                    }))
+                }
                 Err(e) => {
                     tracing::warn!("icône SVG : {e}");
                     None
@@ -413,9 +419,13 @@ impl Renderer {
 enum Resources<'a> {
     /// Files, relative paths starting at this directory: an icon chosen locally.
     Local(&'a Path),
-    /// Only images embedded as `data:` URLs: markup written by a script, a
-    /// site's downloaded icon.
-    Embedded,
+    /// Only images embedded as `data:` URLs, those that cannot be decoded
+    /// reported: markup written by a script or a profile.
+    Inline,
+    /// Only images embedded as `data:` URLs, those that cannot be decoded
+    /// dropped without a word: a site's downloaded icon, which the user did
+    /// not write and cannot fix.
+    Downloaded,
 }
 
 /// Directory of the site icons that deckoder downloads; the same rule as
@@ -429,9 +439,11 @@ fn default_downloads_dir() -> Option<PathBuf> {
 }
 
 /// Parses an SVG; its text uses the system fonts, its images come from
-/// `resources`. Also returns the images of a local SVG that could not be
-/// loaded or decoded (usvg and resvg skip them and only log it); a downloaded
-/// one is refused local files on purpose, which is no problem to report.
+/// `resources`. Also returns the images of a local SVG or of SVG markup that
+/// could not be loaded or decoded (usvg and resvg skip them and only log it);
+/// markup and a downloaded SVG are refused local files on purpose, which is
+/// no problem to report, and a downloaded SVG's own broken images are none
+/// either.
 fn svg_tree(
     data: &[u8],
     resources: Resources,
@@ -440,7 +452,7 @@ fn svg_tree(
     let opt = usvg::Options {
         resources_dir: match resources {
             Resources::Local(dir) => Some(dir.to_path_buf()),
-            Resources::Embedded => None,
+            Resources::Inline | Resources::Downloaded => None,
         },
         ..Default::default()
     };
@@ -449,44 +461,42 @@ fn svg_tree(
         font: fonts,
         ..Default::default()
     };
-    match resources {
-        Resources::Embedded => {
-            // The default resolver reads any path the SVG names.
-            resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    let (by_name, by_data) = (
+        usvg::ImageHrefResolver::default_string_resolver(),
+        usvg::ImageHrefResolver::default_data_resolver(),
+    );
+    let report = !matches!(resources, Resources::Downloaded);
+    let found = &failures;
+    // Copied into both resolvers.
+    let failed = move |problem: String| {
+        if report {
+            found
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(problem);
         }
-        Resources::Local(_) => {
-            let (by_name, by_data) = (
-                usvg::ImageHrefResolver::default_string_resolver(),
-                usvg::ImageHrefResolver::default_data_resolver(),
-            );
-            let failures = &failures;
-            // Copied into both resolvers.
-            let failed = move |problem: String| {
-                failures
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(problem);
-            };
-            // usvg reads only the header of a raster image; one whose pixels
-            // cannot be decoded is dropped here, as resvg would skip it.
-            resolvers.image_href = usvg::ImageHrefResolver {
-                resolve_string: Box::new(move |href, opt, r| {
-                    let image = by_name(href, opt, r).filter(decodes);
-                    if image.is_none() {
-                        failed(format!("image « {href} » introuvable ou illisible"));
-                    }
-                    image
-                }),
-                resolve_data: Box::new(move |mime, data, opt, r| {
-                    let image = by_data(mime, data, opt, r).filter(decodes);
-                    if image.is_none() {
-                        failed(format!("image intégrée ({mime}) illisible"));
-                    }
-                    image
-                }),
-            };
+    };
+    // usvg reads only the header of a raster image; one whose pixels cannot
+    // be decoded is dropped here, as resvg would skip it (with a log line at
+    // each frame).
+    resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
+        let image = by_data(mime, data, opt, r).filter(decodes);
+        if image.is_none() {
+            failed(format!("image intégrée ({mime}) illisible"));
         }
-    }
+        image
+    });
+    resolvers.image_href.resolve_string = match resources {
+        // The default resolver reads any path the SVG names.
+        Resources::Inline | Resources::Downloaded => Box::new(|_, _, _| None),
+        Resources::Local(_) => Box::new(move |href, opt, r| {
+            let image = by_name(href, opt, r).filter(decodes);
+            if image.is_none() {
+                failed(format!("image « {href} » introuvable ou illisible"));
+            }
+            image
+        }),
+    };
     let tree = usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())?;
     drop(resolvers);
     Ok((
@@ -542,7 +552,7 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
     if ext == "svg" || ext == "svgz" {
         let resources = match path.parent() {
             Some(dir) if trusted => Resources::Local(dir),
-            _ => Resources::Embedded,
+            _ => Resources::Downloaded,
         };
         let (tree, problems) = svg_tree(&data, resources, fonts)?;
         return Ok(Loaded {
@@ -988,6 +998,52 @@ mod tests {
                 "{ext}: {w:?}"
             );
         }
+    }
+
+    /// SVG markup (from a script, an appearance) with an embedded image that
+    /// does not decode reports it, logged once however often it is drawn; a
+    /// downloaded SVG with the same image draws without it and without a
+    /// word, as the user cannot fix it. Neither reads local files.
+    #[test]
+    fn broken_images_embedded_in_markup_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let svg = |data: &[u8]| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{}"/></svg>"#,
+                base64(data)
+            )
+        };
+        let (whole, cut) = (svg(&png), svg(&png[..png.len() * 2 / 3]));
+        std::fs::write(cache.join("site.svg"), &cut).unwrap();
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            (out.resource_warnings, out.image.get_pixel(24, 24).0)
+        };
+        assert_eq!(draw(whole.clone()), (Vec::new(), [0, 0, 255, 255]));
+        for _ in 0..2 {
+            let (w, centre) = draw(cut.clone());
+            assert!(w.len() == 1 && w[0].contains("image/png"), "{w:?}");
+            assert_eq!(centre, [0, 0, 0, 255], "drawn without the image");
+        }
+        let (w, centre) = draw(cache.join("site.svg").display().to_string());
+        assert_eq!((w, centre), (Vec::new(), [0, 0, 0, 255]));
+        assert_eq!(r.inline.len(), 2, "each markup loaded once");
     }
 
     fn base64(data: &[u8]) -> String {

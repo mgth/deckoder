@@ -19,55 +19,65 @@ pub fn layer_script(layer: &str) -> String {
 /// File of a script: `scripts/<name>.luau`, or `layers/<layer>.luau` for a
 /// layer generator. The name is checked as the engine checks it: a simple file
 /// name, so that the path stays in the directory of its kind. On disk, neither
-/// that directory nor an existing file may lead out of it through a symbolic
-/// link (an imported profile could hold one). The path returned is where such
-/// links lead: writing there keeps an alias a link to the file it shares.
+/// that directory nor the file may be a symbolic link (see [`confined`]).
 pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
     let path = match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
         Some(layer) if valid_layer_name(layer) => profile.layer_script_path(layer),
         None if valid_layer_name(name) => profile.script_path(name),
         _ => return Err(format!("nom de script invalide : « {name} »")),
     };
-    confined(&profile.dir, &path).map_err(|e| format!("{} : {e}", script_display(name)))
+    confined(&profile.dir, &path).map_err(|e| format!("{} : {e}", script_display(name)))?;
+    Ok(path)
 }
 
-/// Checks that `path`, a file of a directory of the profile `root`, stays in
-/// it once symbolic links are followed: the directory must lead somewhere
-/// inside the profile (`scripts` may be a link to `shared/scripts`), and the
-/// file somewhere inside that directory (a link to a file of a subdirectory is
-/// fine). What does not exist yet is accepted: the editor creates it there.
-/// Returns the file the checks were made on, links followed: the one to read
-/// or write, rather than the link, which writing would replace.
-pub(crate) fn confined(root: &Path, path: &Path) -> Result<PathBuf, String> {
-    let outside = || "lien symbolique vers l'extérieur du profil, refusé".to_owned();
-    let (Some(dir), Some(file)) = (
-        path.parent().filter(|d| d.file_name().is_some()),
-        path.file_name(),
-    ) else {
-        return Err(outside());
+/// Checks that `path`, a file of the directory `<root>/<kind>` of a profile,
+/// is reached without any symbolic link inside the profile: neither the
+/// directory nor the file may be one. An imported profile could hold links
+/// that lead out of it, or give one file two names (two buffers, two
+/// backups); the editor refuses them all. The profile itself may be reached
+/// through links. What does not exist yet is accepted: the editor creates it
+/// there, as a plain directory or file.
+pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
+    let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
+        return Err(format!("{} : chemin invalide", path.display()));
     };
-    let Some(root) = resolve(root)? else {
-        return Ok(path.to_path_buf());
+    let Some(kind) = dir.file_name().filter(|_| dir.parent() == Some(root)) else {
+        return Err(format!("{} : hors du profil", path.display()));
     };
-    let dir = match resolve(dir)? {
-        Some(d) if d.starts_with(&root) => d,
-        Some(_) => return Err(outside()),
-        None => return Ok(path.to_path_buf()),
+    let shown = Path::new(kind).join(file);
+    let link = |p: &Path| format!("lien symbolique refusé : {}", p.display());
+    match kind_of(dir)? {
+        None => return Ok(()),
+        Some(t) if t.is_symlink() => return Err(link(Path::new(kind))),
+        Some(t) if !t.is_dir() => {
+            return Err(format!(
+                "{} n'est pas un dossier",
+                Path::new(kind).display()
+            ));
+        }
+        Some(_) => {}
+    }
+    let canonical = |p: &Path| {
+        p.canonicalize()
+            .map_err(|e| format!("{} : {e}", p.display()))
     };
-    match resolve(path)? {
-        Some(f) if f.starts_with(&dir) && f != dir => Ok(f),
-        Some(_) => Err(outside()),
-        None => Ok(dir.join(file)),
+    if canonical(dir)? != canonical(root)?.join(kind) {
+        return Err(format!("{} : hors du profil", Path::new(kind).display()));
+    }
+    match kind_of(path)? {
+        None => Ok(()),
+        Some(t) if t.is_symlink() => Err(link(&shown)),
+        Some(t) if !t.is_file() => Err(format!("{} n'est pas un fichier", shown.display())),
+        Some(_) => Ok(()),
     }
 }
 
-/// Where `p` leads once symbolic links are followed; `None` if nothing is
-/// there. A link that leads nowhere is an error, not an absent file.
-fn resolve(p: &Path) -> Result<Option<PathBuf>, String> {
+/// What `p` itself is, links not followed; `None` if nothing is there.
+fn kind_of(p: &Path) -> Result<Option<std::fs::FileType>, String> {
     match std::fs::symlink_metadata(p) {
-        Ok(_) => p.canonicalize().map(Some).map_err(|e| e.to_string()),
+        Ok(m) => Ok(Some(m.file_type())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e.to_string()),
+        Err(e) => Err(format!("{} : {e}", p.display())),
     }
 }
 
@@ -153,6 +163,19 @@ impl Scripts {
         self.open(profile, name)
     }
 
+    /// Unsaved texts of the layer generators, by layer name: what saving
+    /// keeps aside when their layer is no longer generated.
+    pub fn generator_texts(&self) -> HashMap<String, String> {
+        self.buffers
+            .iter()
+            .filter(|(_, b)| b.is_dirty())
+            .filter_map(|(n, b)| {
+                let layer = n.strip_prefix(&format!("{LAYERS_DIR}/"))?;
+                Some((layer.to_owned(), b.text.clone()))
+            })
+            .collect()
+    }
+
     /// Unsaved texts, to run in the preview instead of the files.
     pub fn sources(&self) -> HashMap<String, String> {
         self.buffers
@@ -196,7 +219,8 @@ impl Scripts {
     /// Writes the changed scripts; returns how many. The generator of a layer
     /// that is not generated in `profile` (converted to a written layer,
     /// deleted, or whose creation was undone) is dropped, not written: its file
-    /// would sit next to the layer's own, or bring a deleted layer back.
+    /// would sit next to the layer's own, or bring a deleted layer back. Its
+    /// unsaved text was kept aside by [`crate::doc::Document::save`] first.
     pub fn save(&mut self, profile: &Profile) -> std::io::Result<usize> {
         self.buffers.retain(
             |name, _| match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
@@ -224,6 +248,12 @@ impl Scripts {
             n += 1;
         }
         Ok(n)
+    }
+
+    /// Types `text` in the open buffer `name`, as the code panel would.
+    #[cfg(test)]
+    pub(crate) fn set_text(&mut self, name: &str, text: &str) {
+        self.buffers.get_mut(name).expect("buffer opened").text = text.into();
     }
 
     /// Takes the files as they are on disk, dropping unsaved text.
@@ -288,7 +318,7 @@ fs.exists("chemin")
 print(…) → journal du démon"##;
 
 /// Text of a new layer generator.
-const LAYER_TEMPLATE: &str = r#"-- Calque généré : ce script décrit les touches du calque.
+pub(crate) const LAYER_TEMPLATE: &str = r#"-- Calque généré : ce script décrit les touches du calque.
 -- pos(ligne, colonne) donne la clé "ligne,colonne" ; layer.rows, layer.cols ;
 -- fs.list("dossier") liste un dossier du profil.
 
@@ -1208,10 +1238,11 @@ mod tests {
         assert_eq!(s.save(&profile).unwrap(), 0);
     }
 
-    /// A directory or a file of the profile that is a symbolic link out of it
-    /// is neither read nor written; links that stay inside are followed.
+    /// A directory or a file of the profile that is a symbolic link is
+    /// neither read nor written, wherever it leads; only the profile itself
+    /// may be reached through a link.
     #[test]
-    fn script_links_out_of_the_profile_are_refused() {
+    fn script_links_are_refused() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let outside = tmp.path().join("ailleurs");
@@ -1219,38 +1250,39 @@ mod tests {
         let theirs = r#"return { button = { label = "Hors profil" } }"#;
         std::fs::write(outside.join("x.luau"), theirs).unwrap();
         std::fs::write(outside.join("Pavé.luau"), theirs).unwrap();
+        let refused = |profile: &Profile, name: &str| {
+            let mut s = Scripts::default();
+            let e = script_file(profile, name).unwrap_err();
+            assert!(e.contains("lien symbolique refusé"), "{name} : {e}");
+            assert!(s.open(profile, name).is_err(), "{name}");
+            assert!(s.button_type(profile, name).is_none(), "{name}");
+            assert!(s.open.is_none() && s.buffers.is_empty(), "{name}");
+        };
 
-        // The directories themselves are links.
+        // The directories themselves are links out.
         let linked = tmp.path().join("lié");
         std::fs::create_dir_all(&linked).unwrap();
         symlink(&outside, linked.join("scripts")).unwrap();
         symlink(&outside, linked.join("layers")).unwrap();
-        let profile = empty_profile(&linked);
-        let mut s = Scripts::default();
         for name in ["x", "layers/Pavé", "neuf"] {
-            assert!(script_file(&profile, name).is_err(), "{name}");
-            assert!(s.open(&profile, name).is_err(), "{name}");
-            assert!(s.button_type(&profile, name).is_none(), "{name}");
+            refused(&empty_profile(&linked), name);
         }
 
-        // A file that is a link out, or a link that leads nowhere.
+        // Files that are links: out, nowhere, or to another file inside.
         let dir = tmp.path().join("profil");
-        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
         std::fs::write(dir.join("scripts/horloge.luau"), "return {}\n").unwrap();
+        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
         symlink(outside.join("x.luau"), dir.join("scripts/x.luau")).unwrap();
         symlink(outside.join("absent.luau"), dir.join("scripts/mort.luau")).unwrap();
         symlink("horloge.luau", dir.join("scripts/alias.luau")).unwrap();
-        let profile = empty_profile(&dir);
-        for name in ["x", "mort"] {
-            assert!(script_file(&profile, name).is_err(), "{name}");
-        }
-        assert!(script_file(&profile, "alias").is_ok());
-        // A link to a file of a subdirectory of `scripts/`.
-        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
-        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
         symlink("outils/minuteur.luau", dir.join("scripts/minuteur.luau")).unwrap();
-        assert!(script_file(&profile, "minuteur").is_ok());
-        // Reached through a link to the profile itself: still inside.
+        let profile = empty_profile(&dir);
+        for name in ["x", "mort", "alias", "minuteur"] {
+            refused(&profile, name);
+        }
+        assert!(script_file(&profile, "horloge").is_ok());
+        // Reached through a link to the profile itself: accepted.
         symlink(&dir, tmp.path().join("raccourci")).unwrap();
         assert!(script_file(&empty_profile(&tmp.path().join("raccourci")), "horloge").is_ok());
 
@@ -1262,19 +1294,8 @@ mod tests {
         std::fs::write(shared.join("shared/layers/Pavé.luau"), "return {}\n").unwrap();
         symlink("shared/scripts", shared.join("scripts")).unwrap();
         symlink("shared/layers", shared.join("layers")).unwrap();
-        let profile = empty_profile(&shared);
         for name in ["horloge", "layers/Pavé", "neuf"] {
-            assert!(script_file(&profile, name).is_ok(), "{name}");
-        }
-        // But a file there that leads out of the directory is still refused.
-        symlink(outside.join("x.luau"), shared.join("shared/scripts/x.luau")).unwrap();
-        symlink(
-            "../layers/Pavé.luau",
-            shared.join("shared/scripts/voisin.luau"),
-        )
-        .unwrap();
-        for name in ["x", "voisin"] {
-            assert!(script_file(&profile, name).is_err(), "{name}");
+            refused(&empty_profile(&shared), name);
         }
 
         // A script opened before its directory became a link is not written
@@ -1414,31 +1435,37 @@ mod tests {
         assert!(params.is_empty(), "{params:?}");
     }
 
-    /// Editing through a file alias inside the profile writes its target:
-    /// the alias stays a link, and the files sharing the target see the edit.
+    /// A file has one name only: a second name made by a link inside the
+    /// profile is refused, so that no two buffers edit the same file.
     #[test]
-    fn saving_through_an_alias_writes_its_target() {
+    fn aliases_get_no_buffer_of_their_own() {
         use std::os::unix::fs::symlink;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
-        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
-        std::fs::create_dir_all(dir.join("layers/communs")).unwrap();
-        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
-        std::fs::write(dir.join("layers/communs/Pavé.luau"), "return {}\n").unwrap();
-        symlink("outils/minuteur.luau", dir.join("scripts/alias.luau")).unwrap();
-        symlink("communs/Pavé.luau", dir.join("layers/Pavé.luau")).unwrap();
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::create_dir_all(dir.join("layers")).unwrap();
+        std::fs::write(dir.join("scripts/minuteur.luau"), "return {}\n").unwrap();
+        std::fs::write(dir.join("layers/Pavé.luau"), "return {}\n").unwrap();
+        symlink("minuteur.luau", dir.join("scripts/alias.luau")).unwrap();
+        symlink("Pavé.luau", dir.join("layers/Double.luau")).unwrap();
         let mut profile = empty_profile(dir);
-        profile.add_layer("Pavé").unwrap();
-        profile.layers.get_mut("Pavé").unwrap().generated = true;
-        let mut s = Scripts::default();
-        for name in ["alias", "layers/Pavé"] {
-            s.open(&profile, name).unwrap();
-            s.buffers.get_mut(name).unwrap().text = "-- modifié\nreturn {}\n".into();
+        for name in ["Pavé", "Double"] {
+            profile.add_layer(name).unwrap();
+            profile.layers.get_mut(name).unwrap().generated = true;
         }
+        let mut s = Scripts::default();
+        for (target, alias) in [("minuteur", "alias"), ("layers/Pavé", "layers/Double")] {
+            s.open(&profile, target).unwrap();
+            s.buffers.get_mut(target).unwrap().text = "-- modifié\nreturn {}\n".into();
+            let e = s.open(&profile, alias).unwrap_err();
+            assert!(e.contains("lien symbolique refusé"), "{e}");
+            assert_eq!(s.open.as_deref(), Some(target));
+        }
+        assert_eq!(s.buffers.len(), 2);
         assert_eq!(s.save(&profile).unwrap(), 2);
         for (link, target) in [
-            ("scripts/alias.luau", "scripts/outils/minuteur.luau"),
-            ("layers/Pavé.luau", "layers/communs/Pavé.luau"),
+            ("scripts/alias.luau", "scripts/minuteur.luau"),
+            ("layers/Double.luau", "layers/Pavé.luau"),
         ] {
             let meta = std::fs::symlink_metadata(dir.join(link)).unwrap();
             assert!(meta.file_type().is_symlink(), "{link}");

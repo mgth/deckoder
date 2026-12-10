@@ -124,7 +124,10 @@ déconnecté, touche modifiée ou retirée pendant l'appui), la touche reçoit
 `cancel` au lieu de `release`, pour oublier l'appui sans agir ; ce que
 `cancel` demande au deck est ignoré et ses requêtes réseau ne partent pas.
 Une touche modifiée pendant l'appui le reçoit de l'ancienne version, avant
-`init` ; la nouvelle n'a ni l'appui ni son `release`.
+`init` ; la nouvelle n'a ni l'appui ni son `release`. Une touche tenue
+appartient à l'entrée qui l'a enfoncée (deck ou éditeur) : l'appui d'une autre
+entrée est ignoré jusqu'au relâchement, et un second appui de la même entrée
+sans relâchement entre les deux annule le premier (`cancel`).
 
 Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
 autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou
