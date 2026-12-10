@@ -16,7 +16,7 @@ use std::time::Duration;
 use deckoder_model::is_web_url;
 use ureq::http::Uri;
 
-use crate::net::{MAX_BODY, send};
+use crate::net::{MAX_BODY, SendError, send};
 
 /// Time allowed for each download.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -219,7 +219,8 @@ pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
         _ => return Err(format!("adresse invalide : {url}")),
     };
     // The address reached is kept even when the page itself is refused or
-    // unreadable: an http home moved to https gets its icons over https.
+    // unreadable, or when that address does not answer: an http home moved to
+    // https gets its icons over https.
     let (reached, page, mut last) = match get(&home, "text/html,application/xhtml+xml") {
         Ok((uri, Ok(body))) => (
             Some(uri),
@@ -283,11 +284,19 @@ fn candidates(home: &Uri, reached: Option<&Uri>, html: Option<&str>) -> Vec<Stri
 type Answer = (Uri, Result<Vec<u8>, String>);
 
 /// GET `url`: the address reached after redirects, and the body or why there
-/// is none (an HTTP error, a body that cannot be read). Fails only when no
-/// address answered.
+/// is none (an HTTP error, a body that cannot be read, an address of the chain
+/// that did not answer or whose redirect was refused: an https one keeps the
+/// site on https). Fails only when no address was asked.
 fn get(url: &str, accept: &str) -> Result<Answer, String> {
     let headers = [("Accept".to_owned(), accept.to_owned())];
-    let (uri, mut resp) = send("GET", url, &headers, None, TIMEOUT)?;
+    let (uri, mut resp) = match send("GET", url, &headers, None, TIMEOUT) {
+        Ok(r) => r,
+        Err(SendError {
+            at: Some(at),
+            message,
+        }) => return Ok((at, Err(message))),
+        Err(SendError { at: None, message }) => return Err(message),
+    };
     if !resp.status().is_success() {
         return Ok((uri, Err(format!("HTTP {}", resp.status().as_u16()))));
     }
@@ -850,6 +859,42 @@ mod tests {
             assert_eq!(*from_paths.lock().unwrap(), ["/"], "{refused}");
             assert_eq!(*to_paths.lock().unwrap(), ["/login", "/favicon.ico"]);
         }
+    }
+
+    /// An http home moved to an https address that does not answer (here no
+    /// TLS at all, as a failed certificate): its `/favicon.ico` is asked over
+    /// https only, never on the http home.
+    #[test]
+    fn unanswered_https_targets_keep_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap().port();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let moved = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://127.0.0.1:{to}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (from, from_paths) = serve_answers(
+            vec![("/", moved.into_bytes()), ("/favicon.ico", ok(&png(8)))],
+            2,
+        );
+        let e = fetch(&format!("http://127.0.0.1:{from}/"), dir.path(), "s").unwrap_err();
+        assert!(
+            e.contains(&format!("https://127.0.0.1:{to}/favicon.ico")),
+            "{e}"
+        );
+        assert_eq!(*from_paths.lock().unwrap(), ["/"]);
+        // The page, then its favicon, both over https.
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(cached(dir.path(), "s"), None);
     }
 
     #[test]

@@ -117,12 +117,14 @@ changent : les champs posés par le script (`key.text`, `key.every`…) sont
 effacés, `key.params`, `key.pos` et `key.layer` sont remis d'après le profil,
 et `key.state` est conservé ; écrivez-le pour qu'il puisse repasser
 (`key.state.n = key.state.n or 0`). Les réponses réseau attendues par
-l'ancienne version ne viendront plus, et un appui en cours n'aura pas de
-`release` : `init` oublie ce que `key.state` en garde (requête « en cours »,
-réponse obtenue pour d'autres paramètres). Quand un appui est interrompu (deck
-débranché, session verrouillée, éditeur déconnecté), la touche reçoit `cancel`
-au lieu de `release`, pour oublier l'appui sans agir ; ce que `cancel` demande
-au deck est ignoré et ses requêtes réseau ne partent pas.
+l'ancienne version ne viendront plus : `init` oublie ce que `key.state` en
+garde (requête « en cours », réponse obtenue pour d'autres paramètres). Quand
+un appui est interrompu (deck débranché, session verrouillée, éditeur
+déconnecté, touche modifiée ou retirée pendant l'appui), la touche reçoit
+`cancel` au lieu de `release`, pour oublier l'appui sans agir ; ce que
+`cancel` demande au deck est ignoré et ses requêtes réseau ne partent pas.
+Une touche modifiée pendant l'appui le reçoit de l'ancienne version, avant
+`init` ; la nouvelle n'a ni l'appui ni son `release`.
 
 Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
 autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou

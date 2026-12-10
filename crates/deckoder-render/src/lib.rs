@@ -430,8 +430,8 @@ fn default_downloads_dir() -> Option<PathBuf> {
 
 /// Parses an SVG; its text uses the system fonts, its images come from
 /// `resources`. Also returns the images of a local SVG that could not be
-/// loaded (usvg skips them and only logs it); a downloaded one is refused
-/// local files on purpose, which is no problem to report.
+/// loaded or decoded (usvg and resvg skip them and only log it); a downloaded
+/// one is refused local files on purpose, which is no problem to report.
 fn svg_tree(
     data: &[u8],
     resources: Resources,
@@ -467,16 +467,18 @@ fn svg_tree(
                     .unwrap_or_else(|e| e.into_inner())
                     .push(problem);
             };
+            // usvg reads only the header of a raster image; one whose pixels
+            // cannot be decoded is dropped here, as resvg would skip it.
             resolvers.image_href = usvg::ImageHrefResolver {
                 resolve_string: Box::new(move |href, opt, r| {
-                    let image = by_name(href, opt, r);
+                    let image = by_name(href, opt, r).filter(decodes);
                     if image.is_none() {
                         failed(format!("image « {href} » introuvable ou illisible"));
                     }
                     image
                 }),
                 resolve_data: Box::new(move |mime, data, opt, r| {
-                    let image = by_data(mime, data, opt, r);
+                    let image = by_data(mime, data, opt, r).filter(decodes);
                     if image.is_none() {
                         failed(format!("image intégrée ({mime}) illisible"));
                     }
@@ -491,6 +493,40 @@ fn svg_tree(
         tree,
         failures.into_inner().unwrap_or_else(|e| e.into_inner()),
     ))
+}
+
+/// Whether resvg can draw `image`: usvg's resolvers accept a raster image
+/// on its header alone, resvg decodes its pixels when drawing and skips it,
+/// with a log line at each frame, if they are broken (a truncated file). Each
+/// format is decoded here by the decoder resvg uses for it, with its options.
+fn decodes(image: &usvg::ImageKind) -> bool {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    match image {
+        usvg::ImageKind::SVG(_) => true,
+        usvg::ImageKind::PNG(data) => Pixmap::decode_png(data).is_ok(),
+        usvg::ImageKind::JPEG(data) => {
+            let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+            let mut d =
+                zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(&data[..]), options);
+            d.decode_headers().is_ok()
+                && d.output_colorspace() == Some(ColorSpace::RGBA)
+                && d.decode().is_ok()
+        }
+        usvg::ImageKind::GIF(data) => {
+            let mut options = gif::DecodeOptions::new();
+            options.set_color_output(gif::ColorOutput::RGBA);
+            options
+                .read_info(&data[..])
+                .is_ok_and(|mut d| matches!(d.read_next_frame(), Ok(Some(_))))
+        }
+        usvg::ImageKind::WEBP(data) => {
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&data[..])).is_ok_and(|mut d| {
+                d.output_buffer_size()
+                    .is_some_and(|n| d.read_image(&mut vec![0; n]).is_ok())
+            })
+        }
+    }
 }
 
 /// Loads an SVG or raster icon; SVG text uses the system fonts. An SVG reads
@@ -876,6 +912,82 @@ mod tests {
         assert_eq!(draw(path(cache.join("ailleurs.svg"))), Vec::<String>::new());
         assert_eq!(draw(svg("voisin.png")), Vec::<String>::new());
         assert_eq!(r.icons.len(), 5, "each file loaded once");
+    }
+
+    /// An image of a local SVG whose header reads but whose pixels do not
+    /// decode (a truncated file), referenced or embedded, is reported as one
+    /// that is missing: resvg would skip it when drawing.
+    #[test]
+    fn broken_images_of_a_local_svg_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (w, h) = (16u32, 16u32);
+        let pixels = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x * 16) as u8, (y * 16) as u8, 90, 255])
+        });
+        let encoded = |format: image::ImageFormat| {
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(pixels.clone())
+                .to_rgb8()
+                .write_to(&mut std::io::Cursor::new(&mut out), format)
+                .unwrap();
+            out
+        };
+        let mut gif_data = Vec::new();
+        {
+            let mut rgba = pixels.clone().into_raw();
+            let frame = gif::Frame::from_rgba(w as u16, h as u16, &mut rgba);
+            let mut e = gif::Encoder::new(&mut gif_data, w as u16, h as u16, &[]).unwrap();
+            e.write_frame(&frame).unwrap();
+        }
+        let mut webp_data = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_data)
+            .encode(pixels.as_raw(), w, h, image_webp::ColorType::Rgba8)
+            .unwrap();
+        let images = [
+            ("png", encoded(image::ImageFormat::Png)),
+            ("jpg", encoded(image::ImageFormat::Jpeg)),
+            ("gif", gif_data),
+            ("webp", webp_data),
+        ];
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        let mut r = renderer();
+        let mut draw = |name: &str, svg: String| {
+            std::fs::write(dir.join(name), svg).unwrap();
+            let a = Appearance {
+                icon: Some(name.into()),
+                ..Default::default()
+            };
+            r.render(&a, dir, 48).resource_warnings
+        };
+        for (ext, data) in images {
+            let mime = if ext == "jpg" { "jpeg" } else { ext };
+            // Whole, the image is drawn without a word.
+            std::fs::write(dir.join(format!("bon.{ext}")), &data).unwrap();
+            let w = draw(&format!("bon-{ext}.svg"), svg(&format!("bon.{ext}")));
+            assert!(w.is_empty(), "{ext}: {w:?}");
+            let inline = format!("data:image/{mime};base64,{}", base64(&data));
+            let w = draw(&format!("bon-data-{ext}.svg"), svg(&inline));
+            assert!(w.is_empty(), "{ext}: {w:?}");
+            // Cut short: its header still reads.
+            let cut = &data[..data.len() * 2 / 3];
+            std::fs::write(dir.join(format!("coupe.{ext}")), cut).unwrap();
+            let w = draw(&format!("coupe-{ext}.svg"), svg(&format!("coupe.{ext}")));
+            assert!(
+                w.len() == 1 && w[0].contains(&format!("« coupe.{ext} »")),
+                "{ext}: {w:?}"
+            );
+            let inline = format!("data:image/{mime};base64,{}", base64(cut));
+            let w = draw(&format!("coupe-data-{ext}.svg"), svg(&inline));
+            assert!(
+                w.len() == 1 && w[0].contains(&format!("image/{mime}")),
+                "{ext}: {w:?}"
+            );
+        }
     }
 
     fn base64(data: &[u8]) -> String {

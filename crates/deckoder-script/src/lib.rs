@@ -28,8 +28,9 @@
 //! When its script is reloaded or its parameters change, a key is rebuilt: the
 //! fields the script set are cleared, `key.params`, `key.pos` and `key.layer`
 //! are set again from the profile, and `init` runs again, `key.state` kept.
-//! The callbacks of requests still in flight are never called, and a press
-//! held gets no `release`: `init` forgets what `key.state` keeps of them.
+//! The callbacks of requests still in flight are never called: `init` forgets
+//! what `key.state` keeps of them. A press held gets no `release`: the old
+//! code gets `cancel` first, as when its key goes away.
 //!
 //! Every call runs under a time budget and the whole VM under a memory limit: a
 //! faulty script marks its key in error, it never blocks the deck.
@@ -419,7 +420,17 @@ impl ScriptHost {
         let mut used: Vec<&str> = bindings.iter().map(|b| b.script.as_str()).collect();
         used.sort();
         used.dedup();
-        self.modules.retain(|name, _| used.contains(&name.as_str()));
+        // The code replaced or dropped here, by script (`None` if it did not
+        // load): a press it got and still holds is called off by it (see
+        // `call_off`).
+        let mut previous: HashMap<String, Option<Table>> = HashMap::new();
+        self.modules.retain(|name, m| {
+            let keep = used.contains(&name.as_str());
+            if !keep {
+                previous.insert(name.clone(), m.table.as_ref().ok().cloned());
+            }
+            keep
+        });
         for name in used {
             let source = read(name);
             let current = self.modules.get(name);
@@ -458,7 +469,9 @@ impl ScriptHost {
             if let Err(e) = &module.table {
                 tracing::warn!("{e}");
             }
-            self.modules.insert(name.to_owned(), module);
+            if let Some(old) = self.modules.insert(name.to_owned(), module) {
+                previous.insert(name.to_owned(), old.table.ok());
+            }
             reloaded.push(name.to_owned());
             self.generation += 1;
         }
@@ -467,13 +480,18 @@ impl ScriptHost {
             .iter()
             .map(|b| ((b.layer.clone(), b.pos), b))
             .collect();
-        let before = self.instances.len();
-        self.instances
-            .retain(|k, i| wanted.get(k).is_some_and(|b| b.script == i.script));
-        if self.instances.len() != before {
+        *self.shared.visible.borrow_mut() = visible.to_vec();
+        let gone: Vec<(String, Pos)> = self
+            .instances
+            .iter()
+            .filter(|(k, i)| wanted.get(*k).is_none_or(|b| b.script != i.script))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            let inst = self.instances.remove(&k).expect("listed above");
+            self.call_off(&inst, &previous);
             self.generation += 1;
         }
-        *self.shared.visible.borrow_mut() = visible.to_vec();
         self.secrets_missing = false;
         for (k, b) in wanted {
             let (mut effective, missing) = self.complete(&b.script, &b.params);
@@ -492,7 +510,9 @@ impl ScriptHost {
                         // them), `init` sets its fields again and `tick` draws
                         // the key. Answers to the old binding's requests are
                         // dropped, and a press held goes with the old binding:
-                        // the new one never got it, so it gets no release.
+                        // the old code calls it off, the new one never got it,
+                        // so it gets no release.
+                        self.call_off(&inst, &previous);
                         inst.id = self.new_instance_id();
                         inst.held = false;
                         inst.errors.clear();
@@ -547,6 +567,43 @@ impl ScriptHost {
     fn new_instance_id(&mut self) -> u64 {
         self.next_instance += 1;
         self.next_instance
+    }
+
+    /// Calls off the press `inst` holds, if any, as it goes (a rebuild, a
+    /// binding removed): the code that got the press, `previous` if it was
+    /// replaced, runs its `cancel` with the key as it was, so that `key.state`
+    /// keeps nothing of the press (a long-press mark). As for any `cancel`,
+    /// what it asks of the deck is ignored and its requests are dropped; its
+    /// error is only logged, the key being rebuilt or gone.
+    fn call_off(&mut self, inst: &Instance, previous: &HashMap<String, Option<Table>>) {
+        if !inst.held {
+            return;
+        }
+        let module = match previous.get(&inst.script) {
+            Some(old) => old.clone(),
+            None => self
+                .modules
+                .get(&inst.script)
+                .and_then(|m| m.table.as_ref().ok().cloned()),
+        };
+        let Some(module) = module else {
+            return;
+        };
+        let Some(f) = module.raw_get("cancel").ok().flatten_function() else {
+            return;
+        };
+        let effects = self.shared.effects.borrow().len();
+        self.discard_requests = true;
+        let error = self.invoke(inst, |key| f.call::<()>(key));
+        self.discard_requests = false;
+        self.shared.effects.borrow_mut().truncate(effects);
+        if let Some(e) = error {
+            tracing::warn!(
+                "touche {} du calque « {} » : cancel : {e}",
+                inst.key_pos(),
+                inst.key_layer()
+            );
+        }
     }
 
     /// Runs the ticks that are due. Returns whether a key changed.

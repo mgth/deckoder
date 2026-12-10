@@ -265,15 +265,19 @@ return {
         local cache = p.intervalle_cache or 0
         key.every_hidden = if cache > 0 then cache else false
         -- La réponse attendue par l'ancienne version ne viendra plus : on
-        -- redemande au premier tick. Une réponse obtenue pour un autre serveur
-        -- ou une autre VM ne vaut plus (un appui ouvrirait l'ancienne VM).
+        -- redemande au premier tick. Une réponse obtenue pour un autre serveur,
+        -- une autre VM ou un autre jeton ne vaut plus (un appui ouvrirait
+        -- l'ancienne VM). Le jeton compte par son identifiant, la partie avant
+        -- « = » (deck@pve!deckoder), à qui Proxmox donne ses droits : il n'a
+        -- rien de secret, et le secret lui-même n'est jamais gardé ici.
         s.attente, s.demande = nil, nil
+        local jeton = if p.jeton then string.match(p.jeton, "^([^=]*)=") or "?" else "-"
         local pour = table.concat({
             p.hote,
             tostring(p.noeud),
             tostring(p.vm),
             tostring(p.vms),
-            tostring(p.jeton ~= nil),
+            jeton,
         }, "\n")
         if s.pour ~= pour then
             s.etat, s.pour = nil, pour

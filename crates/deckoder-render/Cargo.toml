@@ -9,6 +9,9 @@ license.workspace = true
 deckoder-model.workspace = true
 image.workspace = true
 resvg.workspace = true
+gif.workspace = true
+image-webp.workspace = true
+zune-jpeg.workspace = true
 freedesktop-icons.workspace = true
 tracing.workspace = true
 
