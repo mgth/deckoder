@@ -693,11 +693,32 @@ mod tests {
         assert_eq!(scoped.get_current_dir(), Some(Path::new("/srv")));
     }
 
+    /// Whether the user's service manager runs and can start scopes, asked
+    /// without `systemd-run`: its refusing our command must fail the test, not
+    /// skip it.
+    fn user_manager_running() -> bool {
+        let Ok(out) = Command::new("systemctl")
+            .args(["--user", "is-system-running"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        // `degraded` (a unit failed) exits nonzero but starts scopes all the same.
+        matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "running" | "degraded" | "starting"
+        )
+    }
+
     /// Through a real `systemd-run --scope`, when the user's service manager is
-    /// there: a URL reaches the program unchanged.
+    /// there: the command succeeds and a URL reaches the program unchanged.
     #[test]
     fn scope_keeps_arguments_literal() {
-        if !has_systemd_run() {
+        if !has_systemd_run() || !user_manager_running() {
+            // No user service manager here (a CI container…).
+            eprintln!("pas de gestionnaire de services utilisateur : test sauté");
             return;
         }
         let url = "https://srv/api?$filter=a&x=${DECKODER_SCOPE_T}&y=$DECKODER_SCOPE_T";
@@ -705,12 +726,13 @@ mod tests {
         cmd.args(["%s", url]);
         let mut scoped = in_scope(&cmd, &scope_name("printf"));
         scoped.env("DECKODER_SCOPE_T", "OUPS").stdin(Stdio::null());
-        let Ok(out) = scoped.output() else { return };
-        if !out.status.success() {
-            // No user service manager here (a CI container…).
-            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-            return;
-        }
+        let out = scoped.output().expect("systemd-run starts");
+        assert!(
+            out.status.success(),
+            "systemd-run refused the command ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
         assert_eq!(String::from_utf8_lossy(&out.stdout), url);
     }
 

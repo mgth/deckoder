@@ -251,8 +251,9 @@ impl Document {
     /// Writes what changed since the last save: renamed layers keep their file
     /// (comments and permissions included), changed layers are merged into it,
     /// `deck.toml`, and the files of deleted layers are set aside as `.bak`.
-    /// Returns a summary for the status bar. Coming back to a former state
-    /// (undo) puts back what was set aside.
+    /// The script of a generated layer converted to a written one is kept
+    /// aside too (`.luau.bak`). Returns a summary for the status bar. Coming
+    /// back to a former state (undo) puts back what was set aside.
     ///
     /// Each step done on disk is recorded at once as saved: after a failure
     /// half way, saving again goes on from there, and undoing knows which
@@ -277,6 +278,32 @@ impl Document {
                 ));
             }
         }
+
+        // Generated layers converted to written ones, by identity, before any
+        // file moves or is written: a move or a new layer may take the name of
+        // the generator, and replace it in `self.saved`. Their scripts go
+        // aside first, so that no written layer ever sits next to a generator
+        // of the same name, even after a failure further on.
+        let conversions: Vec<(&String, &String)> = origins
+            .iter()
+            .filter(|(to, from)| {
+                is_file(&self.profile, to)
+                    && self.saved.layers.get(*from).is_some_and(|l| l.generated)
+            })
+            .collect();
+        for (_, from) in &conversions {
+            let script = self.profile.layer_script_path(from);
+            let mut bak = script.clone().into_os_string();
+            bak.push(".bak");
+            match std::fs::rename(&script, &bak) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            self.saved.layers.remove(*from);
+            self.saved_ids.remove(*from);
+        }
+        let converted: HashSet<&String> = conversions.iter().map(|(to, _)| *to).collect();
 
         let mut removed = 0;
         let kept: HashSet<&String> = origins.values().collect();
@@ -303,6 +330,7 @@ impl Document {
                 .map(|(from, to)| (self.profile.layer_path(from), self.profile.layer_path(to)))
                 .collect::<Vec<_>>(),
         )?;
+        let renamed = moves.len();
         // The saved layers now have their new names; taken out first, for the
         // names they swap.
         let taken: Vec<_> = moves
@@ -332,7 +360,11 @@ impl Document {
                     f
                 }
             });
-            let before = from.and_then(|n| self.saved.layers.get(n));
+            // A converted layer has no file yet, whatever now has the name of
+            // its generator.
+            let before = from
+                .filter(|_| !converted.contains(name))
+                .and_then(|n| self.saved.layers.get(n));
             if before == Some(layer) {
                 continue;
             }
@@ -367,25 +399,8 @@ impl Document {
                 )?;
                 self.aside.remove(&id);
             }
-            let converted = before.is_some_and(|l| l.generated);
             self.profile.save_layer(name)?;
             written += 1;
-            // A generated layer converted to a written one: its script
-            // would make the profile ambiguous; keep it aside.
-            if let Some(from) = from
-                && converted
-            {
-                let script = self.profile.layer_script_path(from);
-                let mut bak = script.clone().into_os_string();
-                bak.push(".bak");
-                match std::fs::rename(&script, &bak) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                }
-                self.saved.layers.remove(from);
-                self.saved_ids.remove(from);
-            }
             self.saved.layers.insert(name.clone(), layer.clone());
             if let Some(id) = self.ids.get(name) {
                 self.saved_ids.insert(name.clone(), *id);
@@ -398,12 +413,7 @@ impl Document {
         self.saved = self.profile.clone();
         self.saved_ids = self.ids.clone();
         self.save_at = None;
-        Ok(match (written, removed) {
-            (0, 0) => "profil à jour".into(),
-            (w, 0) => format!("{w} fichier(s) enregistré(s)"),
-            (0, r) => format!("{r} calque(s) supprimé(s), fichier gardé en .bak"),
-            (w, r) => format!("{w} fichier(s) enregistré(s), {r} calque(s) supprimé(s)"),
-        })
+        Ok(summary(written, renamed, removed))
     }
 
     /// Replaces the document with what is on disk; the undo history is kept, so a
@@ -460,6 +470,29 @@ fn restore(aside: &Path, to: &Path) -> std::io::Result<()> {
     match std::fs::rename(bak_path(aside), to) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
+    }
+}
+
+/// What a save did, for the status bar.
+fn summary(written: usize, renamed: usize, removed: usize) -> String {
+    let mut parts = Vec::new();
+    if written > 0 {
+        parts.push(format!("{written} fichier(s) enregistré(s)"));
+    }
+    if renamed > 0 {
+        parts.push(format!("{renamed} calque(s) renommé(s)"));
+    }
+    if removed > 0 {
+        parts.push(if parts.is_empty() {
+            format!("{removed} calque(s) supprimé(s), fichier gardé en .bak")
+        } else {
+            format!("{removed} calque(s) supprimé(s)")
+        });
+    }
+    if parts.is_empty() {
+        "profil à jour".into()
+    } else {
+        parts.join(", ")
     }
 }
 
@@ -1082,5 +1115,92 @@ mod tests {
         let text = std::fs::read_to_string(tmp.path().join("layers/Gen.toml")).unwrap();
         assert!(text.starts_with("# écrit à la main"), "{text}");
         assert!(!tmp.path().join("layers/Gen.luau").exists());
+    }
+
+    /// The generator of a converted layer is found by the identity of the
+    /// layer, even when its name has gone to another layer before the save:
+    /// a renamed written layer, or a new one.
+    #[test]
+    fn converted_layer_script_is_kept_aside_when_its_name_is_reused() {
+        let convert = |d: &mut Document| {
+            d.edit("", |p| {
+                p.layers.get_mut("Layout").unwrap().generated = false
+            });
+            d.rename_layer("Layout", "Zarchive", &LayerParams::new())
+                .unwrap();
+        };
+        let loaded = || {
+            let (tmp, _) = doc();
+            std::fs::write(tmp.path().join("layers/Layout.luau"), "return {}\n").unwrap();
+            let d = Document::load(tmp.path()).unwrap();
+            assert!(d.profile.layers["Layout"].generated);
+            (tmp, d)
+        };
+        let check = |tmp: &Path, d: &Document| {
+            assert!(!tmp.join("layers/Layout.luau").exists());
+            assert!(tmp.join("layers/Layout.luau.bak").exists());
+            assert!(tmp.join("layers/Zarchive.toml").exists());
+            assert_eq!(Profile::load(tmp).unwrap(), d.profile);
+            assert!(!d.is_dirty());
+        };
+
+        // A written layer renamed to the freed name.
+        let (tmp, mut d) = loaded();
+        convert(&mut d);
+        d.rename_layer("Main", "Layout", &LayerParams::new())
+            .unwrap();
+        d.save().unwrap();
+        check(tmp.path(), &d);
+        let text = std::fs::read_to_string(tmp.path().join("layers/Layout.toml")).unwrap();
+        assert!(text.starts_with("# calque principal"), "{text}");
+
+        // A new layer under the freed name, written before the converted one.
+        let (tmp, mut d) = loaded();
+        convert(&mut d);
+        d.edit("", |p| p.add_layer("Layout").unwrap());
+        d.save().unwrap();
+        check(tmp.path(), &d);
+
+        // The same, with a failure after the script was set aside: saving
+        // again finishes the job.
+        let (tmp, mut d) = loaded();
+        convert(&mut d);
+        d.rename_layer("Main", "Layout", &LayerParams::new())
+            .unwrap();
+        with_settings_unwritable(tmp.path(), || {
+            assert!(d.save().is_err());
+        });
+        assert!(Profile::load(tmp.path()).is_ok());
+        d.save().unwrap();
+        check(tmp.path(), &d);
+    }
+
+    /// A rename alone is reported, not « profil à jour ».
+    #[test]
+    fn save_summary_counts_renamed_layers() {
+        // Referred to by nothing: only its file changes.
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Dev.toml"), "# dev\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.rename_layer("Dev", "Outils", &LayerParams::new())
+            .unwrap();
+        assert_eq!(d.save().unwrap(), "1 calque(s) renommé(s)");
+        assert!(tmp.path().join("layers/Outils.toml").exists());
+
+        // In the stack and edited: `deck.toml` and the layer are written too.
+        let (_t, mut d) = doc();
+        d.rename_layer("Main", "Principal", &LayerParams::new())
+            .unwrap();
+        d.edit("", |p| {
+            p.layers
+                .get_mut("Principal")
+                .unwrap()
+                .buttons
+                .insert(Pos::new(0, 1), Button::default());
+        });
+        assert_eq!(
+            d.save().unwrap(),
+            "2 fichier(s) enregistré(s), 1 calque(s) renommé(s)"
+        );
     }
 }

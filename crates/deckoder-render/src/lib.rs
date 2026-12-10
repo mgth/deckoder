@@ -10,6 +10,7 @@ pub mod color;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Mutex;
 
 use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
 use image::RgbaImage;
@@ -35,11 +36,22 @@ pub fn is_inline_svg(icon: &str) -> bool {
 pub struct Rendered {
     pub image: RgbaImage,
     pub warnings: Vec<String>,
+    /// Images the key's SVG icon refers to that could not be loaded (a missing
+    /// neighbouring PNG…): the icon is drawn without them. Given with every key
+    /// that shows the icon, but logged only once, when the icon is loaded, so a
+    /// caller that draws frame after frame need not log them again.
+    pub resource_warnings: Vec<String>,
 }
 
 enum Icon {
     Svg(Box<usvg::Tree>),
     Raster(Pixmap),
+}
+
+/// A loaded icon and the images it refers to that could not be loaded.
+struct Loaded {
+    icon: Icon,
+    problems: Vec<String>,
 }
 
 pub struct Renderer {
@@ -48,11 +60,11 @@ pub struct Renderer {
     fonts: usvg::FontdbResolver,
     /// Loaded icons by resolved path and whether their SVG may read local files;
     /// `None` for files that failed to load.
-    icons: HashMap<(PathBuf, bool), Option<Rc<Icon>>>,
+    icons: HashMap<(PathBuf, bool), Option<Rc<Loaded>>>,
     /// Where deckoder stores what it downloads (the icons of web sites).
     downloads: Option<PathBuf>,
     /// SVG icons given as markup, by hash of the markup.
-    inline: HashMap<u64, Option<Rc<Icon>>>,
+    inline: HashMap<u64, Option<Rc<Loaded>>>,
     /// Colour correction for the deck's screen, when rendering for it.
     lut: Option<color::Lut>,
     cleartype: Option<color::ClearType>,
@@ -146,6 +158,7 @@ impl Renderer {
         marked: bool,
     ) -> Rendered {
         let mut warnings = Vec::new();
+        let mut resource_warnings = Vec::new();
         let s = (size.max(1) * SUPERSAMPLE) as f32;
         let mut pix = Pixmap::new(s as u32, s as u32).expect("non-zero key size");
         pix.fill(skia_color(a.background.unwrap_or(Color::BLACK)));
@@ -167,7 +180,10 @@ impl Renderer {
             let box_size =
                 (a.icon_scale.unwrap_or(DEFAULT_ICON_SCALE).clamp(0.0, 1.0) * s).min(room);
             match self.icon(name, base_dir) {
-                Ok(icon) => draw_icon(&mut pix, &icon, s / 2.0, top + room / 2.0, box_size),
+                Ok(loaded) => {
+                    draw_icon(&mut pix, &loaded.icon, s / 2.0, top + room / 2.0, box_size);
+                    resource_warnings.extend(loaded.problems.iter().cloned());
+                }
                 Err(e) => {
                     warnings.push(e);
                     draw_error_mark(&mut pix, s);
@@ -203,10 +219,14 @@ impl Renderer {
             Some(ct) => ct.downscale(pix.data(), s as usize, SUPERSAMPLE as usize),
             None => downscale(pix, size),
         };
-        Rendered { image, warnings }
+        Rendered {
+            image,
+            warnings,
+            resource_warnings,
+        }
     }
 
-    fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Icon>, String> {
+    fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Loaded>, String> {
         if is_inline_svg(name) {
             return self.inline_icon(name);
         }
@@ -218,7 +238,13 @@ impl Renderer {
             .icons
             .entry((path.clone(), trusted))
             .or_insert_with(|| match load_icon(&path, trusted, fonts) {
-                Ok(icon) => Some(Rc::new(icon)),
+                Ok(loaded) => {
+                    // Logged here, once per load, not at each frame drawn.
+                    for p in &loaded.problems {
+                        tracing::warn!("{p}");
+                    }
+                    Some(Rc::new(loaded))
+                }
                 Err(e) => {
                     tracing::warn!("{}: {e}", path.display());
                     None
@@ -230,7 +256,7 @@ impl Renderer {
     }
 
     /// An icon given as SVG markup, e.g. drawn by a script.
-    fn inline_icon(&mut self, svg: &str) -> Result<Rc<Icon>, String> {
+    fn inline_icon(&mut self, svg: &str) -> Result<Rc<Loaded>, String> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         svg.hash(&mut h);
@@ -241,7 +267,10 @@ impl Renderer {
         let fonts = &self.fonts;
         let entry = self.inline.entry(key).or_insert_with(|| {
             match svg_tree(svg.as_bytes(), Resources::Embedded, fonts) {
-                Ok(tree) => Some(Rc::new(Icon::Svg(Box::new(tree)))),
+                Ok((tree, problems)) => Some(Rc::new(Loaded {
+                    icon: Icon::Svg(Box::new(tree)),
+                    problems,
+                })),
                 Err(e) => {
                     tracing::warn!("icône SVG : {e}");
                     None
@@ -400,12 +429,14 @@ fn default_downloads_dir() -> Option<PathBuf> {
 }
 
 /// Parses an SVG; its text uses the system fonts, its images come from
-/// `resources`.
+/// `resources`. Also returns the images of a local SVG that could not be
+/// loaded (usvg skips them and only logs it); a downloaded one is refused
+/// local files on purpose, which is no problem to report.
 fn svg_tree(
     data: &[u8],
     resources: Resources,
     fonts: &usvg::FontdbResolver,
-) -> Result<usvg::Tree, String> {
+) -> Result<(usvg::Tree, Vec<String>), String> {
     let opt = usvg::Options {
         resources_dir: match resources {
             Resources::Local(dir) => Some(dir.to_path_buf()),
@@ -413,20 +444,59 @@ fn svg_tree(
         },
         ..Default::default()
     };
+    let failures = Mutex::new(Vec::new());
     let mut resolvers = usvg::Resolvers {
         font: fonts,
         ..Default::default()
     };
-    if matches!(resources, Resources::Embedded) {
-        // The default resolver reads any path the SVG names.
-        resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+    match resources {
+        Resources::Embedded => {
+            // The default resolver reads any path the SVG names.
+            resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
+        }
+        Resources::Local(_) => {
+            let (by_name, by_data) = (
+                usvg::ImageHrefResolver::default_string_resolver(),
+                usvg::ImageHrefResolver::default_data_resolver(),
+            );
+            let failures = &failures;
+            // Copied into both resolvers.
+            let failed = move |problem: String| {
+                failures
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(problem);
+            };
+            resolvers.image_href = usvg::ImageHrefResolver {
+                resolve_string: Box::new(move |href, opt, r| {
+                    let image = by_name(href, opt, r);
+                    if image.is_none() {
+                        failed(format!("image « {href} » introuvable ou illisible"));
+                    }
+                    image
+                }),
+                resolve_data: Box::new(move |mime, data, opt, r| {
+                    let image = by_data(mime, data, opt, r);
+                    if image.is_none() {
+                        failed(format!("image intégrée ({mime}) illisible"));
+                    }
+                    image
+                }),
+            };
+        }
     }
-    usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())
+    let tree = usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())?;
+    drop(resolvers);
+    Ok((
+        tree,
+        failures.into_inner().unwrap_or_else(|e| e.into_inner()),
+    ))
 }
 
 /// Loads an SVG or raster icon; SVG text uses the system fonts. An SVG reads
-/// the local images it refers to only if `trusted`.
-fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result<Icon, String> {
+/// the local images it refers to only if `trusted`; those it could not load
+/// are named in the problems, after the icon's path.
+fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result<Loaded, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -438,8 +508,14 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
             Some(dir) if trusted => Resources::Local(dir),
             _ => Resources::Embedded,
         };
-        let tree = svg_tree(&data, resources, fonts)?;
-        return Ok(Icon::Svg(Box::new(tree)));
+        let (tree, problems) = svg_tree(&data, resources, fonts)?;
+        return Ok(Loaded {
+            icon: Icon::Svg(Box::new(tree)),
+            problems: problems
+                .into_iter()
+                .map(|p| format!("{} : {p}", path.display()))
+                .collect(),
+        });
     }
     let img = image::load_from_memory(&data)
         .map_err(|e| e.to_string())?
@@ -454,7 +530,10 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
     }
     let size = tiny_skia::IntSize::from_wh(w, h).ok_or("image vide")?;
     Pixmap::from_vec(data, size)
-        .map(Icon::Raster)
+        .map(|p| Loaded {
+            icon: Icon::Raster(p),
+            problems: Vec::new(),
+        })
         .ok_or_else(|| "image invalide".into())
 }
 
@@ -743,6 +822,60 @@ mod tests {
             centre(cache.join("embarque.svg").display().to_string()),
             [0, 0, 255, 255]
         );
+    }
+
+    /// An image that a local SVG refers to and that cannot be loaded is a
+    /// problem of each key showing the icon; the same reference in a
+    /// downloaded SVG or in markup is refused on purpose, which is none.
+    #[test]
+    fn images_missing_from_a_local_svg_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        std::fs::write(profile.join("trou.svg"), svg("voisin.png")).unwrap();
+        std::fs::write(profile.join("faux.svg"), svg("data:image/bmp;base64,AAAA")).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+            .save(profile.join("present.png"))
+            .unwrap();
+        std::fs::write(profile.join("plein.svg"), svg("present.png")).unwrap();
+        std::fs::write(cache.join("site.svg"), svg("voisin.png")).unwrap();
+        std::fs::write(cache.join("ailleurs.svg"), svg("/etc/hostname")).unwrap();
+
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        for _ in 0..2 {
+            // Every key with the icon has the problem, the icon loaded once.
+            let w = draw("trou.svg".into());
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(
+                w[0].contains("trou.svg") && w[0].contains("« voisin.png »"),
+                "{w:?}"
+            );
+        }
+        let w = draw("faux.svg".into());
+        assert!(w.len() == 1 && w[0].contains("image/bmp"), "{w:?}");
+        assert_eq!(draw("plein.svg".into()), Vec::<String>::new());
+        let path = |p: PathBuf| p.display().to_string();
+        assert_eq!(draw(path(cache.join("site.svg"))), Vec::<String>::new());
+        assert_eq!(draw(path(cache.join("ailleurs.svg"))), Vec::<String>::new());
+        assert_eq!(draw(svg("voisin.png")), Vec::<String>::new());
+        assert_eq!(r.icons.len(), 5, "each file loaded once");
     }
 
     fn base64(data: &[u8]) -> String {

@@ -22,8 +22,14 @@
 //! `key.state` (kept when the script is edited) and reads `key.params` from the
 //! profile. The `deck` table changes layers and launches programs.
 //!
+//! `key.hidden` tells whether the key is off the deck's screen (a hidden
+//! layer, or covered by an upper one), when it ticks at its `every_hidden` pace.
+//!
 //! When its script is reloaded or its parameters change, a key is rebuilt: the
-//! fields the script set are cleared and `init` runs again, `key.state` kept.
+//! fields the script set are cleared, `key.params`, `key.pos` and `key.layer`
+//! are set again from the profile, and `init` runs again, `key.state` kept.
+//! The callbacks of requests still in flight are never called, and a press
+//! held gets no `release`: `init` forgets what `key.state` keeps of them.
 //!
 //! Every call runs under a time budget and the whole VM under a memory limit: a
 //! faulty script marks its key in error, it never blocks the deck.
@@ -61,7 +67,7 @@ const MIN_EVERY: f64 = 0.02;
 const MAX_EVERY: f64 = 365.0 * 86400.0;
 /// Fields the host sets on every key; the others are the script's and start
 /// again empty when the script is reloaded.
-const HOST_FIELDS: [&str; 4] = ["state", "params", "pos", "layer"];
+const HOST_FIELDS: [&str; 5] = ["state", "params", "pos", "layer", "hidden"];
 /// Lines of `print` output kept for the editor.
 const LOG_LINES: usize = 200;
 /// How often answers to network requests are looked for.
@@ -261,6 +267,8 @@ pub struct ScriptHost {
     secrets: HashMap<String, String>,
     /// Whether a key lacks a secret at the last [`ScriptHost::sync`].
     secrets_missing: bool,
+    /// The current call is a `cancel`: the requests it asks for are dropped.
+    discard_requests: bool,
 }
 
 impl ScriptHost {
@@ -301,6 +309,7 @@ impl ScriptHost {
             secret_reader: None,
             secrets: HashMap::new(),
             secrets_missing: false,
+            discard_requests: false,
         }
     }
 
@@ -474,21 +483,23 @@ impl ScriptHost {
                     inst.params = b.params.clone();
                     let reloaded = reloaded.contains(&inst.script);
                     let new_params = inst.effective != effective;
-                    if new_params {
-                        if let Ok(p) = self.lua.to_value(&effective) {
-                            let _ = inst.key.raw_set("params", p);
-                        }
-                        inst.effective = effective;
-                    }
+                    inst.effective = effective;
                     let rebuild = reloaded || new_params;
                     if rebuild {
                         // Rebuilt from its state alone by the new code or
-                        // parameters: what the old ones set goes, `init` sets
-                        // its fields again and `tick` draws the key. Answers
-                        // to the old binding's requests are dropped.
+                        // parameters: what the old ones set goes, the host's
+                        // fields are set again (the script may have changed
+                        // them), `init` sets its fields again and `tick` draws
+                        // the key. Answers to the old binding's requests are
+                        // dropped, and a press held goes with the old binding:
+                        // the new one never got it, so it gets no release.
                         inst.id = self.new_instance_id();
+                        inst.held = false;
                         inst.errors.clear();
                         reset_key(&inst.key);
+                        if let Err(e) = host_fields(&self.lua, &inst.key, b, &inst.effective) {
+                            tracing::warn!("touche {} du calque « {} » : {e}", b.pos, b.layer);
+                        }
                         inst.overlay = Appearance::default();
                         inst.owed = true;
                         self.generation += 1;
@@ -581,14 +592,17 @@ impl ScriptHost {
     /// Calls off the press of the key at `pos` of `layer`, e.g. because the deck
     /// went away or the session locked: the key gets `cancel` instead of
     /// `release`, to forget the press without acting on it. What `cancel`
-    /// asks of the deck is ignored.
+    /// asks of the deck is ignored, and the requests it asks for are dropped
+    /// unsent, their callback never called.
     pub fn cancel(&mut self, layer: &str, pos: Pos, visible: &[String]) -> bool {
         match self.instances.get_mut(&(layer.to_owned(), pos)) {
             Some(inst) if inst.held => inst.held = false,
             _ => return false,
         }
         let effects = self.shared.effects.borrow().len();
+        self.discard_requests = true;
         let changed = self.event(layer, pos, "cancel", visible);
+        self.discard_requests = false;
         self.shared.effects.borrow_mut().truncate(effects);
         changed
     }
@@ -773,6 +787,9 @@ impl ScriptHost {
     /// Starts the requests the current call asked for, on behalf of `inst`.
     fn dispatch_requests(&mut self, inst: &Instance) {
         let asked = std::mem::take(&mut *self.shared.requests.borrow_mut());
+        if self.discard_requests {
+            return;
+        }
         for (asked, callback) in asked {
             let id = self.next_request;
             self.next_request += 1;
@@ -852,9 +869,7 @@ impl ScriptHost {
     fn new_key(&self, b: &Binding, params: &BTreeMap<String, toml::Value>) -> mlua::Result<Table> {
         let key = self.lua.create_table()?;
         key.raw_set("state", self.lua.create_table()?)?;
-        key.raw_set("params", self.lua.to_value(params)?)?;
-        key.raw_set("pos", b.pos.to_string())?;
-        key.raw_set("layer", b.layer.as_str())?;
+        host_fields(&self.lua, &key, b, params)?;
         Ok(key)
     }
 
@@ -883,6 +898,8 @@ impl ScriptHost {
         inst: &Instance,
         f: impl FnOnce(Table) -> mlua::Result<()>,
     ) -> Option<String> {
+        // Whether the key is off the deck's screen, as of this call.
+        let _ = inst.key.raw_set("hidden", !self.is_shown(&inst.at));
         *self.shared.current.borrow_mut() = inst.script.clone();
         *self.shared.net_budget.borrow_mut() = self.net_budget(inst);
         self.shared.deadline.set(Some(Instant::now() + CALL_BUDGET));
@@ -963,6 +980,20 @@ impl ScriptHost {
         };
         (next, error)
     }
+}
+
+/// Sets the fields the host gives a key from its binding: a fresh
+/// `key.params` from the effective parameters, `key.pos` and `key.layer`.
+fn host_fields(
+    lua: &Lua,
+    key: &Table,
+    b: &Binding,
+    params: &BTreeMap<String, toml::Value>,
+) -> mlua::Result<()> {
+    key.raw_set("params", lua.to_value(params)?)?;
+    key.raw_set("pos", b.pos.to_string())?;
+    key.raw_set("layer", b.layer.as_str())?;
+    Ok(())
 }
 
 /// Clears the fields the script set on `key`, all but [`HOST_FIELDS`].

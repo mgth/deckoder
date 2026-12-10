@@ -65,7 +65,7 @@ pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
 /// Copies a script into `scripts/` unless it is already there; returns its name.
 /// A different script of the same name is not overwritten: the copy gets a suffix.
 pub fn import_script(path: &Path, profile_dir: &Path) -> Result<String, String> {
-    let src = std::fs::read(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let (src, mode) = read_source(path)?;
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -88,7 +88,7 @@ pub fn import_script(path: &Path, profile_dir: &Path) -> Result<String, String> 
                 n += 1;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_new(&dest, &src)?;
+                write_new(&dest, &src, mode)?;
                 return Ok(name);
             }
             Err(e) => return Err(format!("{} : {e}", dest.display())),
@@ -96,13 +96,33 @@ pub fn import_script(path: &Path, profile_dir: &Path) -> Result<String, String> 
     }
 }
 
+/// The content of a file to copy, and its permission bits.
+fn read_source(path: &Path) -> Result<(Vec<u8>, u32), String> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let mode = file
+        .metadata()
+        .map_err(|e| format!("{} : {e}", path.display()))?
+        .permissions()
+        .mode()
+        & 0o777;
+    let mut data = Vec::new();
+    file.read_to_end(&mut data)
+        .map_err(|e| format!("{} : {e}", path.display()))?;
+    Ok((data, mode))
+}
+
 /// Creates `dest` with `data`; never through a symbolic link, never over a
-/// file.
-fn write_new(dest: &Path, data: &[u8]) -> Result<(), String> {
+/// file. It is created with no more permissions than `mode`, those of the file
+/// it copies (the umask may remove more): a private file stays private.
+fn write_new(dest: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(dest)
         .and_then(|mut f| f.write_all(data))
         .map_err(|e| format!("{} : {e}", dest.display()))
@@ -125,14 +145,14 @@ pub fn import_icon(path: &Path, profile_dir: &Path) -> Result<String, String> {
     std::fs::create_dir_all(&icons).map_err(|e| e.to_string())?;
     let mut dest: PathBuf = icons.join(name);
     let mut n = 2;
-    let data = std::fs::read(&src).map_err(|e| format!("{} : {e}", src.display()))?;
+    let (data, mode) = read_source(&src)?;
     loop {
         crate::code::confined(&dir, &dest).map_err(|e| format!("{} : {e}", dest.display()))?;
         match std::fs::read(&dest) {
             Ok(existing) if existing == data => break,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                write_new(&dest, &data)?;
+                write_new(&dest, &data, mode)?;
                 break;
             }
             Err(e) => return Err(format!("{} : {e}", dest.display())),
@@ -316,6 +336,30 @@ mod tests {
             import_icon(&svg, profile.path()).unwrap(),
             "icons/logo-2.svg"
         );
+    }
+
+    /// A copied script or image gets no more permissions than its source,
+    /// whatever the umask allows.
+    #[test]
+    fn copies_keep_the_permissions_of_their_source() {
+        use std::os::unix::fs::PermissionsExt;
+        let profile = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        for src_mode in [0o600, 0o640] {
+            let script = outside.path().join(format!("privé{src_mode:o}.luau"));
+            let svg = outside.path().join(format!("privé{src_mode:o}.svg"));
+            for f in [&script, &svg] {
+                std::fs::write(f, "return {}\n").unwrap();
+                std::fs::set_permissions(f, std::fs::Permissions::from_mode(src_mode)).unwrap();
+            }
+            let name = import_script(&script, profile.path()).unwrap();
+            let copy = profile.path().join(format!("scripts/{name}.luau"));
+            assert_eq!(mode(&copy) & !src_mode, 0, "{:o}", mode(&copy));
+            let icon = import_icon(&svg, profile.path()).unwrap();
+            let copy = profile.path().join(icon);
+            assert_eq!(mode(&copy) & !src_mode, 0, "{:o}", mode(&copy));
+        }
     }
 
     /// A dropped script or image is never written out of the profile through

@@ -257,21 +257,35 @@ return {
     -- Cachée : en pause, ou au rythme de `intervalle_cache` (voir init).
     every_hidden = false,
 
-    -- Relancé quand les paramètres changent : la cadence cachée suit
-    -- `intervalle_cache` dès le départ, avant la première décision.
+    -- Relancé quand le script est rechargé ou que les paramètres changent : la
+    -- cadence cachée suit `intervalle_cache` dès le départ, avant la première
+    -- décision.
     init = function(key)
-        local cache = key.params.intervalle_cache or 0
+        local p, s = key.params, key.state
+        local cache = p.intervalle_cache or 0
         key.every_hidden = if cache > 0 then cache else false
+        -- La réponse attendue par l'ancienne version ne viendra plus : on
+        -- redemande au premier tick. Une réponse obtenue pour un autre serveur
+        -- ou une autre VM ne vaut plus (un appui ouvrirait l'ancienne VM).
+        s.attente, s.demande = nil, nil
+        local pour = table.concat({
+            p.hote,
+            tostring(p.noeud),
+            tostring(p.vm),
+            tostring(p.vms),
+            tostring(p.jeton ~= nil),
+        }, "\n")
+        if s.pour ~= pour then
+            s.etat, s.pour = nil, pour
+        end
     end,
 
     tick = function(key)
         local p, s = key.params, key.state
         local hote = string.gsub(p.hote, "/+$", "")
-        -- Une réponse arrive toujours en moins de 10 s ; au-delà, elle s'est perdue
-        -- (script rechargé entre-temps).
-        local perdue = s.attente and deck.now() - s.demande > 30
-        if (not s.attente or perdue) and (not s.demande or deck.now() - s.demande >= p.intervalle) then
-            s.demande, s.attente = deck.now(), true
+        -- Cachée, la touche demande au rythme de ses tick cachés.
+        local pas = if key.hidden then p.intervalle_cache or p.intervalle else p.intervalle
+        if not s.attente and (not s.demande or deck.now() - s.demande >= pas) then
             local url, options = hote .. "/", nil
             if p.jeton then
                 url = hote
@@ -285,6 +299,7 @@ return {
                 key.state.attente = false
                 key.state.etat = lire(key.params, r)
             end)
+            s.demande, s.attente = deck.now(), true
         end
         local etat = s.etat or {}
         local titre = p.titre
