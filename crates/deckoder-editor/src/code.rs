@@ -20,38 +20,44 @@ pub fn layer_script(layer: &str) -> String {
 /// layer generator. The name is checked as the engine checks it: a simple file
 /// name, so that the path stays in the directory of its kind. On disk, neither
 /// that directory nor an existing file may lead out of it through a symbolic
-/// link (an imported profile could hold one).
+/// link (an imported profile could hold one). The path returned is where such
+/// links lead: writing there keeps an alias a link to the file it shares.
 pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
     let path = match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
         Some(layer) if valid_layer_name(layer) => profile.layer_script_path(layer),
         None if valid_layer_name(name) => profile.script_path(name),
         _ => return Err(format!("nom de script invalide : « {name} »")),
     };
-    confined(&profile.dir, &path).map_err(|e| format!("{} : {e}", script_display(name)))?;
-    Ok(path)
+    confined(&profile.dir, &path).map_err(|e| format!("{} : {e}", script_display(name)))
 }
 
 /// Checks that `path`, a file of a directory of the profile `root`, stays in
-/// that directory once symbolic links are followed. What does not exist yet is
-/// accepted: the editor creates it there.
-pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
+/// it once symbolic links are followed: the directory must lead somewhere
+/// inside the profile (`scripts` may be a link to `shared/scripts`), and the
+/// file somewhere inside that directory (a link to a file of a subdirectory is
+/// fine). What does not exist yet is accepted: the editor creates it there.
+/// Returns the file the checks were made on, links followed: the one to read
+/// or write, rather than the link, which writing would replace.
+pub(crate) fn confined(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let outside = || "lien symbolique vers l'extérieur du profil, refusé".to_owned();
-    let (Some(dir), Some(kind)) = (path.parent(), path.parent().and_then(Path::file_name)) else {
+    let (Some(dir), Some(file)) = (
+        path.parent().filter(|d| d.file_name().is_some()),
+        path.file_name(),
+    ) else {
         return Err(outside());
     };
     let Some(root) = resolve(root)? else {
-        return Ok(());
+        return Ok(path.to_path_buf());
     };
-    let expected = root.join(kind);
-    match resolve(dir)? {
-        Some(d) if d == expected => {}
+    let dir = match resolve(dir)? {
+        Some(d) if d.starts_with(&root) => d,
         Some(_) => return Err(outside()),
-        None => return Ok(()),
-    }
+        None => return Ok(path.to_path_buf()),
+    };
     match resolve(path)? {
-        Some(f) if f.parent() == Some(expected.as_path()) => Ok(()),
+        Some(f) if f.starts_with(&dir) && f != dir => Ok(f),
         Some(_) => Err(outside()),
-        None => Ok(()),
+        None => Ok(dir.join(file)),
     }
 }
 
@@ -187,8 +193,24 @@ impl Scripts {
         t
     }
 
-    /// Writes the changed scripts; returns how many.
+    /// Writes the changed scripts; returns how many. The generator of a layer
+    /// that is not generated in `profile` (converted to a written layer,
+    /// deleted, or whose creation was undone) is dropped, not written: its file
+    /// would sit next to the layer's own, or bring a deleted layer back.
     pub fn save(&mut self, profile: &Profile) -> std::io::Result<usize> {
+        self.buffers.retain(
+            |name, _| match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
+                Some(layer) => profile.layers.get(layer).is_some_and(|l| l.generated),
+                None => true,
+            },
+        );
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|n| !self.buffers.contains_key(n))
+        {
+            self.open = None;
+        }
         let mut n = 0;
         for (name, b) in &mut self.buffers {
             if !b.is_dirty() {
@@ -1223,9 +1245,37 @@ mod tests {
             assert!(script_file(&profile, name).is_err(), "{name}");
         }
         assert!(script_file(&profile, "alias").is_ok());
+        // A link to a file of a subdirectory of `scripts/`.
+        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
+        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
+        symlink("outils/minuteur.luau", dir.join("scripts/minuteur.luau")).unwrap();
+        assert!(script_file(&profile, "minuteur").is_ok());
         // Reached through a link to the profile itself: still inside.
         symlink(&dir, tmp.path().join("raccourci")).unwrap();
         assert!(script_file(&empty_profile(&tmp.path().join("raccourci")), "horloge").is_ok());
+
+        // Directories that are links to other directories of the profile.
+        let shared = tmp.path().join("partagé");
+        std::fs::create_dir_all(shared.join("shared/scripts")).unwrap();
+        std::fs::create_dir_all(shared.join("shared/layers")).unwrap();
+        std::fs::write(shared.join("shared/scripts/horloge.luau"), "return {}\n").unwrap();
+        std::fs::write(shared.join("shared/layers/Pavé.luau"), "return {}\n").unwrap();
+        symlink("shared/scripts", shared.join("scripts")).unwrap();
+        symlink("shared/layers", shared.join("layers")).unwrap();
+        let profile = empty_profile(&shared);
+        for name in ["horloge", "layers/Pavé", "neuf"] {
+            assert!(script_file(&profile, name).is_ok(), "{name}");
+        }
+        // But a file there that leads out of the directory is still refused.
+        symlink(outside.join("x.luau"), shared.join("shared/scripts/x.luau")).unwrap();
+        symlink(
+            "../layers/Pavé.luau",
+            shared.join("shared/scripts/voisin.luau"),
+        )
+        .unwrap();
+        for name in ["x", "voisin"] {
+            assert!(script_file(&profile, name).is_err(), "{name}");
+        }
 
         // A script opened before its directory became a link is not written
         // there.
@@ -1362,6 +1412,66 @@ mod tests {
         assert!(!click(&ctx, reset, &mut f));
         drop(f);
         assert!(params.is_empty(), "{params:?}");
+    }
+
+    /// Editing through a file alias inside the profile writes its target:
+    /// the alias stays a link, and the files sharing the target see the edit.
+    #[test]
+    fn saving_through_an_alias_writes_its_target() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("scripts/outils")).unwrap();
+        std::fs::create_dir_all(dir.join("layers/communs")).unwrap();
+        std::fs::write(dir.join("scripts/outils/minuteur.luau"), "return {}\n").unwrap();
+        std::fs::write(dir.join("layers/communs/Pavé.luau"), "return {}\n").unwrap();
+        symlink("outils/minuteur.luau", dir.join("scripts/alias.luau")).unwrap();
+        symlink("communs/Pavé.luau", dir.join("layers/Pavé.luau")).unwrap();
+        let mut profile = empty_profile(dir);
+        profile.add_layer("Pavé").unwrap();
+        profile.layers.get_mut("Pavé").unwrap().generated = true;
+        let mut s = Scripts::default();
+        for name in ["alias", "layers/Pavé"] {
+            s.open(&profile, name).unwrap();
+            s.buffers.get_mut(name).unwrap().text = "-- modifié\nreturn {}\n".into();
+        }
+        assert_eq!(s.save(&profile).unwrap(), 2);
+        for (link, target) in [
+            ("scripts/alias.luau", "scripts/outils/minuteur.luau"),
+            ("layers/Pavé.luau", "layers/communs/Pavé.luau"),
+        ] {
+            let meta = std::fs::symlink_metadata(dir.join(link)).unwrap();
+            assert!(meta.file_type().is_symlink(), "{link}");
+            assert_eq!(
+                std::fs::read_to_string(dir.join(target)).unwrap(),
+                "-- modifié\nreturn {}\n",
+                "{target}"
+            );
+        }
+    }
+
+    /// The generator of a layer that is no longer generated (converted,
+    /// deleted, or never created) is not written: it would sit next to the
+    /// layer's file, or bring a deleted layer back.
+    #[test]
+    fn generators_of_layers_no_longer_generated_are_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut profile = empty_profile(tmp.path());
+        profile.add_layer("Écrit").unwrap();
+        profile.add_layer("Généré").unwrap();
+        profile.layers.get_mut("Généré").unwrap().generated = true;
+        let mut s = Scripts::default();
+        for name in ["layers/Écrit", "layers/Absent", "layers/Généré"] {
+            s.open(&profile, name).unwrap();
+        }
+        assert!(s.is_dirty());
+        assert_eq!(s.save(&profile).unwrap(), 1);
+        assert!(tmp.path().join("layers/Généré.luau").exists());
+        assert!(!tmp.path().join("layers/Écrit.luau").exists());
+        assert!(!tmp.path().join("layers/Absent.luau").exists());
+        // Their text is dropped with them: nothing is left unsaved.
+        assert!(!s.is_dirty());
+        assert!(s.sources().is_empty());
     }
 
     #[test]

@@ -21,7 +21,8 @@ return {
         end
     end,
 
-    -- Appui interrompu (deck débranché, session verrouillée) : rien ne change.
+    -- Appui interrompu (deck débranché, session verrouillée, touche modifiée
+    -- pendant l'appui) : rien ne change.
     cancel = function(key)
         key.state.down = nil
     end,

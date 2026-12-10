@@ -126,17 +126,25 @@ calques visibles changent, et toutes les `every` secondes.
 
 `init` est rappelé quand le script est modifié ou que les paramètres du bouton
 changent : les champs posés par le script (`key.text`, `key.every`…) sont
-effacés et `key.state` est conservé ; écrivez-le pour qu'il puisse repasser
-(`key.state.n = key.state.n or 0`). Quand un appui est interrompu (deck
-débranché, session verrouillée), la touche reçoit `cancel` au lieu de
-`release`, pour oublier l'appui sans agir ; ce que `cancel` demande au deck
-est ignoré.
+effacés, `key.params`, `key.pos` et `key.layer` sont remis d'après le profil,
+et `key.state` est conservé ; écrivez-le pour qu'il puisse repasser
+(`key.state.n = key.state.n or 0`). Les réponses réseau attendues par
+l'ancienne version ne viendront plus : `init` oublie ce que `key.state` en
+garde (requête « en cours », réponse obtenue pour d'autres paramètres). Quand
+un appui est interrompu (deck débranché, session verrouillée, éditeur
+déconnecté, touche modifiée ou retirée pendant l'appui), la touche reçoit
+`cancel` au lieu de `release`, pour oublier l'appui sans agir ; ce que
+`cancel` demande au deck est ignoré et ses requêtes réseau ne partent pas.
+Une touche modifiée pendant l'appui le reçoit de l'ancienne version, avant
+`init` ; la nouvelle n'a ni l'appui ni son `release`.
 
 Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
 autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou
 `false` pour ne plus rien faire jusqu'à ce qu'elle réapparaisse ; elle fait
 alors un `tick` aussitôt. Sans `every_hidden`, rien ne change. Comme `every`,
 il se règle pour tout le script ou touche par touche (`key.every_hidden`).
+`key.hidden` dit si la touche est cachée, par exemple pour espacer ses
+requêtes au rythme de `every_hidden`.
 
 `key.icon` accepte aussi du SVG écrit par le script (`"<svg …>…</svg>"`) : avec
 `key.icon_scale = 1` et sans texte, il dessine toute la touche. Le script `pve`
@@ -148,6 +156,7 @@ s'en sert pour son voyant et ses barres.
 | `key.every` | intervalle propre à la touche ; `nil` arrête les tick |
 | `key.state` | données de la touche, conservées quand le script est modifié |
 | `key.params`, `key.pos`, `key.layer` | paramètres du bouton, position, calque |
+| `key.hidden` | vrai si la touche n'est pas affichée |
 
 | `deck` | |
 |---|---|

@@ -31,12 +31,16 @@ declare extern type Key with
 	every_hidden: (number | false)?
 	--- Données libres, gardées quand le script est rechargé.
 	state: { [any]: any }
-	--- Paramètres du bouton, valeurs par défaut du type comprises.
+	--- Paramètres du bouton, valeurs par défaut du type comprises ; remis
+	--- d'après le profil quand la touche est reconstruite.
 	params: { [string]: any }
 	--- Position de la touche, "ligne,colonne".
 	pos: string
 	--- Calque du bouton.
 	layer: string
+	--- Vrai quand la touche n'est pas affichée (calque caché ou touche
+	--- recouverte) : elle suit alors `every_hidden`.
+	hidden: boolean
 end
 
 declare extern type Window with
@@ -130,14 +134,18 @@ type ButtonScript = {
 	every_hidden: (number | false)?,
 	--- À la création de la touche, et de nouveau quand le script est rechargé
 	--- ou que ses paramètres changent : les champs posés par le script sont
-	--- alors effacés, `key.state` est gardé.
+	--- alors effacés, `params`, `pos` et `layer` remis d'après le profil,
+	--- `key.state` est gardé. Les réponses attendues ne viendront plus : à
+	--- oublier dans `key.state`. Un appui en cours reçoit d'abord `cancel` de
+	--- l'ancienne version, et la nouvelle n'aura pas son `release`.
 	init: ((key: Key) -> ())?,
 	tick: ((key: Key, dt: number) -> ())?,
 	press: ((key: Key) -> ())?,
 	release: ((key: Key) -> ())?,
 	--- À la place de `release` quand l'appui est interrompu (deck débranché,
-	--- session verrouillée) : pour oublier l'appui ; ce qu'il demande au deck
-	--- est ignoré.
+	--- session verrouillée, éditeur déconnecté, touche modifiée ou retirée) :
+	--- pour oublier l'appui ; ce qu'il demande au deck est ignoré, ses
+	--- requêtes réseau ne partent pas.
 	cancel: ((key: Key) -> ())?,
 	--- Fait du script un type de bouton proposé par l'éditeur.
 	button: {

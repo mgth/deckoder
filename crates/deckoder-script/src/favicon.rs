@@ -16,7 +16,7 @@ use std::time::Duration;
 use deckoder_model::is_web_url;
 use ureq::http::Uri;
 
-use crate::net::{MAX_BODY, send};
+use crate::net::{MAX_BODY, SendError, send};
 
 /// Time allowed for each download.
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -218,22 +218,25 @@ pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
         (Some(scheme), Some(authority)) => format!("{scheme}://{authority}/"),
         _ => return Err(format!("adresse invalide : {url}")),
     };
-    let mut page_error = None;
-    let page = match get(&home, "text/html,application/xhtml+xml") {
-        Ok((uri, body)) => Some((uri, String::from_utf8_lossy(&body).into_owned())),
-        Err(e) => {
-            page_error = Some(e);
-            None
-        }
+    // The address reached is kept even when the page itself is refused or
+    // unreadable, or when that address does not answer: an http home moved to
+    // https gets its icons over https.
+    let (reached, page, mut last) = match get(&home, "text/html,application/xhtml+xml") {
+        Ok((uri, Ok(body))) => (
+            Some(uri),
+            Some(String::from_utf8_lossy(&body).into_owned()),
+            None,
+        ),
+        Ok((uri, Err(e))) => (Some(uri), None, Some(format!("page : {e}"))),
+        Err(e) => (None, None, Some(format!("page : {e}"))),
     };
     let home: Uri = home
         .parse()
         .map_err(|e| format!("adresse invalide : {e}"))?;
-    let mut last = page_error.map(|e| format!("page : {e}"));
-    let page = page.as_ref().map(|(uri, html)| (uri, html.as_str()));
-    for c in candidates(&home, page) {
+    for c in candidates(&home, reached.as_ref(), page.as_deref()) {
         match get(&c, "image/svg+xml,image/png,image/*;q=0.8")
-            .and_then(|(_, b)| store(dir, site, &b))
+            .and_then(|(_, body)| body)
+            .and_then(|b| store(dir, site, &b))
         {
             Ok(p) => return Ok(p),
             Err(e) => last = Some(format!("{c} : {e}")),
@@ -242,23 +245,24 @@ pub fn fetch(url: &str, dir: &Path, site: &str) -> Result<PathBuf, String> {
     Err(last.unwrap_or_else(|| "aucune icône".into()))
 }
 
-/// The icons to try for the site at `home`, given its page as it answered
-/// (address reached, HTML): at most [`MAX_CANDIDATES`] the page declares, then
-/// `/favicon.ico`. A site reached over https, asked for or after a redirect,
-/// never gets its icon over http.
-fn candidates(home: &Uri, page: Option<(&Uri, &str)>) -> Vec<String> {
+/// The icons to try for the site at `home`, given the address its home page
+/// reached after redirects and that page's HTML, when it answered: at most
+/// [`MAX_CANDIDATES`] the page declares, then `/favicon.ico` of the address
+/// reached. A site reached over https, asked for or after a redirect, never
+/// gets its icon over http.
+fn candidates(home: &Uri, reached: Option<&Uri>, html: Option<&str>) -> Vec<String> {
     let secure = |u: &str| {
         u.get(..8)
             .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
     };
-    let base = page.map_or(home, |(uri, _)| uri);
+    let base = reached.unwrap_or(home);
     let https = [home, base].iter().any(|u| {
         u.scheme_str()
             .is_some_and(|s| s.eq_ignore_ascii_case("https"))
     });
     let mut out: Vec<String> = Vec::new();
-    if let Some((uri, html)) = page {
-        for c in icon_links(html).iter().filter_map(|h| join(uri, h)) {
+    if let Some(html) = html {
+        for c in icon_links(html).iter().filter_map(|h| join(base, h)) {
             if out.len() == MAX_CANDIDATES {
                 break;
             }
@@ -276,19 +280,32 @@ fn candidates(home: &Uri, page: Option<(&Uri, &str)>) -> Vec<String> {
     out
 }
 
-/// GET `url`: the address reached after redirects, and the body.
-fn get(url: &str, accept: &str) -> Result<(Uri, Vec<u8>), String> {
+/// An address reached after redirects, and its body or why there is none.
+type Answer = (Uri, Result<Vec<u8>, String>);
+
+/// GET `url`: the address reached after redirects, and the body or why there
+/// is none (an HTTP error, a body that cannot be read, an address of the chain
+/// that did not answer or whose redirect was refused: an https one keeps the
+/// site on https). Fails only when no address was asked.
+fn get(url: &str, accept: &str) -> Result<Answer, String> {
     let headers = [("Accept".to_owned(), accept.to_owned())];
-    let (uri, mut resp) = send("GET", url, &headers, None, TIMEOUT)?;
+    let (uri, mut resp) = match send("GET", url, &headers, None, TIMEOUT) {
+        Ok(r) => r,
+        Err(SendError {
+            at: Some(at),
+            message,
+        }) => return Ok((at, Err(message))),
+        Err(SendError { at: None, message }) => return Err(message),
+    };
     if !resp.status().is_success() {
-        return Err(format!("HTTP {}", resp.status().as_u16()));
+        return Ok((uri, Err(format!("HTTP {}", resp.status().as_u16()))));
     }
     let body = resp
         .body_mut()
         .with_config()
         .limit(MAX_BODY)
         .read_to_vec()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string());
     Ok((uri, body))
 }
 
@@ -429,12 +446,12 @@ pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
     let href = href.trim();
     let href = href.split_once('#').map_or(href, |(h, _)| h);
     if is_web_url(href) {
-        return Some(href.to_owned());
+        return Some(without_dot_segments(href));
     }
     let scheme = base.scheme_str()?;
     if let Some(rest) = href.strip_prefix("//") {
         let url = format!("{scheme}://{rest}");
-        return is_web_url(&url).then_some(url);
+        return is_web_url(&url).then(|| without_dot_segments(&url));
     }
     if href
         .split(['/', '?'])
@@ -462,6 +479,32 @@ pub(crate) fn join(base: &Uri, href: &str) -> Option<String> {
     };
     let query = query.map(|q| format!("?{q}")).unwrap_or_default();
     Some(format!("{scheme}://{authority}{path}{query}"))
+}
+
+/// An absolute address (`scheme://authority/path?query`, no fragment) with
+/// the `.` and `..` segments of its path removed, as RFC 3986 (section 5.2.2)
+/// does for references that carry an authority; the query and empty segments
+/// stay as they are.
+fn without_dot_segments(url: &str) -> String {
+    let Some(start) = url.find("://").map(|i| i + 3) else {
+        return url.to_owned();
+    };
+    let path_start = url[start..]
+        .find(['/', '?'])
+        .map_or(url.len(), |i| start + i);
+    let path_end = url[path_start..]
+        .find('?')
+        .map_or(url.len(), |i| path_start + i);
+    let path = &url[path_start..path_end];
+    if path.is_empty() {
+        return url.to_owned();
+    }
+    format!(
+        "{}{}{}",
+        &url[..path_start],
+        remove_dot_segments(path),
+        &url[path_end..]
+    )
 }
 
 /// RFC 3986, section 5.2.4: `path` without its `.` and `..` segments.
@@ -589,6 +632,34 @@ mod tests {
             join(&api, "x//y/../z").as_deref(),
             Some("http://ex.org/api/x//z")
         );
+        // References with an authority lose their dot segments too, and keep
+        // their query and empty segments.
+        for r in [
+            "https://cdn.ex.org/assets/../icon.svg",
+            "//cdn.ex.org/assets/../icon.svg",
+        ] {
+            assert_eq!(
+                join(&api, r).as_deref(),
+                Some(if r.starts_with("//") {
+                    "http://cdn.ex.org/icon.svg"
+                } else {
+                    "https://cdn.ex.org/icon.svg"
+                }),
+                "{r}"
+            );
+        }
+        assert_eq!(
+            join(&api, "http://ex.org/a/./b//c/../d?x=/../y").as_deref(),
+            Some("http://ex.org/a/b//d?x=/../y")
+        );
+        assert_eq!(
+            join(&api, "http://ex.org").as_deref(),
+            Some("http://ex.org")
+        );
+        assert_eq!(
+            join(&api, "//ex.org?q=1").as_deref(),
+            Some("http://ex.org?q=1")
+        );
         // The examples of the RFC.
         let base: Uri = "http://a/b/c/d;p?q".parse().unwrap();
         for (r, t) in [
@@ -641,6 +712,26 @@ mod tests {
         routes: Vec<(&'static str, Vec<u8>)>,
         n: usize,
     ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        serve_answers(routes.into_iter().map(|(p, b)| (p, ok(&b))).collect(), n)
+    }
+
+    /// A 200 answer carrying `body`.
+    fn ok(body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Serves `routes` (path → whole answer) to `n` requests, other paths get
+    /// 404; with the paths asked for.
+    fn serve_answers(
+        routes: Vec<(&'static str, Vec<u8>)>,
+        n: usize,
+    ) -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -665,21 +756,11 @@ mod tests {
                         break;
                     }
                 }
-                let body = routes.iter().find(|(p, _)| *p == path).map(|(_, b)| b);
-                let head = match body {
-                    Some(b) => format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        b.len()
-                    ),
-                    None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .into()
-                    }
-                };
-                s.write_all(head.as_bytes()).unwrap();
-                if let Some(b) = body {
-                    s.write_all(b).unwrap();
-                }
+                let answer = routes.iter().find(|(p, _)| *p == path).map_or(
+                    &b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"[..],
+                    |(_, a)| a,
+                );
+                s.write_all(answer).unwrap();
             }
         });
         (port, log)
@@ -713,17 +794,17 @@ mod tests {
         let html: String = (1..=7)
             .map(|i| format!(r#"<link rel="icon" href="/i{i}.png">"#))
             .collect();
-        let c = candidates(&home, Some((&home, &html)));
+        let c = candidates(&home, Some(&home), Some(&html));
         assert_eq!(c.len(), MAX_CANDIDATES + 1);
         assert_eq!(c[0], "http://ex.org/i1.png");
         assert_eq!(c.last().unwrap(), "http://ex.org/favicon.ico");
         // Declared by the page: tried once.
         let html = r#"<link rel="icon" href="/favicon.ico">"#;
         assert_eq!(
-            candidates(&home, Some((&home, html))),
+            candidates(&home, Some(&home), Some(html)),
             ["http://ex.org/favicon.ico"]
         );
-        assert_eq!(candidates(&home, None), ["http://ex.org/favicon.ico"]);
+        assert_eq!(candidates(&home, None, None), ["http://ex.org/favicon.ico"]);
     }
 
     /// An https site never gets its icon over http.
@@ -733,15 +814,87 @@ mod tests {
         let html = r#"<link rel="icon" href="http://ex.org/a.png" sizes="512x512">
             <link rel="icon" href="//cdn.ex.org/b.png">"#;
         assert_eq!(
-            candidates(&home, Some((&home, html))),
+            candidates(&home, Some(&home), Some(html)),
             ["https://cdn.ex.org/b.png", "https://ex.org/favicon.ico"]
         );
         // Asked over http, the site answered over https: its page decides.
         let http: Uri = "http://ex.org/".parse().unwrap();
         assert_eq!(
-            candidates(&http, Some((&home, html))),
+            candidates(&http, Some(&home), Some(html)),
             ["https://cdn.ex.org/b.png", "https://ex.org/favicon.ico"]
         );
+        // The https page answered without links (401, unreadable body): its
+        // own favicon, never the http home's.
+        assert_eq!(
+            candidates(&http, Some(&home), None),
+            ["https://ex.org/favicon.ico"]
+        );
+    }
+
+    /// A home page that redirects, then is refused or cannot be read, still
+    /// gives the address reached: `/favicon.ico` is asked there.
+    #[test]
+    fn refused_pages_keep_the_address_reached() {
+        for refused in [
+            "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            // A body cut short: the page cannot be read.
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n<html>",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (to, to_paths) = serve_answers(
+                vec![
+                    ("/login", refused.as_bytes().to_vec()),
+                    ("/favicon.ico", ok(&png(8))),
+                ],
+                2,
+            );
+            let moved = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{to}/login\r\n\
+                 Content-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let (from, from_paths) = serve_answers(vec![("/", moved.into_bytes())], 2);
+            let url = format!("http://127.0.0.1:{from}/");
+            let path = fetch(&url, dir.path(), "s").unwrap_or_else(|e| panic!("{refused}: {e}"));
+            assert_eq!(path, dir.path().join("s.png"));
+            assert_eq!(*from_paths.lock().unwrap(), ["/"], "{refused}");
+            assert_eq!(*to_paths.lock().unwrap(), ["/login", "/favicon.ico"]);
+        }
+    }
+
+    /// An http home moved to an https address that does not answer (here no
+    /// TLS at all, as a failed certificate): its `/favicon.ico` is asked over
+    /// https only, never on the http home.
+    #[test]
+    fn unanswered_https_targets_keep_https() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let to = listener.local_addr().unwrap().port();
+        let tries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = tries.clone();
+        std::thread::spawn(move || {
+            for s in listener.incoming() {
+                let Ok(mut s) = s else { return };
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n");
+            }
+        });
+        let moved = format!(
+            "HTTP/1.1 301 Moved Permanently\r\nLocation: https://127.0.0.1:{to}/\r\n\
+             Content-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        let (from, from_paths) = serve_answers(
+            vec![("/", moved.into_bytes()), ("/favicon.ico", ok(&png(8)))],
+            2,
+        );
+        let e = fetch(&format!("http://127.0.0.1:{from}/"), dir.path(), "s").unwrap_err();
+        assert!(
+            e.contains(&format!("https://127.0.0.1:{to}/favicon.ico")),
+            "{e}"
+        );
+        assert_eq!(*from_paths.lock().unwrap(), ["/"]);
+        // The page, then its favicon, both over https.
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(cached(dir.path(), "s"), None);
     }
 
     #[test]

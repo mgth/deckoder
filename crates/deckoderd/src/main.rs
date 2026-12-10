@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
-use deckoder_engine::{Engine, Grid, Network, favicon};
+use deckoder_engine::{Engine, Grid, Input, Network, favicon};
 use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
@@ -187,8 +187,8 @@ fn find_problems(profile: Profile) -> (Engine, Vec<String>) {
         Some((layer, pos)) => format!("calque « {layer} », touche {pos} : {}", e.message),
         None => format!("{} : {}", e.script, e.message),
     }));
-    // What the deck would show: icons that cannot be found or read, fonts…
-    // (The engine only logs them as it draws.)
+    // What the deck would show: icons that cannot be found or read, images
+    // missing from an SVG icon, fonts… (The engine only logs them as it draws.)
     let grid = engine.grid();
     let profile = engine.profile();
     let mut renderer = Renderer::new(profile.settings.render.clone());
@@ -200,6 +200,7 @@ fn find_problems(profile: Profile) -> (Engine, Vec<String>) {
                 drawn
                     .warnings
                     .into_iter()
+                    .chain(drawn.resource_warnings)
                     .map(|w| format!("touche {pos} : {w}")),
             );
         }
@@ -415,8 +416,9 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.broadcast(&device_notice);
             }
             Ok(Event::Device(DeviceEvent::Disconnected)) => {
-                // Keys held when the deck went away will never be released.
-                engine.release_all();
+                // Keys held when the deck went away will never be released;
+                // those an editor holds still will be.
+                engine.cancel_from(Input::Deck);
                 device_notice = Notice::Device {
                     connected: false,
                     model: None,
@@ -441,9 +443,13 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.send_to(id, &device_notice);
                 server.send_to(id, &last_stack);
             }
-            Ok(Event::Ipc(ServerEvent::Request(_, req))) => match req {
-                Request::Press { pos } => engine.press(pos),
-                Request::Release { pos } => engine.release(pos),
+            Ok(Event::Ipc(ServerEvent::Disconnected(id))) => {
+                // The editor went away with keys held: no release will come.
+                engine.cancel_from(Input::Client(id));
+            }
+            Ok(Event::Ipc(ServerEvent::Request(id, req))) => match req {
+                Request::Press { pos } => engine.press_from(Input::Client(id), pos),
+                Request::Release { pos } => engine.release_from(Input::Client(id), pos),
                 Request::Layer { op, layer } => engine.layer_op(op, &layer),
                 Request::RefreshFavicon { url } => engine.refresh_favicon(&url),
                 Request::SecretsChanged => engine.forget_secrets(),
@@ -614,6 +620,64 @@ mod tests {
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(
             problems[0].contains("1,1") && problems[0].contains("absente.svg"),
+            "{problems:?}"
+        );
+        assert!(!check(dir.to_path_buf()).unwrap());
+    }
+
+    /// An image missing from inside a visible SVG icon is a problem of the key,
+    /// as the deck draws the icon without it.
+    #[test]
+    fn check_sees_images_missing_from_an_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,2\"]\nicon = \"icons/cadre.svg\"\n",
+        );
+        write(
+            dir,
+            "icons/cadre.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="photo.png"/></svg>"#,
+        );
+        let (_, problems) = find_problems(open(dir).unwrap());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("touche 1,2 : ") && problems[0].contains("« photo.png »"),
+            "{problems:?}"
+        );
+        assert!(!check(dir.to_path_buf()).unwrap());
+    }
+
+    /// An image inside a visible SVG icon whose header reads but whose pixels
+    /// do not (a truncated PNG) is a problem of the key too: the deck draws
+    /// the icon without it.
+    #[test]
+    fn check_sees_broken_images_of_an_icon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,3\"]\nicon = \"icons/cadre.svg\"\n",
+        );
+        write(
+            dir,
+            "icons/cadre.svg",
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="coupee.png"/></svg>"#,
+        );
+        // A PNG cut after its header: the signature and IHDR, 8 by 8 RGBA.
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend_from_slice(&[0, 0, 0, 8, 0, 0, 0, 8, 8, 6, 0, 0, 0]);
+        png.extend_from_slice(&[0; 4]);
+        std::fs::write(dir.join("icons/coupee.png"), png).unwrap();
+        let (_, problems) = find_problems(open(dir).unwrap());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].starts_with("touche 1,3 : ") && problems[0].contains("« coupee.png »"),
             "{problems:?}"
         );
         assert!(!check(dir.to_path_buf()).unwrap());

@@ -245,6 +245,15 @@ fn redirect(from: &Uri, to: &Uri) -> Result<bool, String> {
 /// Headers kept across origins: they tell nothing about the caller.
 const NEUTRAL_HEADERS: [&str; 2] = ["accept", "accept-language"];
 
+/// Why [`send`] failed, and where the redirect chain was then: the address
+/// that did not answer (refused connection, failed certificate, timeout) or
+/// whose redirect was refused. `None` when no address was asked.
+#[derive(Debug)]
+pub(crate) struct SendError {
+    pub(crate) at: Option<Uri>,
+    pub(crate) message: String,
+}
+
 /// Sends a request and follows its redirects (see [`redirect`]), all within
 /// `timeout`. Returns the address that answered and the answer.
 pub(crate) fn send(
@@ -253,12 +262,28 @@ pub(crate) fn send(
     headers: &[(String, String)],
     body: Option<&[u8]>,
     timeout: Duration,
+) -> Result<(Uri, Response<ureq::Body>), SendError> {
+    let uri: Uri = url.trim().parse().map_err(|e| SendError {
+        at: None,
+        message: format!("adresse invalide : {e}"),
+    })?;
+    let mut at = uri.clone();
+    send_from(uri, &mut at, method, headers, body, timeout).map_err(|message| SendError {
+        at: Some(at),
+        message,
+    })
+}
+
+/// [`send`] from `uri`, keeping in `at` the address of the chain being asked.
+fn send_from(
+    mut uri: Uri,
+    at: &mut Uri,
+    method: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout: Duration,
 ) -> Result<(Uri, Response<ureq::Body>), String> {
     let deadline = Instant::now() + timeout;
-    let mut uri: Uri = url
-        .trim()
-        .parse()
-        .map_err(|e| format!("adresse invalide : {e}"))?;
     let mut method = Method::from_bytes(method.as_bytes()).map_err(|e| e.to_string())?;
     let mut headers = headers.to_vec();
     let mut body = body.map(<[u8]>::to_vec);
@@ -317,6 +342,7 @@ pub(crate) fn send(
             headers.retain(|(k, _)| NEUTRAL_HEADERS.contains(&k.to_ascii_lowercase().as_str()));
         }
         uri = next;
+        at.clone_from(&uri);
     }
     Err(format!("plus de {MAX_REDIRECTS} redirections"))
 }
@@ -330,7 +356,7 @@ fn http(
 ) -> Outcome {
     let (_, mut resp) = match send(method, url, headers, body, timeout) {
         Ok(r) => r,
-        Err(e) => return Outcome::http_failed(e),
+        Err(e) => return Outcome::http_failed(e.message),
     };
     let status = resp.status().as_u16();
     let headers = resp

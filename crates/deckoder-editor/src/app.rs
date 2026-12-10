@@ -255,7 +255,8 @@ impl EditorApp {
     }
 
     /// Replaces a generated layer by a written copy of what it shows now. Saving
-    /// writes `layers/<name>.toml` and keeps the script as `<name>.luau.bak`.
+    /// writes `layers/<name>.toml` and keeps the script aside as
+    /// `<name>.luau.bak` (`.bak.<n>` when that name is taken).
     fn convert_layer(&mut self, name: &str) {
         let Some(mut layer) = self.engine.profile().layers.get(name).cloned() else {
             return;
@@ -789,7 +790,7 @@ impl EditorApp {
     /// uses the network.
     fn sync_network(&mut self) {
         self.engine.set_network(if self.live.is_connected() {
-            Network::ReadOnly(PREVIEW_OFFLINE.into())
+            Network::ReadOnly(preview_offline().into())
         } else {
             Network::Online
         });
@@ -1954,7 +1955,9 @@ impl EditorApp {
 }
 
 /// Why the preview's scripts get no answer while deckoderd is connected.
-const PREVIEW_OFFLINE: &str = "aperçu : seul le deck envoie cette requête";
+fn preview_offline() -> &'static str {
+    tr!("status.preview_offline")
+}
 
 /// The engine of the preview, whose launches are only recorded. It starts
 /// offline: whether deckoderd runs the same keys is not known yet, and the
@@ -1969,7 +1972,7 @@ fn preview_engine(
         profile.clone(),
         grid,
         Box::new(recorder.clone()),
-        Network::ReadOnly(PREVIEW_OFFLINE.into()),
+        Network::ReadOnly(preview_offline().into()),
     );
     if let Some(dir) = favicon_dir {
         engine.enable_favicons(dir);
@@ -2274,7 +2277,7 @@ mod tests {
         }
         assert_eq!(
             app.engine.appearance(pos).and_then(|a| a.text).as_deref(),
-            Some(format!("2 {PREVIEW_OFFLINE}").as_str())
+            Some(format!("2 {}", preview_offline()).as_str())
         );
         assert!(server.accept().is_err(), "nothing reached the server");
     }
