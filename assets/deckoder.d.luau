@@ -143,7 +143,8 @@ type ButtonScript = {
 	press: ((key: Key) -> ())?,
 	release: ((key: Key) -> ())?,
 	--- À la place de `release` quand l'appui est interrompu (deck débranché,
-	--- session verrouillée, éditeur déconnecté, touche modifiée ou retirée) :
+	--- session verrouillée, éditeur déconnecté, touche modifiée ou retirée,
+	--- second appui de la même entrée sans relâchement) :
 	--- pour oublier l'appui ; ce qu'il demande au deck est ignoré, ses
 	--- requêtes réseau ne partent pas.
 	cancel: ((key: Key) -> ())?,

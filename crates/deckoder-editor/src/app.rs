@@ -412,16 +412,7 @@ impl EditorApp {
             return;
         }
         self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
-        let result = self.doc.save().and_then(|msg| {
-            let n = self.scripts.save(&self.doc.profile)?;
-            Ok(match n {
-                0 => msg,
-                n if msg == "rien à enregistrer" => {
-                    tr!("status.scripts_saved", n = n)
-                }
-                n => tr!("status.saved_and_scripts", saved = msg, n = n),
-            })
-        });
+        let result = doc::save_all(&mut self.doc, &mut self.scripts);
         match result {
             Ok(msg) => {
                 self.disk_changed = false;

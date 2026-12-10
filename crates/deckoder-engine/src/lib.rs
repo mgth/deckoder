@@ -122,11 +122,26 @@ impl Engine {
         platform: Box<dyn Platform>,
         network: Network,
     ) -> Self {
+        Self::with_window(profile, grid, platform, network, None)
+    }
+
+    /// An engine started as the desktop is: `window` has the focus. The layers
+    /// its focus shows are in the stack, and the keys of `grid` on the deck's
+    /// screen, before the scripts' first `init`: a script that acts only when
+    /// its key is shown sees whether it is, on the deck that is connected.
+    pub fn with_window(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+        window: Option<WindowInfo>,
+    ) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
         let platform: Arc<dyn Platform> = Arc::from(platform);
         let mut scripts = ScriptHost::new();
         scripts.set_network(network);
+        scripts.set_window(window.clone());
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let p = platform.clone();
@@ -145,7 +160,7 @@ impl Engine {
             script_sources: HashMap::new(),
             ticked_visible: Vec::new(),
             secrets_retry: None,
-            window: None,
+            window,
             focus_shown: BTreeSet::new(),
             locked: false,
             device_colors: false,
@@ -155,7 +170,10 @@ impl Engine {
             pressed: HashMap::new(),
             favicons: Rc::default(),
         };
-        engine.sync_scripts();
+        // As in a reload: generation, focus rules, then the scripts.
+        engine.generate_layers();
+        engine.apply_focus_rules();
+        engine.bind_scripts();
         engine
     }
 
@@ -631,9 +649,17 @@ impl Engine {
     }
 
     /// Runs the action of the key shown at `pos`, then its script's `press`;
-    /// the press is `input`'s until it releases it.
+    /// the press is `input`'s until it releases it. While another input holds
+    /// a script key at `pos`, its presses there are ignored: the key is
+    /// already down, and only the input holding it ends that press.
     pub fn press_from(&mut self, input: Input, pos: Pos) {
         if self.locked {
+            return;
+        }
+        if let Some((_, holder)) = self.pressed.get(&pos)
+            && *holder != input
+        {
+            tracing::debug!("touche {pos} déjà tenue par {holder:?} : appui de {input:?} ignoré");
             return;
         }
         let (action, script_layer) = match self.stack.resolve(&self.profile, pos) {
@@ -650,11 +676,12 @@ impl Engine {
             self.run(&action);
         }
         if let Some(layer) = script_layer {
-            // A press without its release first ends the previous one, whoever
-            // made it: that input's release then ends nothing.
+            // The same input pressing again without its release (a key-up
+            // lost): the earlier press is called off, not released, since no
+            // release was seen.
             if let Some((held, _)) = self.pressed.remove(&pos) {
                 let visible = self.stack.visible();
-                self.scripts.release(&held, pos, &visible);
+                self.scripts.cancel(&held, pos, &visible);
             }
             self.pressed.insert(pos, (layer.clone(), input));
             let visible = self.stack.visible();
@@ -1388,6 +1415,57 @@ mod tests {
         assert_eq!(seen(&mut e, "Dev", "2,5").as_deref(), Some("false"));
     }
 
+    /// Started on a small deck with an application in front: `init` sees the
+    /// keys off that deck and those the application's layer covers as hidden,
+    /// so a script acting only when shown does nothing from them.
+    #[test]
+    fn init_sees_the_deck_and_focus_it_starts_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SCRIPTS_DIR)).unwrap();
+        std::fs::write(
+            dir.path().join(SCRIPTS_DIR).join("v.luau"),
+            "return { init = function(key)
+                    if not key.hidden then deck.keys(key.params.k) end
+                end }",
+        )
+        .unwrap();
+        let script = |k: &str| Button {
+            script: Some("v".into()),
+            params: [("k".to_string(), toml::Value::from(k))].into(),
+            ..Default::default()
+        };
+        let mut p = profile();
+        p.dir = dir.path().to_owned();
+        let main = p.layers.get_mut("Main").unwrap();
+        main.buttons.insert("1,1".parse().unwrap(), script("a"));
+        main.buttons.insert("1,8".parse().unwrap(), script("b"));
+        main.buttons.insert("3,2".parse().unwrap(), script("c"));
+        let dev = p.layers.get_mut("Dev").unwrap();
+        dev.focus = vec!["kate".into()];
+        dev.buttons
+            .insert("1,1".parse().unwrap(), Button::default());
+        let small = Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        };
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::with_window(
+            p,
+            small,
+            Box::new(Shared(rec.clone())),
+            Network::Online,
+            Some(WindowInfo {
+                class: "kate".into(),
+                ..Default::default()
+            }),
+        );
+        e.tick(Instant::now());
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["c"]);
+    }
+
     #[test]
     fn focus_shows_linked_layers_and_hides_them_after() {
         let mut p = profile();
@@ -1573,20 +1651,20 @@ mod tests {
                 .unwrap_or_default()
         };
         let (deck, editor) = (Input::Deck, Input::Client(1));
-        // The editor's press ends the deck's; the deck's key-up then ends
-        // nothing, the editor's release ends its own press.
+        // The editor's press of a key the deck holds is ignored: its release
+        // ends nothing, the deck's key-up ends the deck's press.
         e.press_from(deck, a);
         e.press_from(editor, a);
-        assert_eq!(seen(&mut e, a), "2 1 0");
-        e.release_from(deck, a);
-        assert_eq!(seen(&mut e, a), "2 1 0", "the editor still holds it");
+        assert_eq!(seen(&mut e, a), "1 0 0");
         e.release_from(editor, a);
-        assert_eq!(seen(&mut e, a), "2 2 0");
+        assert_eq!(seen(&mut e, a), "1 0 0", "the deck still holds it");
+        e.release_from(deck, a);
+        assert_eq!(seen(&mut e, a), "1 1 0");
         // The deck unplugged: its press is called off, the editor's stays.
         e.press_from(deck, a);
         e.press_from(editor, b);
         e.cancel_from(deck);
-        assert_eq!(seen(&mut e, a), "3 2 1");
+        assert_eq!(seen(&mut e, a), "2 1 1");
         assert_eq!(seen(&mut e, b), "1 0 0");
         // Another editor leaving does not touch it; its own leaving does.
         e.cancel_from(Input::Client(2));
@@ -1595,6 +1673,53 @@ mod tests {
         assert_eq!(seen(&mut e, b), "1 0 1");
         e.release_from(editor, b);
         assert_eq!(seen(&mut e, b), "1 0 1", "nothing left to release");
+    }
+
+    /// Two inputs pressing the same key (the supplied volume script): the
+    /// second press is ignored, so nothing acts before the key that was
+    /// pressed first is released, and then only once. The same input pressing
+    /// again without its release (a key-up lost) calls the first press off.
+    #[test]
+    fn overlapping_presses_do_not_release_the_held_key() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("volume".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([(
+            "volume".to_string(),
+            include_str!("../../../examples/profile/scripts/volume.luau").to_string(),
+        )]));
+        let changes = |rec: &RecordingPlatform| rec.volume_changes.lock().unwrap().len();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        // Deck then editor: neither press acts.
+        e.press_from(deck, at);
+        e.press_from(editor, at);
+        assert_eq!(changes(&rec), 0, "a press does not toggle the mute");
+        e.release_from(editor, at);
+        assert_eq!(changes(&rec), 0, "the editor's press was ignored");
+        e.release_from(deck, at);
+        assert_eq!(changes(&rec), 1, "the deck's release toggles it once");
+        // Editor then deck: the same the other way round.
+        e.press_from(editor, at);
+        e.press_from(deck, at);
+        e.release_from(deck, at);
+        assert_eq!(changes(&rec), 1);
+        e.release_from(editor, at);
+        assert_eq!(changes(&rec), 2);
+        // The deck pressing twice without its key-up: the first press is
+        // called off, not released.
+        e.press(at);
+        e.press(at);
+        assert_eq!(changes(&rec), 2);
+        e.release(at);
+        assert_eq!(changes(&rec), 3);
     }
 
     /// The release goes to the script key that got the press, even when the
