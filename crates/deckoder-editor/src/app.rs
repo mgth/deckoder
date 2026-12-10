@@ -419,14 +419,7 @@ impl EditorApp {
             return;
         }
         self.before_write();
-        let result = self.doc.save().and_then(|msg| {
-            let n = self.scripts.save(&self.doc.profile)?;
-            Ok(match n {
-                0 => msg,
-                n if msg == "profil à jour" => format!("{n} script(s) enregistré(s)"),
-                n => format!("{msg}, {n} script(s)"),
-            })
-        });
+        let result = doc::save_all(&mut self.doc, &mut self.scripts);
         match result {
             Ok(msg) => {
                 // Ctrl+S with the banner up: the user keeps their version.
@@ -445,16 +438,20 @@ impl EditorApp {
         if self.blocked.is_some() || self.disk_changed {
             return;
         }
-        if let Some(left) = self.doc.autosave_in()
-            && left > Duration::ZERO
-        {
-            ctx.request_repaint_after(left);
-            return;
+        match self.doc.autosave_in() {
+            None => return,
+            Some(left) if left > Duration::ZERO => {
+                ctx.request_repaint_after(left);
+                return;
+            }
+            Some(_) => {}
         }
         self.before_write();
-        match self.doc.autosave() {
+        match self.doc.autosave(&self.scripts.generator_texts()) {
             None => {}
             Some(Ok(_)) => {
+                // The text of generators whose layer left is kept aside now.
+                self.scripts.forget_left_generators(&self.doc.profile);
                 self.after_write();
                 if self.save_failed {
                     self.info("Profil enregistré");
@@ -484,8 +481,9 @@ impl EditorApp {
             return false;
         }
         self.before_write();
-        match self.doc.save() {
+        match self.doc.save(&self.scripts.generator_texts()) {
             Ok(_) => {
+                self.scripts.forget_left_generators(&self.doc.profile);
                 self.after_write();
                 true
             }

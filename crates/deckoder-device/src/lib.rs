@@ -34,6 +34,10 @@ pub enum DeviceEvent {
     Disconnected,
     KeyDown(u8),
     KeyUp(u8),
+    /// No deck can be driven for now (none plugged in, or it cannot be
+    /// opened): the thread keeps looking. Sent once, the first time, so that a
+    /// caller waiting for the first deck at start need not wait long.
+    Waiting,
     /// The device thread stopped for good: the deck cannot be driven.
     Failed(String),
 }
@@ -86,6 +90,11 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>, mut brigh
         }
     };
     let mut warned_absent = false;
+    // Sends `Waiting` the first time; false if nobody listens any more.
+    let mut waiting_sent = false;
+    let mut report_waiting = |events: &Sender<DeviceEvent>| {
+        std::mem::replace(&mut waiting_sent, true) || events.send(DeviceEvent::Waiting).is_ok()
+    };
     loop {
         // Waiting for a device, still listening for commands.
         let _ = elgato_streamdeck::refresh_device_list(&mut hid);
@@ -97,7 +106,7 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>, mut brigh
                 tracing::info!("en attente d'un Stream Deck…");
                 warned_absent = true;
             }
-            if !wait(&commands, &mut brightness) {
+            if !report_waiting(&events) || !wait(&commands, &mut brightness) {
                 return;
             }
             continue;
@@ -108,7 +117,7 @@ fn run(events: Sender<DeviceEvent>, commands: Receiver<DeviceCommand>, mut brigh
             Err(e) => {
                 // E.g. no udev rule: tried again, still stopping on demand.
                 tracing::warn!("connexion au Stream Deck {serial} impossible : {e:?}");
-                if !wait(&commands, &mut brightness) {
+                if !report_waiting(&events) || !wait(&commands, &mut brightness) {
                     return;
                 }
                 continue;

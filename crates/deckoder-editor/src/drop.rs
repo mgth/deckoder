@@ -64,6 +64,7 @@ pub fn interpret(path: &Path, profile_dir: &Path) -> Result<Dropped, String> {
 
 /// Copies a script into `scripts/` unless it is already there; returns its name.
 /// A different script of the same name is not overwritten: the copy gets a suffix.
+/// No symbolic link is followed or written through (see `code::confined`).
 pub fn import_script(path: &Path, profile_dir: &Path) -> Result<String, String> {
     let (src, mode) = read_source(path)?;
     let stem = path
@@ -399,6 +400,21 @@ mod tests {
         assert!(import_icon(&svg, linked.path()).is_err());
 
         assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+
+        // A link inside the profile, to another script or image of it.
+        let profile = tempfile::tempdir().unwrap();
+        for dir in ["scripts", "icons"] {
+            std::fs::create_dir_all(profile.path().join(dir)).unwrap();
+        }
+        std::fs::write(profile.path().join("scripts/autre.luau"), "return {}\n").unwrap();
+        std::fs::write(profile.path().join("icons/autre.svg"), "<svg/>").unwrap();
+        symlink("autre.luau", profile.path().join("scripts/outil.luau")).unwrap();
+        symlink("autre.svg", profile.path().join("icons/logo.svg")).unwrap();
+        let e = import_script(&script, profile.path()).unwrap_err();
+        assert!(e.contains("lien symbolique refusé"), "{e}");
+        let e = import_icon(&svg, profile.path()).unwrap_err();
+        assert!(e.contains("lien symbolique refusé"), "{e}");
+
         // A name the engine would refuse.
         let hidden = outside.path().join(".cache.luau");
         std::fs::write(&hidden, "return {}\n").unwrap();

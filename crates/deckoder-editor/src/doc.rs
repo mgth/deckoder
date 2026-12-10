@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use deckoder_model::{Button, EditError, LoadError, Profile};
+use deckoder_model::{Button, EditError, LAYERS_DIR, LoadError, Profile, SCRIPT_EXT};
+
+use crate::code::{LAYER_TEMPLATE, Scripts, confined};
 
 /// Edits of the same kind closer than this share one undo step (typing a label,
 /// dragging a slider).
@@ -56,15 +58,18 @@ pub struct Document {
     undo: Vec<(Profile, Ids)>,
     redo: Vec<(Profile, Ids)>,
     last_edit: Option<(String, Instant)>,
+    /// Generators kept aside in this session: the name of their layer, its
+    /// identity when known, and their text. A layer that comes back generated
+    /// (undo, redo) has its script written again from there.
+    archived: Vec<(String, Option<u64>, Vec<u8>)>,
     /// When the profile may be written: set by each change, pushed back by a
     /// failed write. `None` once written.
     save_at: Option<Instant>,
-    /// Backups of the files of layers that left the profile (deleted, or a
-    /// conversion undone), by identity: the file comes back with the layer on
-    /// undo, comments included.
-    aside_files: HashMap<u64, PathBuf>,
-    /// Backups of the generators put aside, by identity of their layer.
-    aside_scripts: HashMap<u64, PathBuf>,
+    /// Files of written layers kept aside in this session (deleted, or a
+    /// conversion undone), by identity of their layer, with their permissions:
+    /// a layer that comes back written (undo, redo) gets its file again,
+    /// comments included.
+    archived_files: HashMap<u64, (Vec<u8>, u32)>,
 }
 
 impl Document {
@@ -96,9 +101,9 @@ impl Document {
             undo: Vec::new(),
             redo: Vec::new(),
             last_edit: None,
+            archived: Vec::new(),
             save_at: None,
-            aside_files: HashMap::new(),
-            aside_scripts: HashMap::new(),
+            archived_files: HashMap::new(),
         };
         d.sync_ids();
         d
@@ -214,13 +219,17 @@ impl Document {
         Some(at.saturating_duration_since(Instant::now()))
     }
 
-    /// Writes the profile once the last change is [`AUTOSAVE_DELAY`] old. `None`
-    /// when there was nothing to write yet. A failed write is tried again later.
-    pub fn autosave(&mut self) -> Option<std::io::Result<String>> {
+    /// Writes the profile once the last change is [`AUTOSAVE_DELAY`] old, as
+    /// [`Document::save`] does. `None` when there was nothing to write yet. A
+    /// failed write is tried again later.
+    pub fn autosave(
+        &mut self,
+        generators: &HashMap<String, String>,
+    ) -> Option<std::io::Result<String>> {
         if self.autosave_in()? > Duration::ZERO {
             return None;
         }
-        let result = self.save();
+        let result = self.save(generators);
         if result.is_err() {
             self.save_at = Some(Instant::now() + RETRY_DELAY);
         }
@@ -252,20 +261,45 @@ impl Document {
             .collect()
     }
 
+    /// The identity of the layer `name` in the nearest state of the history,
+    /// before or after the current one, where it is generated.
+    fn past_identity(&self, name: &str) -> Option<u64> {
+        let generated = |(p, ids): &(Profile, Ids)| {
+            p.layers
+                .get(name)
+                .is_some_and(|l| l.generated)
+                .then(|| ids.get(name).copied())
+                .flatten()
+        };
+        let nth_last = |v: &[(Profile, Ids)], i: usize| {
+            let j = v.len().checked_sub(i + 1)?;
+            generated(&v[j])
+        };
+        (0..self.undo.len().max(self.redo.len()))
+            .find_map(|i| nth_last(&self.undo, i).or_else(|| nth_last(&self.redo, i)))
+    }
+
     /// Writes what changed since the last save: renamed layers keep their file
     /// (comments and permissions included), changed layers are merged into it,
     /// `deck.toml`, and the files of deleted layers are kept aside
-    /// (`.toml.bak`, or `.toml.bak.<n>` when that name is taken). The script
+    /// (`.toml.bak`, or `.toml.bak.<n>` when that name is taken), to come back
+    /// with their layer on undo. The script
     /// of a generated layer converted to a written one, or deleted, is kept
-    /// aside too (`.luau.bak`…). Coming back to a former state (undo) puts
-    /// back what was kept aside. Returns a summary for the status bar.
+    /// aside (`.luau.bak`, or `.luau.bak.<n>` when that name is taken), with
+    /// its unsaved text from `generators` (by layer name) when it has some.
+    /// Each layer ends with the file of what it is, never both: a generated
+    /// layer that took the name of a written one removes its file, and one
+    /// that comes back (undo, redo) has its kept-aside script written again.
+    /// Returns a summary for the status bar.
     ///
     /// Each step done on disk is recorded at once as saved: after a failure
     /// half way, saving again goes on from there, and undoing knows which
     /// files moved or went away.
-    pub fn save(&mut self) -> std::io::Result<String> {
+    pub fn save(&mut self, generators: &HashMap<String, String>) -> std::io::Result<String> {
         let origins = self.origins();
         let is_file = |p: &Profile, name: &str| p.layers.get(name).is_some_and(|l| !l.generated);
+        let is_generated =
+            |p: &Profile, name: &str| p.layers.get(name).is_some_and(|l| l.generated);
         let moves: Vec<(String, String)> = origins
             .iter()
             .filter(|(to, from)| {
@@ -294,8 +328,6 @@ impl Document {
         // failure further on. When another generated layer took the name, the
         // script is copied instead: the editor showed that layer what it read
         // from the file, and its unsaved text, if any, is written there next.
-        let is_generated =
-            |p: &Profile, name: &str| p.layers.get(name).is_some_and(|l| l.generated);
         let leaving: Vec<String> = self
             .saved
             .layers
@@ -307,14 +339,70 @@ impl Document {
             })
             .map(|(name, _)| name.clone())
             .collect();
+        // Unsaved generators that no saved one accounts for: their layer was
+        // generated only since the last save, and is no longer (converted,
+        // deleted, or its creation undone).
+        let orphans: Vec<(&String, &String)> = generators
+            .iter()
+            .filter(|(name, _)| !is_generated(&self.profile, name) && !leaving.contains(name))
+            .collect();
+        // Generated layers whose script is neither on disk nor unsaved get it
+        // back from what was kept aside for their identity.
+        let mut restore = Vec::new();
+        for (name, _) in self.profile.layers.iter().filter(|(_, l)| l.generated) {
+            let script = self.profile.layer_script_path(name);
+            if generators.contains_key(name) || std::fs::symlink_metadata(&script).is_ok() {
+                continue;
+            }
+            let id = self.ids.get(name).copied();
+            match self
+                .archived
+                .iter()
+                .rev()
+                .find(|(_, i, _)| i.is_some() && *i == id)
+            {
+                Some((_, _, text)) => restore.push((name.clone(), script, text.clone())),
+                None => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!(
+                            "{} introuvable : le calque généré « {name} » serait perdu ; ouvrez son script pour le recréer",
+                            generator_display(name)
+                        ),
+                    ));
+                }
+            }
+        }
+        // Every generator this save reads, writes or keeps aside stays in the
+        // profile, checked before anything changes.
+        let touched = leaving
+            .iter()
+            .chain(orphans.iter().map(|(n, _)| *n))
+            .chain(restore.iter().map(|(n, _, _)| n))
+            .chain(generators.keys().filter(|n| is_generated(&self.profile, n)));
+        for name in touched {
+            confined(&self.profile.dir, &self.profile.layer_script_path(name)).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("{} : {e}", generator_display(name)),
+                )
+            })?;
+        }
+
         let mut aside = Vec::new();
         for name in &leaving {
             let script = self.profile.layer_script_path(name);
             let replaced = is_generated(&self.profile, name);
-            if let Some(bak) = set_aside(&script, replaced)? {
-                if let Some(id) = self.saved_ids.get(name) {
-                    self.aside_scripts.insert(*id, bak.clone());
-                }
+            // The unsaved text is the latest version of a generator that
+            // leaves; a generated layer that took its name shows that text
+            // as its own, and keeps it.
+            let text = generators
+                .get(name)
+                .filter(|_| !replaced)
+                .map(|t| t.as_bytes());
+            if let Some((bak, data)) = set_aside(&self.profile.dir, &script, text, replaced)? {
+                self.archived
+                    .push((name.clone(), self.saved_ids.get(name).copied(), data));
                 aside.push((script, bak));
             }
             if replaced {
@@ -329,6 +417,26 @@ impl Document {
                 self.saved_ids.remove(name);
             }
         }
+        for (name, text) in orphans {
+            let entry = (
+                name.clone(),
+                self.past_identity(name),
+                text.as_bytes().to_vec(),
+            );
+            if self.archived.contains(&entry) {
+                continue;
+            }
+            // The text of a new generator, untouched, needs no backup.
+            if text != LAYER_TEMPLATE {
+                let script = self.profile.layer_script_path(name);
+                if let Some((bak, _)) =
+                    set_aside(&self.profile.dir, &script, Some(text.as_bytes()), true)?
+                {
+                    aside.push((script, bak));
+                }
+            }
+            self.archived.push(entry);
+        }
         // Layers that come from a generator have no file yet, whatever now has
         // the name of that generator.
         let converted: HashSet<&String> = origins
@@ -337,8 +445,15 @@ impl Document {
             .map(|(to, _)| to)
             .collect();
 
+        // A written file stays only for a written layer that comes from it:
+        // a generated layer that took its name (or the converted layer whose
+        // conversion was undone) has its script instead.
         let mut removed = 0;
-        let kept: HashSet<&String> = origins.values().collect();
+        let kept: HashSet<&String> = origins
+            .iter()
+            .filter(|(to, _)| is_file(&self.profile, to))
+            .map(|(_, from)| from)
+            .collect();
         let gone: Vec<String> = self
             .saved
             .layers
@@ -348,10 +463,13 @@ impl Document {
             .collect();
         for name in gone {
             let path = self.profile.layer_path(&name);
-            if let Some(bak) = set_aside(&path, false)? {
+            let mode = std::fs::symlink_metadata(&path).map_or(0o600, |m| {
+                std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777
+            });
+            if let Some((bak, data)) = set_aside(&self.profile.dir, &path, None, false)? {
                 removed += 1;
                 if let Some(id) = self.saved_ids.get(&name) {
-                    self.aside_files.insert(*id, bak.clone());
+                    self.archived_files.insert(*id, (data, mode));
                 }
                 aside.push((path, bak));
             }
@@ -399,57 +517,31 @@ impl Document {
             let before = from
                 .filter(|_| !converted.contains(name))
                 .and_then(|n| self.saved.layers.get(n));
-            if before == Some(layer) {
+            if before == Some(layer) || layer.generated {
                 continue;
             }
-            let id = self.ids.get(name).copied();
-            if layer.generated {
-                // A conversion undone: the written layer goes aside and the
-                // generator comes back, as does the generator of a deleted
-                // layer brought back.
-                let mut done = false;
-                if let Some(from) = from.cloned()
-                    && before.is_some_and(|l| !l.generated)
-                {
-                    let path = self.profile.layer_path(&from);
-                    if let Some(bak) = set_aside(&path, false)? {
-                        if let Some(id) = id {
-                            self.aside_files.insert(id, bak.clone());
-                        }
-                        aside.push((path, bak));
-                    }
-                    self.saved.layers.remove(&from);
-                    self.saved_ids.remove(&from);
-                    done = true;
-                }
-                if let Some(id) = id
-                    && let Some(bak) = self.aside_scripts.get(&id).cloned()
-                {
-                    put_back(&bak, &self.profile.layer_script_path(name))?;
-                    self.aside_scripts.remove(&id);
-                    done = true;
-                }
-                if done {
-                    written += 1;
-                    self.saved.layers.insert(name.clone(), layer.clone());
-                    if let Some(id) = id {
-                        self.saved_ids.insert(name.clone(), id);
-                    }
-                }
-                continue;
-            }
-            // A layer back by undo: its file, comments included.
-            if let Some(id) = id
-                && let Some(bak) = self.aside_files.get(&id).cloned()
+            // A layer back by undo or redo: its file, comments included.
+            if let Some(id) = self.ids.get(name)
+                && let Some((data, mode)) = self.archived_files.get(id)
             {
-                put_back(&bak, &self.profile.layer_path(name))?;
-                self.aside_files.remove(&id);
+                match write_new(&self.profile.layer_path(name), data, *mode) {
+                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
+                    _ => {}
+                }
             }
             self.profile.save_layer(name)?;
             written += 1;
             self.saved.layers.insert(name.clone(), layer.clone());
             if let Some(id) = self.ids.get(name) {
                 self.saved_ids.insert(name.clone(), *id);
+            }
+        }
+        let mut restored = Vec::new();
+        for (_, script, text) in &restore {
+            match write_new(script, text, 0o644) {
+                Ok(()) => restored.push(script.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
         }
         if self.profile.settings != self.saved.settings {
@@ -459,7 +551,7 @@ impl Document {
         self.saved = self.profile.clone();
         self.saved_ids = self.ids.clone();
         self.save_at = None;
-        Ok(summary(written, renamed, removed, &aside))
+        Ok(summary(written, renamed, removed, &aside, &restored))
     }
 
     /// Replaces the document with what is on disk; the undo history is kept, so a
@@ -490,21 +582,33 @@ impl Document {
     }
 }
 
-/// Puts a file kept aside by [`set_aside`] back as `to`, unless something has
-/// that name now.
-fn put_back(bak: &Path, to: &Path) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(to).is_ok() {
-        return Ok(());
-    }
-    match std::fs::rename(bak, to) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
-    }
+/// Saves the profile, then the scripts. The unsaved text of a generator whose
+/// layer leaves is kept aside by the first step; its buffer is dropped by the
+/// second only, once that is done.
+pub fn save_all(doc: &mut Document, scripts: &mut Scripts) -> std::io::Result<String> {
+    let msg = doc.save(&scripts.generator_texts())?;
+    let n = scripts.save(&doc.profile)?;
+    Ok(match n {
+        0 => msg,
+        n if msg == "profil à jour" => format!("{n} script(s) enregistré(s)"),
+        n => format!("{msg}, {n} script(s)"),
+    })
+}
+
+/// The generator of layer `name`, relative to the profile.
+fn generator_display(name: &str) -> String {
+    format!("{LAYERS_DIR}/{name}.{SCRIPT_EXT}")
 }
 
 /// What a save did, for the status bar; `aside` lists the generators kept
-/// aside, and their backups.
-fn summary(written: usize, renamed: usize, removed: usize, aside: &[(PathBuf, PathBuf)]) -> String {
+/// aside, and their backups, `restored` the generators written back.
+fn summary(
+    written: usize,
+    renamed: usize,
+    removed: usize,
+    aside: &[(PathBuf, PathBuf)],
+    restored: &[PathBuf],
+) -> String {
     let mut parts = Vec::new();
     if written > 0 {
         parts.push(format!("{written} fichier(s) enregistré(s)"));
@@ -524,6 +628,9 @@ fn summary(written: usize, renamed: usize, removed: usize, aside: &[(PathBuf, Pa
     for (script, bak) in aside {
         parts.push(format!("{} gardé en {}", file(script), file(bak)));
     }
+    for script in restored {
+        parts.push(format!("{} rétabli", file(script)));
+    }
     if parts.is_empty() {
         "profil à jour".into()
     } else {
@@ -531,26 +638,36 @@ fn summary(written: usize, renamed: usize, removed: usize, aside: &[(PathBuf, Pa
     }
 }
 
-/// Puts the generator `script` aside under a backup name nothing has yet:
-/// `<script>.bak`, else `<script>.bak.1`, `<script>.bak.2`… so that an earlier
-/// backup is never replaced. With `copy`, the script also stays where it is.
-/// Returns the backup, or `None` when there is no script.
-fn set_aside(script: &Path, copy: bool) -> std::io::Result<Option<PathBuf>> {
-    use std::io::ErrorKind::{AlreadyExists, NotFound};
-    // What to copy, read once; a missing script has nothing to keep.
-    let data = if copy {
-        match std::fs::read(script).and_then(|d| Ok((d, std::fs::metadata(script)?))) {
-            Ok(d) => Some(d),
-            Err(e) if e.kind() == NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
-    } else {
-        match std::fs::symlink_metadata(script) {
-            Ok(_) => None,
-            Err(e) if e.kind() == NotFound => return Ok(None),
-            Err(e) => return Err(e),
-        }
+/// Puts the generator `script` of the profile `root` aside under a backup
+/// name nothing has yet: `<script>.bak`, else `<script>.bak.1`, `.bak.2`… so
+/// that an earlier backup is never replaced. The backup holds `text`, the
+/// unsaved text of the generator, when given, else a copy of the script. The
+/// script is then removed, unless `keep`. Neither the directory nor the script
+/// may be a symbolic link: nothing is read, created or removed through one.
+/// Returns the backup and what it holds, or `None` when there is nothing to
+/// keep.
+fn set_aside(
+    root: &Path,
+    script: &Path,
+    text: Option<&[u8]>,
+    keep: bool,
+) -> std::io::Result<Option<(PathBuf, Vec<u8>)>> {
+    use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound};
+    use std::os::unix::fs::PermissionsExt;
+    confined(root, script).map_err(|e| std::io::Error::new(InvalidInput, e))?;
+    let meta = match std::fs::symlink_metadata(script) {
+        Ok(m) => Some(m),
+        Err(e) if e.kind() == NotFound => None,
+        Err(e) => return Err(e),
     };
+    let data = match (text, &meta) {
+        (Some(t), _) => t.to_vec(),
+        (None, Some(_)) => std::fs::read(script)?,
+        (None, None) => return Ok(None),
+    };
+    let mode = meta
+        .as_ref()
+        .map_or(0o644, |m| m.permissions().mode() & 0o777);
     for i in 0..1000 {
         let mut bak = script.as_os_str().to_owned();
         bak.push(if i == 0 {
@@ -559,25 +676,16 @@ fn set_aside(script: &Path, copy: bool) -> std::io::Result<Option<PathBuf>> {
             format!(".bak.{i}")
         });
         let bak = PathBuf::from(bak);
-        let done = match &data {
-            Some((bytes, meta)) => write_new(&bak, bytes, meta),
-            // A hard link never replaces what has the name; the script, a
-            // symbolic link included, is then removed from its own.
-            None => match std::fs::hard_link(script, &bak) {
-                Err(e) if e.kind() != AlreadyExists => {
-                    // A file system without hard links: the name was checked
-                    // free just before.
-                    match std::fs::symlink_metadata(&bak) {
-                        Err(m) if m.kind() == NotFound => std::fs::rename(script, &bak),
-                        Ok(_) => Err(std::io::Error::from(AlreadyExists)),
-                        Err(_) => Err(e),
+        match write_new(&bak, &data, mode) {
+            Ok(()) => {
+                if !keep && meta.is_some() {
+                    match std::fs::remove_file(script) {
+                        Err(e) if e.kind() != NotFound => return Err(e),
+                        _ => {}
                     }
                 }
-                r => r.and_then(|()| std::fs::remove_file(script)),
-            },
-        };
-        match done {
-            Ok(()) => return Ok(Some(bak)),
+                return Ok(Some((bak, data)));
+            }
             Err(e) if e.kind() == AlreadyExists => continue,
             Err(e) => return Err(e),
         }
@@ -588,15 +696,15 @@ fn set_aside(script: &Path, copy: bool) -> std::io::Result<Option<PathBuf>> {
     ))
 }
 
-/// Creates `path` with `data`, never over anything, with the permissions of
-/// the file it copies.
-fn write_new(path: &Path, data: &[u8], like: &std::fs::Metadata) -> std::io::Result<()> {
+/// Creates `path` with `data`, never over anything nor through a symbolic
+/// link, with no more permissions than `mode`.
+fn write_new(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(like.permissions().mode() & 0o777)
+        .mode(mode)
         .open(path)?;
     if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
         let _ = std::fs::remove_file(path);
@@ -724,7 +832,7 @@ mod tests {
         p.settings.stack.push("Main".into());
         let mut d = Document::new(p);
         assert!(d.is_dirty());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!d.is_dirty());
         let back = Profile::load(&dir).unwrap();
         assert_eq!(back.settings.stack, ["Main"]);
@@ -795,7 +903,7 @@ mod tests {
                 .buttons
                 .insert(Pos::new(0, 1), Button::default());
         });
-        let msg = d.save().unwrap();
+        let msg = d.save(&HashMap::new()).unwrap();
         assert_eq!(msg, "2 fichier(s) enregistré(s)");
         assert!(!d.is_dirty());
         let main = std::fs::read_to_string(tmp.path().join("layers/Main.toml")).unwrap();
@@ -806,7 +914,7 @@ mod tests {
             p.remove_layer("Dev");
         });
         assert_eq!(
-            d.save().unwrap(),
+            d.save(&HashMap::new()).unwrap(),
             "1 calque(s) supprimé(s), Dev.toml gardé en Dev.toml.bak"
         );
         assert!(!tmp.path().join("layers/Dev.toml").exists());
@@ -841,7 +949,7 @@ mod tests {
         if let Some(left) = d.autosave_in() {
             std::thread::sleep(left);
         }
-        d.autosave()
+        d.autosave(&HashMap::new())
     }
 
     #[test]
@@ -849,12 +957,15 @@ mod tests {
         let (tmp, mut d) = doc();
         assert!(d.autosave_in().is_none());
         set_text(&mut d, "t", "a");
-        assert!(d.autosave().is_none(), "too early");
+        assert!(d.autosave(&HashMap::new()).is_none(), "too early");
         assert_eq!(text_on_disk(tmp.path()), None);
         wait_autosave(&mut d).unwrap().unwrap();
         assert!(!d.is_dirty());
         assert_eq!(text_on_disk(tmp.path()).as_deref(), Some("a"));
-        assert!(d.autosave().is_none(), "nothing left to write");
+        assert!(
+            d.autosave(&HashMap::new()).is_none(),
+            "nothing left to write"
+        );
     }
 
     #[test]
@@ -907,7 +1018,8 @@ mod tests {
         wait_autosave(&mut d).unwrap().unwrap();
         let main = std::fs::read_to_string(tmp.path().join("layers/Main.toml")).unwrap();
         assert!(main.starts_with("# calque principal"), "{main}");
-        assert!(!tmp.path().join("layers/Main.toml.bak").exists());
+        // The backup stays, as those of the generators do.
+        assert!(tmp.path().join("layers/Main.toml.bak").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
     }
 
@@ -918,9 +1030,9 @@ mod tests {
         d.edit("", |p| {
             p.remove_layer("Main");
         });
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         d.edit("", |p| p.add_layer("Main").unwrap());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         let main = std::fs::read_to_string(tmp.path().join("layers/Main.toml")).unwrap();
         assert!(!main.contains("calque principal"), "{main}");
         assert!(tmp.path().join("layers/Main.toml.bak").exists());
@@ -942,7 +1054,7 @@ mod tests {
         d.edit("", |p| p.settings.stack.push("Dev".into()));
         assert!(wait_autosave(&mut d).unwrap().is_err());
         assert!(d.is_dirty());
-        assert!(d.autosave().is_none(), "no retry at once");
+        assert!(d.autosave(&HashMap::new()).is_none(), "no retry at once");
         assert!(d.autosave_in().unwrap() > Duration::from_secs(1));
     }
 
@@ -963,7 +1075,7 @@ mod tests {
                 .buttons
                 .insert(Pos::new(0, 1), Button::default());
         });
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!main.exists());
         let renamed = tmp.path().join("layers/Principal.toml");
         let text = std::fs::read_to_string(&renamed).unwrap();
@@ -976,7 +1088,7 @@ mod tests {
         // Back to the name before the rename, after the save.
         d.undo();
         d.undo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!renamed.exists());
         let text = std::fs::read_to_string(&main).unwrap();
         assert!(text.starts_with("# calque principal"), "{text}");
@@ -993,7 +1105,7 @@ mod tests {
         d.rename_layer("Main", "Tmp", &none).unwrap();
         d.rename_layer("Dev", "Main", &none).unwrap();
         d.rename_layer("Tmp", "Dev", &none).unwrap();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         let read = |n: &str| std::fs::read_to_string(tmp.path().join(n)).unwrap();
         assert!(read("layers/Dev.toml").starts_with("# calque principal"));
         assert!(read("layers/Main.toml").starts_with("# dev"));
@@ -1102,10 +1214,10 @@ mod tests {
         let none = LayerParams::new();
         d.rename_layer("Main", "New", &none).unwrap();
         with_settings_unwritable(tmp.path(), || {
-            assert!(d.save().is_err());
+            assert!(d.save(&HashMap::new()).is_err());
         });
         assert!(tmp.path().join("layers/New.toml").exists());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!d.is_dirty());
         assert!(!tmp.path().join("layers/Main.toml").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
@@ -1114,10 +1226,10 @@ mod tests {
         let (tmp, mut d) = doc();
         d.rename_layer("Main", "New", &none).unwrap();
         with_settings_unwritable(tmp.path(), || {
-            assert!(d.save().is_err());
+            assert!(d.save(&HashMap::new()).is_err());
         });
         d.undo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!tmp.path().join("layers/New.toml").exists());
         let text = std::fs::read_to_string(tmp.path().join("layers/Main.toml")).unwrap();
         assert!(text.starts_with("# calque principal"), "{text}");
@@ -1132,9 +1244,9 @@ mod tests {
         d.rename_layer("Tmp", "Dev", &none).unwrap();
         d.edit("", |p| p.settings.stack = vec!["Dev".into()]);
         with_settings_unwritable(tmp.path(), || {
-            assert!(d.save().is_err());
+            assert!(d.save(&HashMap::new()).is_err());
         });
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         let read = |n: &str| std::fs::read_to_string(tmp.path().join(n)).unwrap();
         assert!(read("layers/Dev.toml").starts_with("# calque principal"));
         assert!(read("layers/Main.toml").starts_with("# dev"));
@@ -1150,12 +1262,12 @@ mod tests {
         with_settings_unwritable(tmp.path(), || {
             // Nothing else to write: make the settings change too.
             d.edit("", |p| p.settings.stack = vec![]);
-            assert!(d.save().is_err());
+            assert!(d.save(&HashMap::new()).is_err());
         });
         assert!(!tmp.path().join("layers/Dev.toml").exists());
         d.undo();
         d.undo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(tmp.path().join("layers/Dev.toml").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
     }
@@ -1193,13 +1305,13 @@ mod tests {
         let mut d = Document::load(tmp.path()).unwrap();
         assert!(d.profile.layers["Gen"].generated);
         // Saving never writes a generated layer.
-        assert_eq!(d.save().unwrap(), "profil à jour");
+        assert_eq!(d.save(&HashMap::new()).unwrap(), "profil à jour");
         d.edit("", |p| {
             let l = p.layers.get_mut("Gen").unwrap();
             l.generated = false;
             l.buttons.insert(Pos::new(0, 0), Button::default());
         });
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(tmp.path().join("layers/Gen.toml").exists());
         assert!(!tmp.path().join("layers/Gen.luau").exists());
         assert!(tmp.path().join("layers/Gen.luau.bak").exists());
@@ -1215,12 +1327,12 @@ mod tests {
         .unwrap();
         d.reload(Profile::load(tmp.path()).unwrap());
         d.undo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(tmp.path().join("layers/Gen.luau").exists());
         assert!(!tmp.path().join("layers/Gen.toml").exists());
         assert!(Profile::load(tmp.path()).unwrap().layers["Gen"].generated);
         d.redo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         let text = std::fs::read_to_string(tmp.path().join("layers/Gen.toml")).unwrap();
         assert!(text.starts_with("# écrit à la main"), "{text}");
         assert!(!tmp.path().join("layers/Gen.luau").exists());
@@ -1258,7 +1370,7 @@ mod tests {
         convert(&mut d);
         d.rename_layer("Main", "Layout", &LayerParams::new())
             .unwrap();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         check(tmp.path(), &d);
         let text = std::fs::read_to_string(tmp.path().join("layers/Layout.toml")).unwrap();
         assert!(text.starts_with("# calque principal"), "{text}");
@@ -1267,7 +1379,7 @@ mod tests {
         let (tmp, mut d) = loaded();
         convert(&mut d);
         d.edit("", |p| p.add_layer("Layout").unwrap());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         check(tmp.path(), &d);
 
         // The same, with a failure after the script was set aside: saving
@@ -1277,10 +1389,10 @@ mod tests {
         d.rename_layer("Main", "Layout", &LayerParams::new())
             .unwrap();
         with_settings_unwritable(tmp.path(), || {
-            assert!(d.save().is_err());
+            assert!(d.save(&HashMap::new()).is_err());
         });
         assert!(Profile::load(tmp.path()).is_ok());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         check(tmp.path(), &d);
     }
 
@@ -1314,7 +1426,7 @@ mod tests {
             p.add_layer("Layout").unwrap();
             p.layers.get_mut("Layout").unwrap().generated = true;
         });
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert_eq!(read(tmp.path(), "layers/Layout.luau"), old);
         assert_eq!(read(tmp.path(), "layers/Layout.luau.bak"), old);
         let back = Profile::load(tmp.path()).unwrap();
@@ -1326,7 +1438,7 @@ mod tests {
         // The new layer leaves in turn: its generator goes aside too, without
         // replacing the first backup.
         d.undo();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!tmp.path().join("layers/Layout.luau").exists());
         assert_eq!(read(tmp.path(), "layers/Layout.luau.bak"), old);
         assert_eq!(read(tmp.path(), "layers/Layout.luau.bak.1"), old);
@@ -1351,7 +1463,7 @@ mod tests {
         convert_and_delete(&mut d);
         d.rename_layer("Main", "Layout", &LayerParams::new())
             .unwrap();
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!tmp.path().join("layers/Layout.luau").exists());
         assert!(tmp.path().join("layers/Layout.luau.bak").exists());
         assert!(read(tmp.path(), "layers/Layout.toml").starts_with("# calque principal"));
@@ -1361,14 +1473,14 @@ mod tests {
         let (tmp, mut d) = generated_layout("return {}\n");
         convert_and_delete(&mut d);
         d.edit("", |p| p.add_layer("Layout").unwrap());
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!tmp.path().join("layers/Layout.luau").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
 
         // Nothing under the name: the layer does not come back.
         let (tmp, mut d) = generated_layout("return {}\n");
         convert_and_delete(&mut d);
-        d.save().unwrap();
+        d.save(&HashMap::new()).unwrap();
         assert!(!tmp.path().join("layers/Layout.luau").exists());
         assert!(tmp.path().join("layers/Layout.luau.bak").exists());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
@@ -1384,7 +1496,7 @@ mod tests {
                 p.layers.get_mut("Layout").unwrap().generated = false
             });
             d.rename_layer("Layout", to, &LayerParams::new()).unwrap();
-            d.save().unwrap()
+            d.save(&HashMap::new()).unwrap()
         };
         let msg = convert(&mut d, "Archive");
         assert!(msg.contains("Layout.luau.bak"), "{msg}");
@@ -1409,6 +1521,243 @@ mod tests {
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
     }
 
+    /// Converts the generated layer `name` to a written one, as the editor
+    /// does.
+    fn convert(d: &mut Document, name: &str) {
+        d.edit("", |p| p.layers.get_mut(name).unwrap().generated = false);
+    }
+
+    /// Adds the generated layer `name` and opens its script, as the editor
+    /// does, with `text` typed in it.
+    fn new_generated(d: &mut Document, s: &mut Scripts, name: &str, text: &str) {
+        d.edit("", |p| {
+            p.add_layer(name).unwrap();
+            p.layers.get_mut(name).unwrap().generated = true;
+        });
+        let script = crate::code::layer_script(name);
+        s.open(&d.profile, &script).unwrap();
+        s.set_text(&script, text);
+    }
+
+    /// A generator edited in the code panel, then converted (or deleted), is
+    /// kept aside with the text typed, not the one on disk; so is one created
+    /// and converted before it was ever saved. Its text is dropped from the
+    /// editor only once its backup is written.
+    #[test]
+    fn converted_generator_keeps_its_unsaved_text() {
+        let typed = "-- modifié\nreturn {}\n";
+        for delete in [false, true] {
+            let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
+            let mut s = Scripts::default();
+            s.open(&d.profile, "layers/Layout").unwrap();
+            s.set_text("layers/Layout", typed);
+            convert(&mut d, "Layout");
+            if delete {
+                d.edit("", |p| {
+                    p.remove_layer("Layout");
+                });
+            }
+            let msg = save_all(&mut d, &mut s).unwrap();
+            assert!(
+                msg.contains("Layout.luau gardé en Layout.luau.bak"),
+                "{msg}"
+            );
+            assert_eq!(read(tmp.path(), "layers/Layout.luau.bak"), typed);
+            assert!(!tmp.path().join("layers/Layout.luau").exists());
+            assert_eq!(tmp.path().join("layers/Layout.toml").exists(), !delete);
+            assert!(!s.is_dirty() && !d.is_dirty());
+            assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+        }
+
+        // Created, typed in and converted before the first save.
+        let (tmp, mut d) = doc();
+        let mut s = Scripts::default();
+        new_generated(&mut d, &mut s, "Neuf", typed);
+        convert(&mut d, "Neuf");
+        save_all(&mut d, &mut s).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Neuf.luau.bak"), typed);
+        assert!(!tmp.path().join("layers/Neuf.luau").exists());
+        assert!(tmp.path().join("layers/Neuf.toml").exists());
+        assert!(!s.is_dirty() && !d.is_dirty());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+
+        // A save that fails after the backup keeps the text in the editor;
+        // saving again finishes without a second backup.
+        let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
+        let mut s = Scripts::default();
+        s.open(&d.profile, "layers/Layout").unwrap();
+        s.set_text("layers/Layout", typed);
+        convert(&mut d, "Layout");
+        d.edit("", |p| p.settings.stack = vec![]);
+        with_settings_unwritable(tmp.path(), || {
+            assert!(save_all(&mut d, &mut s).is_err());
+        });
+        assert_eq!(read(tmp.path(), "layers/Layout.luau.bak"), typed);
+        assert!(s.is_dirty());
+        save_all(&mut d, &mut s).unwrap();
+        assert!(!tmp.path().join("layers/Layout.luau.bak.1").exists());
+        assert!(!s.is_dirty() && !d.is_dirty());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// A written layer deleted, and a generated one created under its name
+    /// before saving: the written file goes, the generator takes its place.
+    #[test]
+    fn generated_layer_takes_the_name_of_a_deleted_written_one() {
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Layout.toml"), "# écrit\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        let mut s = Scripts::default();
+        d.edit("", |p| {
+            p.remove_layer("Layout");
+        });
+        new_generated(&mut d, &mut s, "Layout", "return {}\n");
+        save_all(&mut d, &mut s).unwrap();
+        assert!(!tmp.path().join("layers/Layout.toml").exists());
+        assert_eq!(read(tmp.path(), "layers/Layout.luau"), "return {}\n");
+        let back = Profile::load(tmp.path()).unwrap();
+        assert!(back.layers["Layout"].generated);
+        assert_eq!(back, d.profile);
+        assert!(!d.is_dirty() && !s.is_dirty());
+    }
+
+    /// A generated layer that comes back after its generator was kept aside
+    /// (its creation or its conversion undone, then redone) gets its script
+    /// written again: nothing is lost on reload.
+    #[test]
+    fn generator_comes_back_with_its_layer() {
+        let typed = "-- mon calque\nreturn {}\n";
+        // Saved, creation undone and saved, redone and saved; and the same
+        // without the first save.
+        for saved_first in [true, false] {
+            let (tmp, mut d) = doc();
+            let mut s = Scripts::default();
+            new_generated(&mut d, &mut s, "Neuf", typed);
+            if saved_first {
+                save_all(&mut d, &mut s).unwrap();
+                assert_eq!(read(tmp.path(), "layers/Neuf.luau"), typed);
+            }
+            d.undo();
+            save_all(&mut d, &mut s).unwrap();
+            assert!(!tmp.path().join("layers/Neuf.luau").exists());
+            assert_eq!(read(tmp.path(), "layers/Neuf.luau.bak"), typed);
+            assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+            d.redo();
+            assert!(d.is_dirty());
+            let msg = save_all(&mut d, &mut s).unwrap();
+            assert!(msg.contains("Neuf.luau rétabli"), "{msg}");
+            assert_eq!(read(tmp.path(), "layers/Neuf.luau"), typed);
+            let back = Profile::load(tmp.path()).unwrap();
+            assert!(back.layers["Neuf"].generated);
+            assert_eq!(back, d.profile);
+            assert!(!d.is_dirty() && !s.is_dirty());
+        }
+
+        // A conversion saved, then undone: the written file goes, the
+        // generator comes back; redone, it goes aside again.
+        let src = "-- disque\nreturn {}\n";
+        let (tmp, mut d) = generated_layout(src);
+        let mut s = Scripts::default();
+        convert(&mut d, "Layout");
+        save_all(&mut d, &mut s).unwrap();
+        d.undo();
+        save_all(&mut d, &mut s).unwrap();
+        assert!(!tmp.path().join("layers/Layout.toml").exists());
+        assert_eq!(read(tmp.path(), "layers/Layout.luau"), src);
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+        d.redo();
+        save_all(&mut d, &mut s).unwrap();
+        assert!(tmp.path().join("layers/Layout.toml").exists());
+        assert!(!tmp.path().join("layers/Layout.luau").exists());
+        assert_eq!(read(tmp.path(), "layers/Layout.luau.bak.1"), src);
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// A generated layer whose script is gone, with nothing kept aside for
+    /// it, is not saved as if all were well: the save fails before writing.
+    #[test]
+    fn generated_layer_without_script_is_reported() {
+        let (tmp, mut d) = generated_layout("return {}\n");
+        std::fs::remove_file(tmp.path().join("layers/Layout.luau")).unwrap();
+        d.edit("", |p| p.settings.stack = vec![]);
+        let e = d.save(&HashMap::new()).unwrap_err();
+        assert!(e.to_string().contains("introuvable"), "{e}");
+        assert!(read(tmp.path(), "deck.toml").contains("Main"));
+    }
+
+    /// A generator that is a symbolic link, even to a file of the profile, is
+    /// never kept aside: the save is refused before anything changes, the
+    /// link and its target are left as they are.
+    #[test]
+    fn linked_generator_is_not_kept_aside() {
+        use std::os::unix::fs::symlink;
+        let (tmp, _) = doc();
+        let layers = tmp.path().join("layers");
+        std::fs::create_dir_all(layers.join("communs")).unwrap();
+        std::fs::write(layers.join("communs/Layout.luau"), "return {}\n").unwrap();
+        symlink("communs/Layout.luau", layers.join("Layout.luau")).unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        assert!(d.profile.layers["Layout"].generated);
+        let mut s = Scripts::default();
+        assert!(s.open(&d.profile, "layers/Layout").is_err());
+        convert(&mut d, "Layout");
+        let e = save_all(&mut d, &mut s).unwrap_err();
+        assert!(e.to_string().contains("lien symbolique refusé"), "{e}");
+        let meta = std::fs::symlink_metadata(layers.join("Layout.luau")).unwrap();
+        assert!(meta.file_type().is_symlink());
+        assert_eq!(read(&layers, "communs/Layout.luau"), "return {}\n");
+        assert!(!layers.join("Layout.luau.bak").exists());
+        assert!(!layers.join("Layout.toml").exists());
+    }
+
+    /// Keeping a generator aside never reads, creates or removes anything
+    /// through a link out of the profile: neither when `layers` itself is
+    /// one, nor when the generator taken over by another generated layer is.
+    #[test]
+    fn keeping_aside_stays_in_the_profile() {
+        use std::os::unix::fs::symlink;
+        let listing = |dir: &Path| {
+            let mut v: Vec<_> = std::fs::read_dir(dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            v.sort();
+            v
+        };
+        // `layers` is a link out.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("Layout.luau"), "return {}\n").unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        symlink(outside.path(), tmp.path().join("layers")).unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        assert!(d.profile.layers["Layout"].generated);
+        let before = listing(outside.path());
+        convert(&mut d, "Layout");
+        let e = d.save(&HashMap::new()).unwrap_err();
+        assert!(e.to_string().contains("lien symbolique refusé"), "{e}");
+        assert_eq!(listing(outside.path()), before);
+
+        // The generator is a link out, and a new generated layer took its
+        // name.
+        let secret = outside.path().join("secret.luau");
+        std::fs::write(&secret, "-- hors profil\n").unwrap();
+        let (tmp, _) = doc();
+        symlink(&secret, tmp.path().join("layers/Layout.luau")).unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        convert(&mut d, "Layout");
+        d.rename_layer("Layout", "Archive", &LayerParams::new())
+            .unwrap();
+        d.edit("", |p| {
+            p.add_layer("Layout").unwrap();
+            p.layers.get_mut("Layout").unwrap().generated = true;
+        });
+        let before = listing(&tmp.path().join("layers"));
+        let e = d.save(&HashMap::new()).unwrap_err();
+        assert!(e.to_string().contains("lien symbolique refusé"), "{e}");
+        assert_eq!(listing(&tmp.path().join("layers")), before);
+        assert_eq!(read(outside.path(), "secret.luau"), "-- hors profil\n");
+    }
+
     /// A rename alone is reported, not « profil à jour ».
     #[test]
     fn save_summary_counts_renamed_layers() {
@@ -1418,7 +1767,7 @@ mod tests {
         let mut d = Document::load(tmp.path()).unwrap();
         d.rename_layer("Dev", "Outils", &LayerParams::new())
             .unwrap();
-        assert_eq!(d.save().unwrap(), "1 calque(s) renommé(s)");
+        assert_eq!(d.save(&HashMap::new()).unwrap(), "1 calque(s) renommé(s)");
         assert!(tmp.path().join("layers/Outils.toml").exists());
 
         // In the stack and edited: `deck.toml` and the layer are written too.
@@ -1433,7 +1782,7 @@ mod tests {
                 .insert(Pos::new(0, 1), Button::default());
         });
         assert_eq!(
-            d.save().unwrap(),
+            d.save(&HashMap::new()).unwrap(),
             "2 fichier(s) enregistré(s), 1 calque(s) renommé(s)"
         );
     }
