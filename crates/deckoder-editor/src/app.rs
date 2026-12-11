@@ -601,6 +601,9 @@ impl EditorApp {
         // The directory of an open profile gone: nothing to merge, the
         // document and its history stay until the user chooses.
         if !self.dir.exists() && !self.doc.is_new() {
+            // Watching where the directory went: watched again once it is
+            // made anew (after_write).
+            self._watcher = None;
             self.show_conflicts(diff);
             self.error(format!("{} n'existe plus", self.dir.display()));
             return false;
@@ -665,6 +668,12 @@ impl EditorApp {
         self.scripts.refresh_from_disk(&self.doc.profile);
         self.engine.reload(self.doc.profile.clone());
         self.known = now;
+        // Files the user kept their version of and that are not written
+        // yet stay in the banner, which blocks writing until they are.
+        if !self.kept_mine.is_empty() {
+            self.show_conflicts(self.kept_mine.iter().cloned().collect());
+            return false;
+        }
         self.clear_conflicts();
         true
     }
@@ -771,8 +780,13 @@ impl EditorApp {
                 }
             }
             Err(e) => {
+                let why = e.to_string();
                 self.save_failed(e);
-                failed.extend(by_save.iter().map(|p| (p.clone(), "non enregistré".into())));
+                if by_save.is_empty() {
+                    failed.push((PathBuf::from(deckoder_model::LAYERS_DIR), why));
+                } else {
+                    failed.extend(by_save.iter().map(|p| (p.clone(), why.clone())));
+                }
             }
         }
         // Whatever else changed on disk, as usual; open scripts and the
@@ -827,7 +841,13 @@ impl EditorApp {
         }
         match open_document(&self.dir) {
             Ok(d) => {
-                self.doc.reload(d.profile, self.known.generators());
+                // A stand-in for a profile that did not read is no state to
+                // come back to: replaced, history and all.
+                if self.blocked.is_some() {
+                    self.doc = d;
+                } else {
+                    self.doc.reload(d.profile, self.known.generators());
+                }
                 self.scripts.discard_changes(&self.doc.profile);
                 self.after_reload();
                 self.engine.reload(self.doc.profile.clone());
@@ -2918,6 +2938,14 @@ mod tests {
         assert!(app.flush());
         let disk = Profile::load(a.path()).unwrap();
         assert_eq!(disk.layers["Main"].buttons.len(), 1);
+
+        // Through « Relire le disque » too: nothing of the stand-in to undo.
+        std::fs::write(&bad, "pas du toml [").unwrap();
+        let mut app = editor(a.path(), &sockets);
+        std::fs::write(&bad, "").unwrap();
+        app.reload_from_disk();
+        assert!(app.blocked.is_none() && !app.doc.can_undo());
+        assert_eq!(app.doc.profile, Profile::load(a.path()).unwrap());
     }
 
     /// « Garder les miennes » writes the editor's version onto the text it
@@ -2951,6 +2979,26 @@ mod tests {
         assert!(!text.contains("1,2"), "{text}");
         assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
         assert!(!app.save_failed);
+
+        // A failed attempt keeps the base: the retry still keeps comments.
+        let theirs = "# autre\n[buttons.\"1,1\"]\nscript = \"compteur\"\n";
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = None;
+        });
+        std::fs::write(&main, theirs).unwrap();
+        assert!(!app.check_disk());
+        let layers = a.path().join("layers");
+        let mode = |m| <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(m);
+        std::fs::set_permissions(&layers, mode(0o555)).unwrap();
+        assert!(!app.keep_mine());
+        std::fs::set_permissions(&layers, mode(0o755)).unwrap();
+        assert!(app.disk_changed);
+        assert!(app.keep_mine());
+        let text = std::fs::read_to_string(&main).unwrap();
+        assert!(
+            text.contains("# à garder") && !text.contains("# autre"),
+            "{text}"
+        );
     }
 
     /// The watcher finds the directory of an open profile gone: nothing is

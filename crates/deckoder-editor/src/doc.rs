@@ -80,7 +80,8 @@ pub struct Document {
     /// With the text to write them onto (the version last read), if any.
     forced: HashMap<String, Option<String>>,
     force_settings: Option<Option<String>>,
-    /// A save wrote generators back: the preview must read them again.
+    /// A save wrote generators back, or made backups: the preview must read
+    /// the profile again.
     restored: bool,
     /// Files of the profile that saves wrote, moved or removed since last
     /// asked: the editor's own changes, not changes from elsewhere.
@@ -234,12 +235,14 @@ impl Document {
         layers: impl IntoIterator<Item = (String, Option<String>)>,
         settings: Option<Option<String>>,
     ) {
-        self.forced.extend(
-            layers
-                .into_iter()
-                .filter(|(n, _)| self.profile.layers.get(n).is_some_and(|l| !l.generated)),
-        );
-        if settings.is_some() {
+        // A base chosen before stays until written: a failed attempt may
+        // have left the other version on disk since.
+        for (name, base) in layers {
+            if self.profile.layers.get(&name).is_some_and(|l| !l.generated) {
+                self.forced.entry(name).or_insert(base);
+            }
+        }
+        if self.force_settings.is_none() {
             self.force_settings = settings;
         }
         self.changed();
@@ -381,8 +384,9 @@ impl Document {
         std::mem::take(&mut self.touched)
     }
 
-    /// Whether the last saves wrote generators back (undo of a conversion);
-    /// cleared by the call.
+    /// Whether the last saves wrote generators back (undo of a conversion) or
+    /// made backups: files the preview's scripts may read or list. Cleared
+    /// by the call.
     pub fn take_restored(&mut self) -> bool {
         std::mem::take(&mut self.restored)
     }
@@ -873,6 +877,8 @@ impl Document {
         self.on_disk = true;
         self.forced.clear();
         self.force_settings = None;
+        // Backups made: a generator listing the profile sees them.
+        self.restored |= !aside.is_empty();
         self.prune_archives();
         Ok(summary(written, renamed, removed, &aside, &restored))
     }
