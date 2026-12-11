@@ -414,9 +414,28 @@ impl Engine {
     /// hand.
     fn follow_focus_changes(&mut self, before: &BTreeSet<String>) {
         let after = self.focus_matching();
+        let mut left = Vec::new();
         for name in before.difference(&after) {
             if self.focus_shown.remove(name) {
                 self.stack.apply(&self.profile, LayerOp::Hide, name);
+                left.push(name.clone());
+            }
+        }
+        // A layer the focus had shown may have hidden another member of its
+        // exclusive group that still matches the window: with the place free
+        // again (no member shown), that one comes back. A member chosen by
+        // hand still holds the place, so the user's choice is kept.
+        for name in after.intersection(before) {
+            if self.stack.is_visible(name) {
+                continue;
+            }
+            let freed = self.profile.groups_of(name).any(|members| {
+                members.iter().any(|m| left.contains(m))
+                    && !members.iter().any(|m| self.stack.is_visible(m))
+            });
+            if freed {
+                self.stack.apply(&self.profile, LayerOp::Show, name);
+                self.focus_shown.insert(name.clone());
             }
         }
         for name in after.difference(before) {
@@ -1634,6 +1653,59 @@ mod tests {
         assert!(!e.stack().is_visible("Huit"), "hidden on a 5-column deck");
         assert!(e.stack().is_visible("Cinq"), "shown on a 5-column deck");
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["cinq"]);
+    }
+
+    /// Two members of an exclusive group match the window, one only on an XL
+    /// deck: shown there, it hides the other. On a 5-column deck it leaves,
+    /// and the other member, which still matches, takes the place back.
+    #[test]
+    fn a_focus_layer_that_leaves_gives_back_its_place() {
+        let mut p = profile();
+        p.layers.insert(
+            "Dev".into(),
+            Layer {
+                name: "Dev".into(),
+                focus: vec!["kate".into()],
+                ..Default::default()
+            },
+        );
+        p.layers.insert(
+            "DevXL".into(),
+            Layer {
+                name: "DevXL".into(),
+                generated: true,
+                ..Default::default()
+            },
+        );
+        p.settings
+            .groups
+            .insert("dev".into(), vec!["Dev".into(), "DevXL".into()]);
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec)));
+        e.set_script_sources(HashMap::from([(
+            "layers/DevXL".to_string(),
+            r#"return { focus = layer.cols == 8 and { "kate" } or {}, buttons = {} }"#.to_string(),
+        )]));
+        e.set_active_window(Some(WindowInfo {
+            class: "kate".into(),
+            ..Default::default()
+        }));
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert_eq!(
+            (e.stack().is_visible("Dev"), e.stack().is_visible("DevXL")),
+            (false, true),
+            "on XL the generated member holds the group"
+        );
+        e.set_grid(Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        });
+        assert!(!e.stack().is_visible("DevXL"));
+        assert!(e.stack().is_visible("Dev"), "Dev takes its place back");
+        // The window leaving still hides it, as a layer shown by the focus.
+        e.set_active_window(None);
+        assert!(!e.stack().is_visible("Dev"));
     }
 
     /// The example profile with Kate in front shows Dev; Music chosen by hand
