@@ -38,6 +38,20 @@ pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
 /// through links. What does not exist yet is accepted: the editor creates it
 /// there, as a plain directory or file.
 pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
+    let shown = confined_dir(root, path)?;
+    let link = |p: &Path| format!("lien symbolique refusé : {}", p.display());
+    match kind_of(path)? {
+        None => Ok(()),
+        Some(t) if t.is_symlink() => Err(link(&shown)),
+        Some(t) if !t.is_file() => Err(format!("{} n'est pas un fichier", shown.display())),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Like [`confined`], for the directory of `path` only: `path` itself may be
+/// a link, to be removed or made, never followed. Returns `path` as shown,
+/// relative to the profile.
+pub(crate) fn confined_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
         return Err(format!("{} : chemin invalide", path.display()));
     };
@@ -47,7 +61,7 @@ pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
     let shown = Path::new(kind).join(file);
     let link = |p: &Path| format!("lien symbolique refusé : {}", p.display());
     match kind_of(dir)? {
-        None => return Ok(()),
+        None => return Ok(shown),
         Some(t) if t.is_symlink() => return Err(link(Path::new(kind))),
         Some(t) if !t.is_dir() => {
             return Err(format!(
@@ -64,12 +78,7 @@ pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
     if canonical(dir)? != canonical(root)?.join(kind) {
         return Err(format!("{} : hors du profil", Path::new(kind).display()));
     }
-    match kind_of(path)? {
-        None => Ok(()),
-        Some(t) if t.is_symlink() => Err(link(&shown)),
-        Some(t) if !t.is_file() => Err(format!("{} n'est pas un fichier", shown.display())),
-        Some(_) => Ok(()),
-    }
+    Ok(shown)
 }
 
 /// What `p` itself is, links not followed; `None` if nothing is there.
@@ -98,6 +107,8 @@ pub struct Scripts {
     pub open: Option<String>,
     /// Button types by script, with the source they were read from.
     types: HashMap<String, (String, Option<ButtonType>)>,
+    /// Files written since last asked (see [`Scripts::take_written`]).
+    written: Vec<std::path::PathBuf>,
 }
 
 struct Buffer {
@@ -160,7 +171,101 @@ impl Scripts {
         if self.buffers.contains_key(name) || script_file(profile, name)?.exists() {
             return Err(format!("le script « {name} » existe déjà"));
         }
-        self.open(profile, name)
+        self.open(profile, name)?;
+        let made = self.write_new_file(profile, name);
+        if made.is_err() {
+            // Nothing is left of the attempt: it can be made again.
+            self.buffers.remove(name);
+            if self.open.as_deref() == Some(name) {
+                self.open = None;
+            }
+        }
+        made
+    }
+
+    /// Writes the text of the buffer `name` now, whatever else is unsaved.
+    pub fn save_one(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
+        let path = script_file(profile, name)?;
+        let b = self
+            .buffers
+            .get_mut(name)
+            .ok_or_else(|| format!("{} n'est pas ouvert", script_display(name)))?;
+        if let Some(e) = &b.error {
+            return Err(e.clone());
+        }
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
+            deckoder_model::write_atomic(&path, b.text.as_bytes())
+        };
+        let done = write().map_err(|e| format!("{} : {e}", script_display(name)));
+        if done.is_ok() {
+            b.saved = Some(b.text.clone());
+        }
+        self.written.push(path);
+        done
+    }
+
+    /// Writes the text of `name`, a script opened but not on disk yet, so that
+    /// what refers to it (a key, the start-up stack) finds a valid file at
+    /// once. Never over an existing file.
+    pub fn write_new_file(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
+        use std::io::Write;
+        let path = script_file(profile, name)?;
+        let b = self
+            .buffers
+            .get_mut(name)
+            .ok_or_else(|| format!("{} n'est pas ouvert", script_display(name)))?;
+        if let Some(e) = &b.error {
+            return Err(e.clone());
+        }
+        // On disk already, as the buffer read it.
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return Ok(());
+        }
+        // The last saved text, or the template: a draft kept from before is
+        // published by Ctrl+S only.
+        let text = b.saved.clone().unwrap_or_else(|| {
+            if name.starts_with(&format!("{LAYERS_DIR}/")) {
+                LAYER_TEMPLATE.to_owned()
+            } else {
+                template(name)
+            }
+        });
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            // A file only partly written is not left behind.
+            f.write_all(text.as_bytes())
+                .and_then(|()| f.sync_all())
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })
+        };
+        let done = write().map_err(|e| format!("{} : {e}", script_display(name)));
+        self.written.push(path.clone());
+        done?;
+        if let Some(b) = self.buffers.get_mut(name) {
+            b.saved = Some(text);
+        }
+        Ok(())
+    }
+
+    /// The files written since the last call, even by a save that failed
+    /// half-way.
+    pub fn take_written(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.written)
+    }
+
+    /// Names of the scripts with unsaved text.
+    pub fn dirty_names(&self) -> Vec<String> {
+        self.buffers
+            .iter()
+            .filter(|(_, b)| b.is_dirty())
+            .map(|(n, _)| n.clone())
+            .collect()
     }
 
     /// Unsaved texts of the layer generators, by layer name: what saving
@@ -216,12 +321,9 @@ impl Scripts {
         t
     }
 
-    /// Writes the changed scripts; returns how many. The generator of a layer
-    /// that is not generated in `profile` (converted to a written layer,
-    /// deleted, or whose creation was undone) is dropped, not written: its file
-    /// would sit next to the layer's own, or bring a deleted layer back. Its
-    /// unsaved text was kept aside by [`crate::doc::Document::save`] first.
-    pub fn save(&mut self, profile: &Profile) -> std::io::Result<usize> {
+    /// Drops the buffers of generators whose layer is no longer generated,
+    /// once the profile is saved: their text was kept aside by that save.
+    pub fn forget_left_generators(&mut self, profile: &Profile) {
         self.buffers.retain(
             |name, _| match name.strip_prefix(&format!("{LAYERS_DIR}/")) {
                 Some(layer) => profile.layers.get(layer).is_some_and(|l| l.generated),
@@ -235,6 +337,15 @@ impl Scripts {
         {
             self.open = None;
         }
+    }
+
+    /// Writes the changed scripts; returns how many. The generator of a layer
+    /// that is not generated in `profile` (converted to a written layer,
+    /// deleted, or whose creation was undone) is dropped, not written: its file
+    /// would sit next to the layer's own, or bring a deleted layer back. Its
+    /// unsaved text was kept aside by [`crate::doc::Document::save`] first.
+    pub fn save(&mut self, profile: &Profile) -> std::io::Result<usize> {
+        self.forget_left_generators(profile);
         let mut n = 0;
         for (name, b) in &mut self.buffers {
             if !b.is_dirty() {
@@ -243,6 +354,7 @@ impl Scripts {
             let path = script_file(profile, name)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
             std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
+            self.written.push(path.clone());
             deckoder_model::write_atomic(&path, b.text.as_bytes())?;
             b.saved = Some(b.text.clone());
             n += 1;
@@ -280,14 +392,34 @@ impl Scripts {
 
     /// Follows files changed on disk, for the scripts without unsaved text.
     pub fn refresh_from_disk(&mut self, profile: &Profile) {
-        for (name, b) in &mut self.buffers {
-            if !b.is_dirty()
-                && let Ok(Ok(text)) = script_file(profile, name).map(std::fs::read_to_string)
-            {
-                b.saved = Some(text.clone());
-                b.text = text;
-                b.error = None;
+        // A script without unsaved text that is gone is closed: its old
+        // text would come back with the next Ctrl+S. One that no longer
+        // reads shows why, and is never written.
+        self.buffers.retain(|name, b| {
+            if b.is_dirty() {
+                return true;
             }
+            match script_file(profile, name).map(std::fs::read_to_string) {
+                Ok(Ok(text)) => {
+                    b.saved = Some(text.clone());
+                    b.text = text;
+                    b.error = None;
+                    true
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(Err(e)) => {
+                    b.error = Some(format!("{} : {e}", script_display(name)));
+                    true
+                }
+                Err(_) => true,
+            }
+        });
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|n| !self.buffers.contains_key(n))
+        {
+            self.open = None;
         }
     }
 }
@@ -338,8 +470,15 @@ return {
 
 /// Text of a new script.
 pub fn template(name: &str) -> String {
+    // The name, in a comment and in a Luau string.
+    let comment = name.replace(['\n', '\r'], " ");
+    let quoted = name
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
     format!(
-        r#"-- {name} : décrivez ici ce que fait la touche.
+        r#"-- {comment} : décrivez ici ce que fait la touche.
 -- Ctrl+S enregistre ; deckoderd recharge le script aussitôt.
 
 return {{
@@ -356,7 +495,7 @@ return {{
 
     -- Dessine la touche : après init, chaque appui et toutes les `every` secondes.
     tick = function(key, dt)
-        key.text = "{name}\n" .. key.state.n
+        key.text = "{quoted}\n" .. key.state.n
         key.text_position = "center"
     end,
 }}
@@ -1305,6 +1444,8 @@ mod tests {
         let profile = empty_profile(&later);
         let mut s = Scripts::default();
         s.create(&profile, "y").unwrap();
+        s.set_text("y", "-- changé\n");
+        std::fs::remove_dir_all(later.join("scripts")).unwrap();
         symlink(&outside, later.join("scripts")).unwrap();
         assert!(s.save(&profile).is_err());
         assert!(!outside.join("y.luau").exists());
@@ -1510,7 +1651,14 @@ mod tests {
             layers: Default::default(),
         };
         let mut s = Scripts::default();
+        // Created on disk at once, so that a key may refer to it.
         s.create(&profile, "neuf").unwrap();
+        assert!(!s.is_dirty());
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("scripts/neuf.luau")).unwrap(),
+            template("neuf")
+        );
+        s.set_text("neuf", "-- à moi\n");
         assert!(s.is_dirty());
         assert_eq!(s.sources().len(), 1);
         assert_eq!(s.save(&profile).unwrap(), 1);
@@ -1520,5 +1668,36 @@ mod tests {
         assert_eq!(profile.script_names(), ["neuf"]);
         assert!(s.create(&profile, "neuf").is_err());
         assert!(s.create(&profile, "../x").is_err());
+        // Names the profile takes are taken, quoted in the template.
+        for name in ["volume+", "l'heure", "dit \"oui\""] {
+            s.create(&profile, name).unwrap();
+            let text = std::fs::read_to_string(script_file(&profile, name).unwrap()).unwrap();
+            assert!(
+                deckoder_script::describe(name, &text).is_ok(),
+                "{name}: {text}"
+            );
+        }
+    }
+
+    /// A generator written at creation gets its last saved text or the
+    /// template, never a draft kept from before: that one waits for Ctrl+S.
+    #[test]
+    fn new_file_is_never_a_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            dir: tmp.path().into(),
+            settings: Default::default(),
+            layers: Default::default(),
+        };
+        let mut s = Scripts::default();
+        s.open(&profile, "layers/Gen").unwrap();
+        s.set_text("layers/Gen", "return {");
+        s.write_new_file(&profile, "layers/Gen").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("layers/Gen.luau")).unwrap(),
+            LAYER_TEMPLATE
+        );
+        assert!(s.is_dirty());
+        assert!(deckoder_script::describe("x", "return {").is_err());
     }
 }

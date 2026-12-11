@@ -53,7 +53,7 @@ programmes lancés par le deck reçoivent chacun leur scope systemd
 ## Éditeur
 
 `deckoder [-p <dossier>]` ouvre le profil (par défaut `~/.config/deckoder`). Un
-dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
+dossier qui n'existe pas donne un profil neuf, créé à la première modification.
 
 - **Calques** (à gauche) : la pile, du haut vers le bas. La case rend un calque
   visible dans l'aperçu ; un clic sur le nom le choisit pour l'édition. En
@@ -73,11 +73,30 @@ dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
   par lui et agit vraiment ; sinon l'éditeur simule (les calques changent, rien
   n'est lancé).
 
-Ctrl+S enregistre, Ctrl+Z / Ctrl+Maj+Z annulent et rétablissent. Seuls les
-fichiers modifiés sont réécrits, et leurs commentaires sont conservés. Le démon
-recharge le profil dès l'enregistrement. Si un fichier change sur le disque
-pendant l'édition, l'éditeur le relit, ou demande quoi faire s'il y a des
-modifications non enregistrées.
+Le profil s'enregistre tout seul une demi-seconde après chaque modification
+(une saisie au clavier ne s'écrit qu'une fois), et le démon le recharge
+aussitôt : le deck suit l'édition en direct. Ctrl+Z / Ctrl+Maj+Z annulent et
+rétablissent sur 200 niveaux, et chaque pas est lui aussi enregistré : revenir
+en arrière revient en arrière sur le disque. Le fichier d'un calque supprimé
+est gardé de côté (`layers/<Nom>.toml.bak`, ou `.bak.1`… si le nom est pris),
+et Ctrl+Z le remet en place avec ses commentaires ; un lien symbolique est
+retiré, jamais suivi, et remis tel quel.
+L'historique d'annulation vit le temps de la session de l'éditeur.
+
+Seuls les fichiers modifiés sont réécrits, avec leurs commentaires et leurs
+droits. Les scripts, eux, ne s'enregistrent qu'avec Ctrl+S (un script à
+moitié tapé ne part pas au démon) ; un nouveau script, ou le script d'un
+nouveau calque généré, est créé aussitôt à partir du modèle. Quitter, relire
+le disque ou ouvrir un autre profil avec un script non enregistré demande quoi
+faire. L'éditeur compare le disque à ce qu'il en connaît avant chaque écriture
+et à chaque changement signalé, fichier par fichier (scripts, icônes et droits
+compris) : un changement fait ailleurs est repris, avec les modifications en
+cours s'il touche d'autres fichiers ; s'il touche un fichier que l'éditeur
+doit écrire, ou si le profil ne se lit plus, l'enregistrement automatique
+s'arrête et un bandeau demande quelle version garder. « Garder les miennes »
+écrit aussitôt la version de l'éditeur de chacun de ces fichiers, sur le texte
+qu'il avait lu (commentaires gardés), scripts non enregistrés compris, et met de côté (`.bak`) ceux dont l'éditeur n'a pas de
+version ; un fichier qui n'a pas pu être écrit reste dans le bandeau.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
 l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
@@ -304,7 +323,8 @@ return { fill = { "2,1-2," .. layer.cols }, buttons = buttons }
 (chemins relatifs, sans `..`). Les boutons ont les mêmes champs que dans un
 fichier TOML, `script` et `params` compris. L'éditeur affiche un calque généré
 en lecture seule ; « Convertir en calque écrit » le fige en TOML (le script est
-gardé en `<Nom>.luau.bak` à l'enregistrement). Exemple : `Pavé`, un pavé
+gardé en `<Nom>.luau.bak`, tel qu'il est enregistré ; Ctrl+Z le remet, et le
+texte non enregistré du script reste dans l'éditeur jusqu'à Ctrl+S). Exemple : `Pavé`, un pavé
 numérique ouvert par la touche 1,1 de Main.
 
 ## Profil

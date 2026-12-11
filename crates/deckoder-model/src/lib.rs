@@ -23,6 +23,6 @@ pub use profile::{
     ClearTypeOptions, DECK_FILE, DeckSettings, FileError, KeyboardSettings, LAYERS_DIR, LoadError,
     MAX_CLEARTYPE_BLUR, Profile, RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,
 };
-pub use save::{layer_to_toml, settings_to_toml, write_atomic};
+pub use save::{layer_to_toml, new_file_permissions, settings_to_toml, write_atomic};
 pub use stack::{Cell, LayerStack};
 pub use system::{AudioDevice, ParseVolumeError, VolumeChange, WindowInfo};

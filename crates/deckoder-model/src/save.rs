@@ -175,7 +175,8 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Permissions a file created by `open(2)` would get: 0666 less the umask.
-fn new_file_permissions() -> std::fs::Permissions {
+/// The permissions of a new file: read and write, less the umask.
+pub fn new_file_permissions() -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
     // Read rather than set and restore with umask(2), which is process-wide.
     let umask = std::fs::read_to_string("/proc/self/status")
