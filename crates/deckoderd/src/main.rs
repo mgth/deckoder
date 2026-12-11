@@ -552,18 +552,21 @@ fn load_watched<W: Watcher>(
     Ok((profile, watcher?, fs_rx))
 }
 
-/// The daemon's engine, whose `Engine::new` runs the scripts' `init`, unless
+/// The daemon's engine, whose construction runs the scripts' `init`, unless
 /// a stop was asked meanwhile (SIGTERM during the KWin or session bus
-/// start-up): an `init` must not launch or type anything after it.
+/// start-up, or while a secret is read from the keyring): an `init` must not
+/// launch or type anything after it. The engine looks at `stopping` before
+/// each `init` and each action; `None` if the daemon is to stop.
 fn start_engine(
     profile: Profile,
     platform: Box<dyn Platform>,
-    stopping: &AtomicBool,
+    stopping: &Arc<AtomicBool>,
 ) -> Option<Engine> {
     if stopping.load(Ordering::SeqCst) {
         return None;
     }
-    Some(Engine::new(profile, Grid::XL, platform))
+    let engine = Engine::with_stop(profile, Grid::XL, platform, stopping.clone());
+    (!engine.stopping()).then_some(engine)
 }
 
 fn stack_notice(engine: &Engine) -> Notice {
@@ -824,7 +827,7 @@ icon = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1
             let engine = start_engine(
                 open(dir).unwrap(),
                 Box::new(rec.clone()),
-                &AtomicBool::new(stop),
+                &Arc::new(AtomicBool::new(stop)),
             );
             if let Some(e) = &engine {
                 assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
@@ -833,6 +836,88 @@ icon = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1
             (engine.is_some(), keys)
         };
         assert_eq!(started(false), (true, vec!["x".to_string()]));
+        assert_eq!(started(true), (false, Vec::new()));
+    }
+
+    /// A keyring that answers every secret, and asks the daemon to stop while
+    /// it looks one up if `stop_on_lookup`: SIGTERM during the blocking
+    /// lookup `Engine::new` makes for a key's `secret` parameter.
+    struct Keyring {
+        rec: Arc<RecordingPlatform>,
+        stop: Arc<AtomicBool>,
+        stop_on_lookup: bool,
+    }
+
+    impl Platform for Keyring {
+        fn launch(
+            &self,
+            req: &deckoder_platform::LaunchRequest,
+        ) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.launch(req)
+        }
+        fn open(&self, target: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.open(target)
+        }
+        fn keys(&self, spec: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.keys(spec)
+        }
+        fn type_text(&self, text: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.type_text(text)
+        }
+        fn set_volume(
+            &self,
+            device: deckoder_model::AudioDevice,
+            change: deckoder_model::VolumeChange,
+        ) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.set_volume(device, change)
+        }
+        fn volume(&self, _: deckoder_model::AudioDevice) -> Option<deckoder_platform::Volume> {
+            None
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            if self.stop_on_lookup {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            Ok(Some("jeton".into()))
+        }
+    }
+
+    /// A stop asked while the engine reads a key's secret from the keyring,
+    /// before that key's `init`: the `init` runs no more, nothing is typed.
+    #[test]
+    fn a_stop_during_a_secret_lookup_runs_no_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nscript = \"tape\"\nparams = { cle = \"pve\" }\n",
+        );
+        write(
+            dir,
+            "scripts/tape.luau",
+            r#"return {
+                button = { label = "T", params = { { name = "cle", kind = "secret" } } },
+                init = function(key) deck.keys(key.params.cle or "aucun") end,
+            }"#,
+        );
+        let started = |stop_on_lookup: bool| {
+            let rec = Arc::new(RecordingPlatform::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let keyring = Keyring {
+                rec: rec.clone(),
+                stop: stop.clone(),
+                stop_on_lookup,
+            };
+            let engine = start_engine(open(dir).unwrap(), Box::new(keyring), &stop);
+            if let Some(e) = &engine {
+                assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+            }
+            let keys = rec.keys.lock().unwrap().clone();
+            (engine.is_some(), keys)
+        };
+        assert_eq!(started(false), (true, vec!["jeton".to_string()]));
         assert_eq!(started(true), (false, Vec::new()));
     }
 

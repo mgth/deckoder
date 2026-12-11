@@ -13,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
@@ -118,6 +119,8 @@ pub struct Engine {
     pressed: HashMap<Pos, Held>,
     /// Icons of the sites that keys without an icon open.
     favicons: Rc<Favicons>,
+    /// Set when the program stops: nothing more is launched, opened or typed.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Engine {
@@ -148,6 +151,31 @@ impl Engine {
         network: Network,
         window: Option<WindowInfo>,
     ) -> Self {
+        Self::build(profile, grid, platform, network, window, None)
+    }
+
+    /// [`Engine::new`] for a program that may be told to stop while the
+    /// engine starts: once `stop` is set, no script runs any more and no
+    /// action reaches the platform. It is looked at before each script's
+    /// `init`, after the blocking work that comes before it (a secret read
+    /// from the keyring), and before each action.
+    pub fn with_stop(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        Self::build(profile, grid, platform, Network::Online, None, Some(stop))
+    }
+
+    fn build(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+        window: Option<WindowInfo>,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
         let platform: Arc<dyn Platform> = Arc::from(platform);
@@ -158,6 +186,9 @@ impl Engine {
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let p = platform.clone();
         scripts.set_secret_reader(Box::new(move |name| p.secret(name)));
+        if let Some(stop) = &stop {
+            scripts.set_stop(stop.clone());
+        }
         let mut engine = Self {
             given: profile.clone(),
             profile,
@@ -181,6 +212,7 @@ impl Engine {
             waiting: Vec::new(),
             pressed: HashMap::new(),
             favicons: Rc::default(),
+            stop,
         };
         // As in a reload: generation, focus rules, then the scripts.
         engine.generate_layers();
@@ -209,15 +241,15 @@ impl Engine {
 
     /// Switches to another deck geometry; every key is redrawn.
     pub fn set_grid(&mut self, grid: Grid) {
-        let changed = grid != self.grid;
+        let before = self.focus_matching();
         self.grid = grid;
         self.generate_layers();
         // Layers generated for the new grid may follow other windows; the
-        // scripts' `init` sees the layers the focus shows on this deck. (Only
-        // on a change: a deck plugged in again keeps the layers hidden by hand.)
-        if changed {
-            self.apply_focus_rules();
-        }
+        // scripts' `init` sees the layers the focus shows on this deck. Only
+        // the layers the new grid makes match the window, or stop matching
+        // it, follow their rule: a layer shown or hidden by hand whose rule
+        // did not change stays as it is.
+        self.follow_focus_changes(&before);
         self.bind_scripts();
         self.invalidate();
     }
@@ -343,21 +375,11 @@ impl Engine {
     /// Shows the layers whose `focus` names the active application; hides those
     /// it showed for an application that lost the focus.
     fn apply_focus_rules(&mut self) {
-        let matching: Vec<String> = self
-            .profile
-            .layers
-            .values()
-            .filter(|l| {
-                self.window
-                    .as_ref()
-                    .is_some_and(|w| l.focus.iter().any(|p| w.matches(p)))
-            })
-            .map(|l| l.name.clone())
-            .collect();
+        let matching = self.focus_matching();
         let gone: Vec<String> = self
             .focus_shown
             .iter()
-            .filter(|n| !matching.contains(n))
+            .filter(|n| !matching.contains(*n))
             .cloned()
             .collect();
         for name in gone {
@@ -368,6 +390,39 @@ impl Engine {
             if !self.stack.is_visible(&name) {
                 self.stack.apply(&self.profile, LayerOp::Show, &name);
                 self.focus_shown.insert(name);
+            }
+        }
+    }
+
+    /// The layers whose `focus` names the active window.
+    fn focus_matching(&self) -> BTreeSet<String> {
+        let Some(w) = &self.window else {
+            return BTreeSet::new();
+        };
+        self.profile
+            .layers
+            .values()
+            .filter(|l| l.focus.iter().any(|p| w.matches(p)))
+            .map(|l| l.name.clone())
+            .collect()
+    }
+
+    /// The window stayed, the layers' rules changed (layers generated
+    /// again): of the layers matching the window, only those that did not
+    /// match `before` are shown, and only those that no longer match are
+    /// hidden if their focus showed them. The others keep what was done by
+    /// hand.
+    fn follow_focus_changes(&mut self, before: &BTreeSet<String>) {
+        let after = self.focus_matching();
+        for name in before.difference(&after) {
+            if self.focus_shown.remove(name) {
+                self.stack.apply(&self.profile, LayerOp::Hide, name);
+            }
+        }
+        for name in after.difference(before) {
+            if !self.stack.is_visible(name) {
+                self.stack.apply(&self.profile, LayerOp::Show, name);
+                self.focus_shown.insert(name.clone());
             }
         }
     }
@@ -801,7 +856,16 @@ impl Engine {
         }
     }
 
+    /// Whether the program asked to stop (see [`Engine::with_stop`]).
+    pub fn stopping(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
     fn run(&mut self, action: &Action) {
+        if self.stopping() {
+            tracing::info!("arrêt demandé : action ignorée");
+            return;
+        }
         if self.locked
             && !matches!(
                 action,
@@ -1570,6 +1634,52 @@ mod tests {
         assert!(!e.stack().is_visible("Huit"), "hidden on a 5-column deck");
         assert!(e.stack().is_visible("Cinq"), "shown on a 5-column deck");
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["cinq"]);
+    }
+
+    /// The example profile with Kate in front shows Dev; Music chosen by hand
+    /// replaces it (exclusive group). A deck of another size connecting
+    /// changes neither the window nor Dev's rule: Music stays, Dev does not
+    /// come back.
+    #[test]
+    fn a_grid_change_keeps_the_layer_chosen_by_hand() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/profile");
+        let p = Profile::load(&dir).unwrap();
+        let rec = Arc::new(RecordingPlatform::default());
+        // No keyring of the machine running the tests.
+        *rec.secrets.lock().unwrap() = Some(HashMap::new());
+        let mut e = Engine::with_window(
+            p,
+            Grid::XL,
+            Box::new(Shared(rec)),
+            Network::Offline("test".into()),
+            Some(WindowInfo {
+                class: "org.kde.kate".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(e.stack().is_visible("Dev"));
+        // The Music entry of the menu, row 4.
+        let music: Pos = "4,4".parse().unwrap();
+        e.press(music);
+        e.release(music);
+        assert!(e.stack().is_visible("Music") && !e.stack().is_visible("Dev"));
+        e.set_grid(Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        });
+        assert!(e.stack().is_visible("Music"), "kept on the new deck");
+        assert!(!e.stack().is_visible("Dev"), "not brought back");
+        // The focus moving still hides and shows Dev by its rule.
+        e.set_active_window(Some(WindowInfo {
+            class: "firefox".into(),
+            ..Default::default()
+        }));
+        e.set_active_window(Some(WindowInfo {
+            class: "kate".into(),
+            ..Default::default()
+        }));
+        assert!(e.stack().is_visible("Dev"));
     }
 
     #[test]

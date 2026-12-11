@@ -50,6 +50,8 @@ pub const LUAU_DEFINITIONS: &str = include_str!("../../../assets/deckoder.d.luau
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
@@ -270,6 +272,8 @@ pub struct ScriptHost {
     secrets_missing: bool,
     /// The current call is a `cancel`: the requests it asks for are dropped.
     discard_requests: bool,
+    /// Set when the program stops (see [`ScriptHost::set_stop`]).
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl ScriptHost {
@@ -311,7 +315,20 @@ impl ScriptHost {
             secrets: HashMap::new(),
             secrets_missing: false,
             discard_requests: false,
+            stop: None,
         }
+    }
+
+    /// Once `stop` is set, no script function runs any more (`init`, `tick`,
+    /// a press, a callback) and no request starts. It is looked at before
+    /// each call: a stop asked meanwhile, e.g. while [`ScriptHost::sync`]
+    /// waits for the keyring, keeps the `init` that follows from acting.
+    pub fn set_stop(&mut self, stop: Arc<AtomicBool>) {
+        self.stop = Some(stop);
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst))
     }
 
     /// Where `secret` parameters find their values.
@@ -853,7 +870,7 @@ impl ScriptHost {
     /// Starts the requests the current call asked for, on behalf of `inst`.
     fn dispatch_requests(&mut self, inst: &Instance) {
         let asked = std::mem::take(&mut *self.shared.requests.borrow_mut());
-        if self.discard_requests {
+        if self.discard_requests || self.stopping() {
             return;
         }
         for (asked, callback) in asked {
@@ -964,6 +981,11 @@ impl ScriptHost {
         inst: &Instance,
         f: impl FnOnce(Table) -> mlua::Result<()>,
     ) -> Option<String> {
+        // A stop asked before this call, e.g. during a blocking secret lookup
+        // that comes before an `init`: the script does not run.
+        if self.stopping() {
+            return None;
+        }
         // Whether the key is off the deck's screen, as of this call.
         let _ = inst.key.raw_set("hidden", !self.is_shown(&inst.at));
         *self.shared.current.borrow_mut() = inst.script.clone();
