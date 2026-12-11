@@ -241,16 +241,12 @@ impl Engine {
 
     /// Switches to another deck geometry; every key is redrawn.
     pub fn set_grid(&mut self, grid: Grid) {
-        let before = self.focus_matching();
         self.grid = grid;
-        self.generate_layers();
-        // Layers generated for the new grid may follow other windows; the
-        // scripts' `init` sees the layers the focus shows on this deck. Only
-        // the layers the new grid makes match the window, or stop matching
-        // it, follow their rule: a layer shown or hidden by hand whose rule
-        // did not change stays as it is.
-        self.follow_focus_changes(&before);
-        self.bind_scripts();
+        // The layers are generated again for this grid; the focus rules are
+        // not applied again here (the stack, and the user's choices in it,
+        // stay as they are): a generated layer whose `focus` depends on the
+        // grid follows it at the next change of the active window.
+        self.sync_scripts();
         self.invalidate();
     }
 
@@ -405,45 +401,6 @@ impl Engine {
             .filter(|l| l.focus.iter().any(|p| w.matches(p)))
             .map(|l| l.name.clone())
             .collect()
-    }
-
-    /// The window stayed, the layers' rules changed (layers generated
-    /// again): of the layers matching the window, only those that did not
-    /// match `before` are shown, and only those that no longer match are
-    /// hidden if their focus showed them. The others keep what was done by
-    /// hand.
-    fn follow_focus_changes(&mut self, before: &BTreeSet<String>) {
-        let after = self.focus_matching();
-        let mut left = Vec::new();
-        for name in before.difference(&after) {
-            if self.focus_shown.remove(name) {
-                self.stack.apply(&self.profile, LayerOp::Hide, name);
-                left.push(name.clone());
-            }
-        }
-        // A layer the focus had shown may have hidden another member of its
-        // exclusive group that still matches the window: with the place free
-        // again (no member shown), that one comes back. A member chosen by
-        // hand still holds the place, so the user's choice is kept.
-        for name in after.intersection(before) {
-            if self.stack.is_visible(name) {
-                continue;
-            }
-            let freed = self.profile.groups_of(name).any(|members| {
-                members.iter().any(|m| left.contains(m))
-                    && !members.iter().any(|m| self.stack.is_visible(m))
-            });
-            if freed {
-                self.stack.apply(&self.profile, LayerOp::Show, name);
-                self.focus_shown.insert(name.clone());
-            }
-        }
-        for name in after.difference(before) {
-            if !self.stack.is_visible(name) {
-                self.stack.apply(&self.profile, LayerOp::Show, name);
-                self.focus_shown.insert(name.clone());
-            }
-        }
     }
 
     /// Uses `sources` instead of the script files of the same name (an editor's
@@ -1596,116 +1553,6 @@ mod tests {
         assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
         assert!(e.stack().is_visible("Dev"));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["c"]);
-    }
-
-    /// The active window is known before the deck connects: once the deck's
-    /// grid is known, the layers generated for it follow the focus rules they
-    /// have on it, before the scripts' `init` (which acts only when shown).
-    #[test]
-    fn focus_rules_follow_the_grid_of_generated_layers() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join(SCRIPTS_DIR)).unwrap();
-        std::fs::write(
-            dir.path().join(SCRIPTS_DIR).join("v.luau"),
-            "return { init = function(key) if not key.hidden then deck.keys(\"cinq\") end end }",
-        )
-        .unwrap();
-        let mut p = profile();
-        p.dir = dir.path().to_owned();
-        for name in ["Huit", "Cinq"] {
-            p.layers.insert(
-                name.into(),
-                Layer {
-                    name: name.into(),
-                    generated: true,
-                    ..Default::default()
-                },
-            );
-        }
-        let rec = Arc::new(RecordingPlatform::default());
-        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
-        e.set_script_sources(HashMap::from([
-            (
-                "layers/Huit".to_string(),
-                r#"return { focus = layer.cols == 8 and { "kate" } or {}, buttons = {} }"#
-                    .to_string(),
-            ),
-            (
-                "layers/Cinq".to_string(),
-                r#"if layer.cols ~= 5 then return { buttons = {} } end
-                return { focus = { "kate" }, buttons = { [pos(3, 1)] = { script = "v" } } }"#
-                    .to_string(),
-            ),
-        ]));
-        e.set_active_window(Some(WindowInfo {
-            class: "kate".into(),
-            ..Default::default()
-        }));
-        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
-        assert!(e.stack().is_visible("Huit") && !e.stack().is_visible("Cinq"));
-        e.set_grid(Grid {
-            rows: 3,
-            cols: 5,
-            key_size: 72,
-        });
-        e.tick(Instant::now());
-        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
-        assert!(!e.stack().is_visible("Huit"), "hidden on a 5-column deck");
-        assert!(e.stack().is_visible("Cinq"), "shown on a 5-column deck");
-        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["cinq"]);
-    }
-
-    /// Two members of an exclusive group match the window, one only on an XL
-    /// deck: shown there, it hides the other. On a 5-column deck it leaves,
-    /// and the other member, which still matches, takes the place back.
-    #[test]
-    fn a_focus_layer_that_leaves_gives_back_its_place() {
-        let mut p = profile();
-        p.layers.insert(
-            "Dev".into(),
-            Layer {
-                name: "Dev".into(),
-                focus: vec!["kate".into()],
-                ..Default::default()
-            },
-        );
-        p.layers.insert(
-            "DevXL".into(),
-            Layer {
-                name: "DevXL".into(),
-                generated: true,
-                ..Default::default()
-            },
-        );
-        p.settings
-            .groups
-            .insert("dev".into(), vec!["Dev".into(), "DevXL".into()]);
-        let rec = Arc::new(RecordingPlatform::default());
-        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec)));
-        e.set_script_sources(HashMap::from([(
-            "layers/DevXL".to_string(),
-            r#"return { focus = layer.cols == 8 and { "kate" } or {}, buttons = {} }"#.to_string(),
-        )]));
-        e.set_active_window(Some(WindowInfo {
-            class: "kate".into(),
-            ..Default::default()
-        }));
-        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
-        assert_eq!(
-            (e.stack().is_visible("Dev"), e.stack().is_visible("DevXL")),
-            (false, true),
-            "on XL the generated member holds the group"
-        );
-        e.set_grid(Grid {
-            rows: 3,
-            cols: 5,
-            key_size: 72,
-        });
-        assert!(!e.stack().is_visible("DevXL"));
-        assert!(e.stack().is_visible("Dev"), "Dev takes its place back");
-        // The window leaving still hides it, as a layer shown by the focus.
-        e.set_active_window(None);
-        assert!(!e.stack().is_visible("Dev"));
     }
 
     /// The example profile with Kate in front shows Dev; Music chosen by hand
