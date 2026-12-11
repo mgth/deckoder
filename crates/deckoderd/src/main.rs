@@ -8,10 +8,10 @@
 //! deckoderd luau-defs [-o file]        type definitions of the script API, for luau-lsp
 //! ```
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use deckoder_engine::{Engine, Grid, Input, Network, favicon};
 use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
-use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
+use deckoder_platform::{KWin, Layout, Platform, RecordingPlatform, SystemPlatform};
 use deckoder_render::Renderer;
 use notify::{EventKind, RecursiveMode, Watcher};
 
@@ -31,12 +31,6 @@ use notify::{EventKind, RecursiveMode, Watcher};
 const RELOAD_DELAY: Duration = Duration::from_millis(250);
 /// Longest wait of the main loop.
 const POLL: Duration = Duration::from_millis(50);
-/// Longest wait at start for the deck's geometry: the scripts' `init` sees
-/// which keys are on its screen. Without an answer (a deck slow to open), they
-/// start on an XL and follow the deck once it is there.
-const DEVICE_START_WAIT: Duration = Duration::from_secs(3);
-/// Longest wait at start for KWin to name the window that has the focus.
-const FOCUS_START_WAIT: Duration = Duration::from_secs(1);
 /// The answer of the scripts' requests in `check` and `snapshot`.
 const SIMULATION: &str = "simulation hors ligne : aucune requête n'est envoyée";
 const SIMULATION_READS: &str = "simulation : seules les lectures (GET, HEAD) sont envoyées";
@@ -306,71 +300,6 @@ enum Event {
     Quit,
 }
 
-/// The deck and the desktop as the daemon starts, and the events that told,
-/// still to be handled by the main loop (in their order, with those that came
-/// meanwhile).
-struct Startup {
-    grid: Grid,
-    window: Option<WindowInfo>,
-    events: VecDeque<Event>,
-}
-
-/// Waits for the first deck (when `device`) and the window that has the focus
-/// (when `focus`, i.e. KWin answers), each at most as long as `waits` says;
-/// a stop, a device failure or a deck known to be absent end the wait early.
-fn await_startup(
-    rx: &Receiver<Event>,
-    device: bool,
-    focus: bool,
-    waits: (Duration, Duration),
-) -> Startup {
-    let start = Instant::now();
-    let mut device_until = device.then(|| start + waits.0);
-    let mut focus_until = focus.then(|| start + waits.1);
-    let mut out = Startup {
-        grid: Grid::XL,
-        window: None,
-        events: VecDeque::new(),
-    };
-    loop {
-        let now = Instant::now();
-        if device_until.is_some_and(|t| t <= now) {
-            tracing::info!("aucun Stream Deck prêt : scripts lancés sans attendre");
-            device_until = None;
-        }
-        if focus_until.is_some_and(|t| t <= now) {
-            tracing::info!("KWin n'a pas indiqué la fenêtre active : scripts lancés sans");
-            focus_until = None;
-        }
-        let Some(until) = device_until.into_iter().chain(focus_until).min() else {
-            return out;
-        };
-        let event = match rx.recv_timeout(until.saturating_duration_since(now)) {
-            Ok(e) => e,
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => return out,
-        };
-        match &event {
-            Event::Device(DeviceEvent::Connected(info)) if device_until.is_some() => {
-                out.grid = Grid {
-                    rows: info.rows,
-                    cols: info.cols,
-                    key_size: info.key_size,
-                };
-                device_until = None;
-            }
-            Event::Device(DeviceEvent::Waiting | DeviceEvent::Failed(_)) => device_until = None,
-            Event::Window(w) if focus_until.is_some() => {
-                out.window = w.clone();
-                focus_until = None;
-            }
-            Event::Quit => (device_until, focus_until) = (None, None),
-            _ => {}
-        }
-        out.events.push_back(event);
-    }
-}
-
 /// Forwards a channel's messages into the main loop's.
 fn forward<T: Send + 'static>(
     from: Receiver<T>,
@@ -395,17 +324,19 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         }
         e => anyhow::anyhow!("répertoire d'exécution : {e}"),
     })?;
-    let profile = load(&dir)?;
+    let (profile, watcher, fs_rx) =
+        load_watched::<notify::RecommendedWatcher>(&dir, notify::Config::default(), load)?;
     let mut brightness = profile.settings.brightness;
     let mut lock_brightness = profile.settings.lock_brightness;
     let mut keyboard = profile.settings.keyboard.clone();
     let (tx, rx) = channel();
-    let quit = tx.clone();
+    let (quit, stopping) = (tx.clone(), Arc::new(AtomicBool::new(false)));
+    let stop = stopping.clone();
     ctrlc::set_handler(move || {
+        stop.store(true, Ordering::SeqCst);
         let _ = quit.send(Event::Quit);
     })
     .context("gestion des signaux")?;
-    let ipc_tx = tx.clone();
 
     // Windows: KWin tells which one has the focus, and brings programs forward.
     let (win_tx, win_rx) = channel();
@@ -426,6 +357,31 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let locked = deckoder_platform::session::watch_lock(lock_tx);
     forward(lock_rx, tx.clone(), Event::Locked);
 
+    let layout = Layout::detect(&keyboard);
+    tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
+    let platform = Arc::new(SystemPlatform::new(kwin, layout));
+    // The scripts' init runs in Engine::new, before the engine can be told.
+    platform.set_locked(locked);
+    let Some(mut engine) = start_engine(profile, Box::new(platform.clone()), &stopping) else {
+        tracing::info!("arrêt avant le lancement des scripts");
+        return Ok(());
+    };
+    engine.set_locked(locked);
+    if let Some(dir) = favicon::cache_dir() {
+        engine.enable_favicons(dir);
+    }
+    engine.set_device_colors(true);
+
+    // Dropped when the daemon stops.
+    let _watcher = watcher;
+    tracing::info!(
+        "profil {} chargé ; modifications rechargées à chaud",
+        dir.display()
+    );
+
+    let server = Server::start(&socket, &instance, tx.clone(), Event::Ipc)?;
+    tracing::info!("éditeur : connexion sur {}", socket.display());
+
     let (dev_tx, dev_rx) = channel();
     let first_brightness = if locked { lock_brightness } else { brightness };
     let device = (!no_device).then(|| deckoder_device::spawn(dev_tx, first_brightness));
@@ -437,59 +393,6 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         Some(d) => d.commands.clone(),
         None => channel().0,
     };
-    // The scripts' `init` sees the keys on the deck's screen: the deck's
-    // geometry and the layers the focused application shows are known first.
-    let Startup {
-        grid,
-        window,
-        events: mut early,
-    } = await_startup(
-        &rx,
-        !no_device,
-        kwin.is_some(),
-        (DEVICE_START_WAIT, FOCUS_START_WAIT),
-    );
-    // The session may have been locked or unlocked meanwhile.
-    let locked = early
-        .iter()
-        .rev()
-        .find_map(|e| match e {
-            Event::Locked(l) => Some(*l),
-            _ => None,
-        })
-        .unwrap_or(locked);
-
-    let layout = Layout::detect(&keyboard);
-    tracing::info!("clavier : disposition {} {}", layout.layout, layout.variant);
-    let platform = Arc::new(SystemPlatform::new(kwin, layout));
-    // The scripts' init runs in Engine::with_window, before the engine can be
-    // told.
-    platform.set_locked(locked);
-    let mut engine = Engine::with_window(
-        profile,
-        grid,
-        Box::new(platform.clone()),
-        Network::Online,
-        window,
-    );
-    engine.set_locked(locked);
-    if let Some(dir) = favicon::cache_dir() {
-        engine.enable_favicons(dir);
-    }
-    engine.set_device_colors(true);
-
-    let (fs_tx, fs_rx) = channel();
-    let mut watcher = notify::recommended_watcher(fs_tx).context("surveillance des fichiers")?;
-    watcher
-        .watch(&dir, RecursiveMode::Recursive)
-        .with_context(|| format!("surveillance de {}", dir.display()))?;
-    tracing::info!(
-        "profil {} chargé ; modifications rechargées à chaud",
-        dir.display()
-    );
-
-    let server = Server::start(&socket, &instance, ipc_tx, Event::Ipc)?;
-    tracing::info!("éditeur : connexion sur {}", socket.display());
 
     let mut device_notice = Notice::Device {
         connected: false,
@@ -503,12 +406,7 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         let wait = engine.next_tick().map_or(POLL, |t| {
             t.saturating_duration_since(Instant::now()).min(POLL)
         });
-        // The events of the start first, then those that come.
-        let event = match early.pop_front() {
-            Some(e) => Ok(e),
-            None => rx.recv_timeout(wait),
-        };
-        match event {
+        match rx.recv_timeout(wait) {
             Ok(Event::Device(DeviceEvent::Connected(info))) => {
                 engine.set_grid(Grid {
                     rows: info.rows,
@@ -542,7 +440,6 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 let b = if locked { lock_brightness } else { brightness };
                 let _ = commands.send(DeviceCommand::SetBrightness(b));
             }
-            Ok(Event::Device(DeviceEvent::Waiting)) => {}
             Ok(Event::Device(DeviceEvent::Failed(e))) => bail!("Stream Deck : {e}"),
             Ok(Event::Device(DeviceEvent::KeyDown(i))) => engine.key_down(i as usize),
             Ok(Event::Device(DeviceEvent::KeyUp(i))) => engine.key_up(i as usize),
@@ -631,6 +528,47 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     }
 }
 
+/// File events of the profile directory.
+type FileEvents = Receiver<notify::Result<notify::Event>>;
+
+/// Watches the profile directory, then reads the profile with `read`: a save
+/// made while it is read, or before the main loop starts, is a change the
+/// main loop reloads.
+fn load_watched<W: Watcher>(
+    dir: &Path,
+    config: notify::Config,
+    read: impl FnOnce(&Path) -> Result<Profile>,
+) -> Result<(Profile, W, FileEvents)> {
+    let (fs_tx, fs_rx) = channel();
+    let watcher = W::new(fs_tx, config)
+        .context("surveillance des fichiers")
+        .and_then(|mut w| {
+            w.watch(dir, RecursiveMode::Recursive)
+                .with_context(|| format!("surveillance de {}", dir.display()))?;
+            Ok(w)
+        });
+    // A missing or unreadable profile is the error to report.
+    let profile = read(dir)?;
+    Ok((profile, watcher?, fs_rx))
+}
+
+/// The daemon's engine, whose construction runs the scripts' `init`, unless
+/// a stop was asked meanwhile (SIGTERM during the KWin or session bus
+/// start-up, or while a secret is read from the keyring): an `init` must not
+/// launch or type anything after it. The engine looks at `stopping` before
+/// each `init` and each action; `None` if the daemon is to stop.
+fn start_engine(
+    profile: Profile,
+    platform: Box<dyn Platform>,
+    stopping: &Arc<AtomicBool>,
+) -> Option<Engine> {
+    if stopping.load(Ordering::SeqCst) {
+        return None;
+    }
+    let engine = Engine::with_stop(profile, Grid::XL, platform, stopping.clone());
+    (!engine.stopping()).then_some(engine)
+}
+
 fn stack_notice(engine: &Engine) -> Notice {
     Notice::Stack {
         order: engine.stack().order().to_vec(),
@@ -639,7 +577,7 @@ fn stack_notice(engine: &Engine) -> Notice {
 }
 
 /// Drains file events; true if any of them changed the profile.
-fn profile_changed(rx: &Receiver<notify::Result<notify::Event>>) -> bool {
+fn profile_changed(rx: &FileEvents) -> bool {
     let mut changed = false;
     while let Ok(ev) = rx.try_recv() {
         match ev {
@@ -834,115 +772,190 @@ icon = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1
         assert!(!check(dir.to_path_buf()).unwrap());
     }
 
-    /// At start, the scripts' `init` runs on the connected deck's geometry and
-    /// with the layers of the application in front: a script that acts only
-    /// when its key is shown does nothing from a key off a 3×5 deck (1,8) or
-    /// one that the focused application's layer covers (1,1). The events that
-    /// told are still handed to the main loop, in order.
+    /// An embedded image whose Base64 text is cut short, in markup or in an
+    /// icon file: usvg drops it before decoding anything, and it is still a
+    /// problem of the key.
     #[test]
-    fn scripts_start_on_the_deck_and_focus_found_at_start() {
+    fn check_sees_undecodable_data_urls() {
+        // Nine characters: one past a whole Base64 group.
+        let image = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,iVBORw0KG"/></svg>"#;
+        // usvg also draws it without the SVG namespace.
+        let bare = r#"<svg width="10" height="10"><image width="10" height="10" href="data:image/png;base64,iVBORw0KG"/></svg>"#;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         write(dir, "deck.toml", "stack = [\"Main\"]\n");
         write(
             dir,
             "layers/Main.toml",
-            "[buttons.\"1,1\"]\nscript = \"vu\"\nparams = { k = \"a\" }\n\n\
-             [buttons.\"1,8\"]\nscript = \"vu\"\nparams = { k = \"b\" }\n\n\
-             [buttons.\"2,2\"]\nscript = \"vu\"\nparams = { k = \"c\" }\n",
+            &format!(
+                "[buttons.\"1,5\"]\nicon = '{image}'\n\n[buttons.\"1,6\"]\nicon = \"icons/coupe.svg\"\n\n\
+                 [buttons.\"1,7\"]\nicon = '{bare}'\n\n[buttons.\"1,8\"]\nicon = \"icons/nue.svg\"\n"
+            ),
         );
-        write(
-            dir,
-            "layers/Kate.toml",
-            "focus = [\"kate\"]\n\n[buttons.\"1,1\"]\ntext = \"K\"\n",
-        );
-        write(
-            dir,
-            "scripts/vu.luau",
-            "return { init = function(key) if not key.hidden then deck.keys(key.params.k) end end }\n",
-        );
-        let (tx, rx) = channel();
-        let kate = WindowInfo {
-            class: "kate".into(),
-            ..Default::default()
-        };
-        tx.send(Event::Window(Some(kate.clone()))).unwrap();
-        tx.send(Event::Device(DeviceEvent::KeyDown(0))).unwrap();
-        tx.send(Event::Device(DeviceEvent::Connected(
-            deckoder_device::DeckInfo {
-                model: "Mk2".into(),
-                serial: "1".into(),
-                rows: 3,
-                cols: 5,
-                key_size: 72,
-            },
-        )))
-        .unwrap();
-        let waits = (Duration::from_secs(5), Duration::from_secs(5));
-        let start = Instant::now();
-        let s = await_startup(&rx, true, true, waits);
-        assert!(
-            start.elapsed() < Duration::from_secs(1),
-            "no wait once known"
-        );
-        assert_eq!((s.grid.rows, s.grid.cols, s.grid.key_size), (3, 5, 72));
-        assert_eq!(s.window, Some(kate));
-        assert!(matches!(
-            s.events.iter().collect::<Vec<_>>().as_slice(),
-            [
-                Event::Window(_),
-                Event::Device(DeviceEvent::KeyDown(0)),
-                Event::Device(DeviceEvent::Connected(_))
-            ]
-        ));
-
-        let rec = Arc::new(RecordingPlatform::default());
-        let mut engine = Engine::with_window(
-            open(dir).unwrap(),
-            s.grid,
-            Box::new(rec.clone()),
-            Network::Offline(SIMULATION.into()),
-            s.window,
-        );
-        engine.tick(Instant::now());
-        assert!(
-            engine.script_errors().is_empty(),
-            "{:?}",
-            engine.script_errors()
-        );
-        assert!(engine.stack().is_visible("Kate"));
-        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["c"]);
+        write(dir, "icons/coupe.svg", image);
+        write(dir, "icons/nue.svg", bare);
+        let (_, problems) = find_problems(open(dir).unwrap());
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        for (p, key) in problems.iter().zip(["1,5", "1,6", "1,7", "1,8"]) {
+            assert!(
+                p.starts_with(&format!("touche {key} : ")) && p.contains("Base64"),
+                "{problems:?}"
+            );
+        }
+        assert!(!check(dir.to_path_buf()).unwrap());
     }
 
-    /// Without a deck (absent, or not driven) or without KWin, the start
-    /// waits no longer than it must: scripts start on an XL, with no window.
+    /// A stop asked before the engine starts (SIGTERM during the KWin or
+    /// session bus start-up): no script `init` runs, so nothing is typed.
     #[test]
-    fn start_does_not_wait_for_what_will_not_come() {
-        let long = (Duration::from_secs(30), Duration::from_secs(30));
-        let (tx, rx) = channel();
-        tx.send(Event::Device(DeviceEvent::Waiting)).unwrap();
-        let start = Instant::now();
-        let s = await_startup(&rx, true, false, long);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert_eq!(s.grid, Grid::XL);
-        assert_eq!(s.window, None);
-        assert_eq!(s.events.len(), 1);
-        // No device, no KWin: no wait at all.
-        let s = await_startup(&rx, false, false, long);
-        assert!(start.elapsed() < Duration::from_secs(1));
-        assert!(s.events.is_empty());
-        // Nothing comes: each wait is bounded.
-        let short = (Duration::from_millis(150), Duration::from_millis(50));
-        let start = Instant::now();
-        let s = await_startup(&rx, true, true, short);
-        let took = start.elapsed();
-        assert!(took >= Duration::from_millis(150) && took < Duration::from_secs(2));
-        assert_eq!((s.grid, s.window), (Grid::XL, None));
-        // A stop ends the wait, and is handed on.
-        tx.send(Event::Quit).unwrap();
-        let s = await_startup(&rx, true, true, long);
-        assert!(matches!(s.events.front(), Some(Event::Quit)));
-        drop(tx);
+    fn a_pending_stop_runs_no_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nscript = \"tape\"\n",
+        );
+        write(
+            dir,
+            "scripts/tape.luau",
+            "return { init = function(key) deck.keys(\"x\") end }",
+        );
+        let started = |stop: bool| {
+            let rec = Arc::new(RecordingPlatform::default());
+            let engine = start_engine(
+                open(dir).unwrap(),
+                Box::new(rec.clone()),
+                &Arc::new(AtomicBool::new(stop)),
+            );
+            if let Some(e) = &engine {
+                assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+            }
+            let keys = rec.keys.lock().unwrap().clone();
+            (engine.is_some(), keys)
+        };
+        assert_eq!(started(false), (true, vec!["x".to_string()]));
+        assert_eq!(started(true), (false, Vec::new()));
+    }
+
+    /// A keyring that answers every secret, and asks the daemon to stop while
+    /// it looks one up if `stop_on_lookup`: SIGTERM during the blocking
+    /// lookup `Engine::new` makes for a key's `secret` parameter.
+    struct Keyring {
+        rec: Arc<RecordingPlatform>,
+        stop: Arc<AtomicBool>,
+        stop_on_lookup: bool,
+    }
+
+    impl Platform for Keyring {
+        fn launch(
+            &self,
+            req: &deckoder_platform::LaunchRequest,
+        ) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.launch(req)
+        }
+        fn open(&self, target: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.open(target)
+        }
+        fn keys(&self, spec: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.keys(spec)
+        }
+        fn type_text(&self, text: &str) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.type_text(text)
+        }
+        fn set_volume(
+            &self,
+            device: deckoder_model::AudioDevice,
+            change: deckoder_model::VolumeChange,
+        ) -> Result<(), deckoder_platform::PlatformError> {
+            self.rec.set_volume(device, change)
+        }
+        fn volume(&self, _: deckoder_model::AudioDevice) -> Option<deckoder_platform::Volume> {
+            None
+        }
+        fn secret(&self, _: &str) -> Result<Option<String>, String> {
+            if self.stop_on_lookup {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            Ok(Some("jeton".into()))
+        }
+    }
+
+    /// A stop asked while the engine reads a key's secret from the keyring,
+    /// before that key's `init`: the `init` runs no more, nothing is typed.
+    #[test]
+    fn a_stop_during_a_secret_lookup_runs_no_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nscript = \"tape\"\nparams = { cle = \"pve\" }\n",
+        );
+        write(
+            dir,
+            "scripts/tape.luau",
+            r#"return {
+                button = { label = "T", params = { { name = "cle", kind = "secret" } } },
+                init = function(key) deck.keys(key.params.cle or "aucun") end,
+            }"#,
+        );
+        let started = |stop_on_lookup: bool| {
+            let rec = Arc::new(RecordingPlatform::default());
+            let stop = Arc::new(AtomicBool::new(false));
+            let keyring = Keyring {
+                rec: rec.clone(),
+                stop: stop.clone(),
+                stop_on_lookup,
+            };
+            let engine = start_engine(open(dir).unwrap(), Box::new(keyring), &stop);
+            if let Some(e) = &engine {
+                assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+            }
+            let keys = rec.keys.lock().unwrap().clone();
+            (engine.is_some(), keys)
+        };
+        assert_eq!(started(false), (true, vec!["jeton".to_string()]));
+        assert_eq!(started(true), (false, Vec::new()));
+    }
+
+    /// The profile directory is watched before the profile is read: an
+    /// editor's save right after the read is a change to reload.
+    #[test]
+    fn a_save_during_the_first_read_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(dir, "layers/Main.toml", "[buttons.\"1,1\"]\ntext = \"A\"\n");
+        // Polled: inotify watches may all be taken on a developer's machine.
+        let config = notify::Config::default()
+            .with_poll_interval(Duration::from_millis(20))
+            .with_compare_contents(true);
+        let (profile, _watcher, events) =
+            load_watched::<notify::PollWatcher>(dir, config.clone(), |d| {
+                let p = open(d)?;
+                write(d, "layers/Main.toml", "[buttons.\"1,1\"]\ntext = \"B\"\n");
+                Ok(p)
+            })
+            .unwrap();
+        let text = &profile.layers["Main"].buttons[&"1,1".parse().unwrap()]
+            .appearance
+            .text;
+        assert_eq!(text.as_deref(), Some("A"));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !profile_changed(&events) {
+            assert!(Instant::now() < end, "the save was missed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A missing profile is reported as such, not as a watch failure.
+        let gone = dir.join("absent");
+        let e = load_watched::<notify::PollWatcher>(&gone, config, open)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("n'existe pas"), "{e}");
     }
 
     /// Two layers of an exclusive group in the start-up stack: only the one the
