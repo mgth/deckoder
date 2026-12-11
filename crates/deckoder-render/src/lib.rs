@@ -466,6 +466,12 @@ fn svg_tree(
         usvg::ImageHrefResolver::default_data_resolver(),
     );
     let report = !matches!(resources, Resources::Downloaded);
+    if report {
+        failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(undecodable_data_urls(data));
+    }
     let found = &failures;
     // Copied into both resolvers.
     let failed = move |problem: String| {
@@ -480,9 +486,14 @@ fn svg_tree(
     // be decoded is dropped here, as resvg would skip it (with a log line at
     // each frame).
     resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
-        let image = by_data(mime, data, opt, r).filter(decodes);
-        if image.is_none() {
-            failed(format!("image intégrée ({mime}) illisible"));
+        let image = by_data(mime, data.clone(), opt, r).filter(decodes);
+        match &image {
+            None => failed(format!("image intégrée ({mime}) illisible")),
+            // Its own embedded images that usvg drops unread.
+            Some(usvg::ImageKind::SVG(_)) => {
+                undecodable_data_urls(&data).into_iter().for_each(&failed)
+            }
+            Some(_) => {}
         }
         image
     });
@@ -491,8 +502,17 @@ fn svg_tree(
         Resources::Inline | Resources::Downloaded => Box::new(|_, _, _| None),
         Resources::Local(_) => Box::new(move |href, opt, r| {
             let image = by_name(href, opt, r).filter(decodes);
-            if image.is_none() {
-                failed(format!("image « {href} » introuvable ou illisible"));
+            match &image {
+                // A `data:` URL that does not parse comes here; it was
+                // reported by `undecodable_data_urls`.
+                None if looks_like_data_url(href) => {}
+                None => failed(format!("image « {href} » introuvable ou illisible")),
+                Some(usvg::ImageKind::SVG(_)) => {
+                    if let Ok(data) = std::fs::read(opt.get_abs_path(Path::new(href))) {
+                        undecodable_data_urls(&data).into_iter().for_each(&failed)
+                    }
+                }
+                Some(_) => {}
             }
             image
         }),
@@ -503,6 +523,77 @@ fn svg_tree(
         tree,
         failures.into_inner().unwrap_or_else(|e| e.into_inner()),
     ))
+}
+
+/// The embedded images of an SVG document (not of the SVG images it embeds)
+/// whose `data:` URL does not decode: usvg drops them, with a log line,
+/// before any resolver sees them. They are found as usvg finds them: the
+/// `href` of `image` and `feImage` elements, decoded by the same decoder.
+fn undecodable_data_urls(svg: &[u8]) -> Vec<String> {
+    let unzipped;
+    let svg = if svg.starts_with(&[0x1f, 0x8b]) {
+        match usvg::decompress_svgz(svg) {
+            Ok(d) => {
+                unzipped = d;
+                &unzipped[..]
+            }
+            // usvg refuses the whole icon: reported as such.
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        svg
+    };
+    let Ok(text) = std::str::from_utf8(svg) else {
+        return Vec::new();
+    };
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(doc) = usvg::roxmltree::Document::parse_with_options(text, options) else {
+        return Vec::new();
+    };
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+    let mut problems = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        n.tag_name().namespace() == Some(SVG_NS)
+            && matches!(n.tag_name().name(), "image" | "feImage")
+    }) {
+        // As usvg: `href` before `xlink:href`.
+        let attr = |ns| {
+            node.attributes()
+                .find(|a| a.name() == "href" && a.namespace() == ns)
+                .map(|a| a.value())
+        };
+        let Some(href) = attr(None).or_else(|| attr(Some(XLINK_NS))) else {
+            continue;
+        };
+        if !looks_like_data_url(href) {
+            continue;
+        }
+        match data_url::DataUrl::process(href) {
+            Ok(url) => {
+                if url.decode_to_vec().is_err() {
+                    let mime = url.mime_type();
+                    problems.push(format!(
+                        "image intégrée ({}/{}) illisible : texte Base64 invalide",
+                        mime.type_, mime.subtype
+                    ));
+                }
+            }
+            Err(_) => problems.push("image intégrée illisible : adresse data: invalide".into()),
+        }
+    }
+    problems
+}
+
+/// Whether `href` is meant as a `data:` URL (as the URL parser reads the
+/// scheme: surrounding spaces ignored, any case).
+fn looks_like_data_url(href: &str) -> bool {
+    href.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control())
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
 }
 
 /// Whether resvg can draw `image`: usvg's resolvers accept a raster image
@@ -1044,6 +1135,71 @@ mod tests {
         let (w, centre) = draw(cache.join("site.svg").display().to_string());
         assert_eq!((w, centre), (Vec::new(), [0, 0, 0, 255]));
         assert_eq!(r.inline.len(), 2, "each markup loaded once");
+    }
+
+    /// An embedded image whose `data:` text does not decode (Base64 cut
+    /// short, a stray character, no comma) is dropped by usvg before any
+    /// resolver sees it: it is reported all the same, in markup, in a local
+    /// SVG and in an SVG embedded in either, but not in a downloaded SVG.
+    #[test]
+    fn undecodable_data_urls_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let text = base64(&png);
+        // One character past a whole group: no Base64 decoder accepts it.
+        let cut = &text[..text.len() / 4 * 4 - 3];
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        let broken = [
+            format!("data:image/png;base64,{cut}"),
+            format!("data:image/png;base64,{}!", &text[..8]),
+            "data:image/png;base64".to_string(),
+        ];
+        let nested = format!(
+            "data:image/svg+xml;base64,{}",
+            base64(svg(&broken[0]).as_bytes())
+        );
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        let whole = format!("data:image/png;base64,{text}");
+        assert_eq!(draw(svg(&whole)), Vec::<String>::new());
+        for (i, href) in broken.iter().chain([&nested]).enumerate() {
+            let w = draw(svg(href));
+            assert!(
+                w.len() == 1 && w[0].contains("image intégrée"),
+                "markup {i}: {w:?}"
+            );
+            let name = format!("icone-{i}.svg");
+            std::fs::write(profile.join(&name), svg(href)).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("image intégrée"),
+                "file {i}: {w:?}"
+            );
+            let site = cache.join(&name);
+            std::fs::write(&site, svg(href)).unwrap();
+            assert_eq!(draw(site.display().to_string()), Vec::<String>::new());
+        }
+        assert!(draw(svg(&broken[0]))[0].contains("image/png"));
     }
 
     fn base64(data: &[u8]) -> String {

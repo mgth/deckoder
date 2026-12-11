@@ -600,6 +600,12 @@ fn set_aside(
     let mode = meta
         .as_ref()
         .map_or(0o644, |m| m.permissions().mode() & 0o777);
+    // A generator never saved may be archived before anything else was
+    // written in its directory, in a profile that has none yet. `confined`
+    // has checked that it is the profile's own (and no link).
+    if let Some(dir) = script.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     for i in 0..1000 {
         let mut bak = script.as_os_str().to_owned();
         bak.push(if i == 0 {
@@ -1354,6 +1360,22 @@ mod tests {
         save_all(&mut d, &mut s).unwrap();
         assert_eq!(read(tmp.path(), "layers/Neuf.luau.bak"), typed);
         assert!(!tmp.path().join("layers/Neuf.luau").exists());
+        assert!(tmp.path().join("layers/Neuf.toml").exists());
+        assert!(!s.is_dirty() && !d.is_dirty());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+
+        // The same in a new profile, which has no layers/ directory yet.
+        let (tmp, mut d) = doc();
+        std::fs::remove_dir_all(tmp.path().join("layers")).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        save_all(&mut d, &mut s).unwrap();
+        assert!(!tmp.path().join("layers").exists());
+        new_generated(&mut d, &mut s, "Neuf", typed);
+        convert(&mut d, "Neuf");
+        save_all(&mut d, &mut s).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Neuf.luau.bak"), typed);
         assert!(tmp.path().join("layers/Neuf.toml").exists());
         assert!(!s.is_dirty() && !d.is_dirty());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);

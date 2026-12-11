@@ -689,6 +689,15 @@ impl ScriptHost {
         std::mem::take(&mut self.shared.effects.borrow_mut())
     }
 
+    /// Whether the key at `pos` of `layer` got `press` and has had neither
+    /// `release` nor `cancel` since; a press called off by a rebuild or a
+    /// removal of its binding is no longer held.
+    pub fn is_held(&self, layer: &str, pos: Pos) -> bool {
+        self.instances
+            .get(&(layer.to_owned(), pos))
+            .is_some_and(|i| i.held)
+    }
+
     /// What the script sets on top of the button's appearance.
     pub fn overlay(&self, layer: &str, pos: Pos) -> Option<&Appearance> {
         self.instances

@@ -62,6 +62,18 @@ impl Grid {
     }
 }
 
+/// A key held down: the button of `layer` that got the press, and the input
+/// that pressed it.
+struct Held {
+    layer: String,
+    /// The button's script, which gets the release or `cancel`.
+    scripted: bool,
+    /// The action it ran: a key without a script is the same key as long as
+    /// it runs the same action.
+    action: Option<Action>,
+    input: Input,
+}
+
 pub struct Engine {
     /// The profile with its generated layers filled in.
     profile: Profile,
@@ -100,10 +112,10 @@ pub struct Engine {
     generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
     /// The rest of sequences paused by a `wait`, and when to resume them.
     waiting: Vec<(Instant, VecDeque<Action>)>,
-    /// Script keys held down: the layer whose key got the press, which gets
-    /// the release even if another layer covers the key meanwhile, and the
-    /// input that pressed it, whose release alone ends the press.
-    pressed: HashMap<Pos, (String, Input)>,
+    /// Keys held down, by position: the key that got the press, which gets
+    /// the release even if another layer covers it meanwhile, and the input
+    /// that pressed it, whose release alone ends the press.
+    pressed: HashMap<Pos, Held>,
     /// Icons of the sites that keys without an icon open.
     favicons: Rc<Favicons>,
 }
@@ -466,6 +478,7 @@ impl Engine {
         };
         let visible = self.stack.visible();
         self.scripts.sync(&bindings, &read, &visible);
+        self.forget_gone_presses();
         // A secret not found, e.g. in a locked keyring, is looked for again later.
         self.secrets_retry = self
             .scripts
@@ -624,6 +637,25 @@ impl Engine {
         self.image_for(hash, Some(appearance), false).clone()
     }
 
+    /// Forgets the presses of keys that are no longer the ones pressed: a
+    /// script key whose binding was rebuilt or removed (its press was called
+    /// off by the scripts' sync), a key without a script removed, given a
+    /// script or another action. The key is free for any input; the release of
+    /// the input that pressed it ends nothing.
+    fn forget_gone_presses(&mut self) {
+        let (profile, scripts) = (&self.profile, &self.scripts);
+        self.pressed.retain(|pos, held| {
+            if held.scripted {
+                return scripts.is_held(&held.layer, *pos);
+            }
+            profile
+                .layers
+                .get(&held.layer)
+                .and_then(|l| l.buttons.get(pos))
+                .is_some_and(|b| b.script.is_none() && b.action == held.action)
+        });
+    }
+
     /// A key of the deck went down, by device index.
     pub fn key_down(&mut self, index: usize) {
         if index < self.grid.key_count() {
@@ -649,41 +681,47 @@ impl Engine {
     }
 
     /// Runs the action of the key shown at `pos`, then its script's `press`;
-    /// the press is `input`'s until it releases it. While another input holds
-    /// a script key at `pos`, its presses there are ignored: the key is
-    /// already down, and only the input holding it ends that press.
+    /// the press is `input`'s until it releases it, script or not. While
+    /// another input holds the key at `pos`, its presses there are ignored:
+    /// the key is already down, and only the input holding it ends that
+    /// press. The same input pressing again without its release (a key-up
+    /// lost) calls off the key it pressed first, whatever is shown there now.
     pub fn press_from(&mut self, input: Input, pos: Pos) {
         if self.locked {
             return;
         }
-        if let Some((_, holder)) = self.pressed.get(&pos)
-            && *holder != input
+        if let Some(held) = self.pressed.get(&pos)
+            && held.input != input
         {
-            tracing::debug!("touche {pos} déjà tenue par {holder:?} : appui de {input:?} ignoré");
+            tracing::debug!(
+                "touche {pos} déjà tenue par {:?} : appui de {input:?} ignoré",
+                held.input
+            );
             return;
         }
-        let (action, script_layer) = match self.stack.resolve(&self.profile, pos) {
+        // No release was seen: the earlier press is called off, not released.
+        self.cancel_where(|i| i == input, Some(pos));
+        let held = match self.stack.resolve(&self.profile, pos) {
             Cell::Button { button, layer } => {
                 tracing::debug!("touche {pos} → calque « {} »", layer.name);
-                (
-                    button.action.clone(),
-                    button.script.as_ref().map(|_| layer.name.clone()),
-                )
+                Some(Held {
+                    layer: layer.name.clone(),
+                    scripted: button.script.is_some(),
+                    action: button.action.clone(),
+                    input,
+                })
             }
-            _ => (None, None),
+            _ => None,
         };
+        let Some(held) = held else {
+            return;
+        };
+        let (layer, scripted, action) = (held.layer.clone(), held.scripted, held.action.clone());
+        self.pressed.insert(pos, held);
         if let Some(action) = action {
             self.run(&action);
         }
-        if let Some(layer) = script_layer {
-            // The same input pressing again without its release (a key-up
-            // lost): the earlier press is called off, not released, since no
-            // release was seen.
-            if let Some((held, _)) = self.pressed.remove(&pos) {
-                let visible = self.stack.visible();
-                self.scripts.cancel(&held, pos, &visible);
-            }
-            self.pressed.insert(pos, (layer.clone(), input));
+        if scripted {
             let visible = self.stack.visible();
             self.scripts.press(&layer, pos, &visible);
             self.apply_script_effects();
@@ -693,21 +731,17 @@ impl Engine {
     /// `input` released `pos`: calls the `release` of the script whose key got
     /// its press there, even if another layer shows there now. Nothing if the
     /// press there is another input's, e.g. the editor's while the deck's own
-    /// press of that key was ended by it.
+    /// press of that key was ignored.
     pub fn release_from(&mut self, input: Input, pos: Pos) {
-        let Some(layer) = self.take_press(pos, |i| i == input) else {
-            return;
-        };
-        let visible = self.stack.visible();
-        self.scripts.release(&layer, pos, &visible);
-        self.apply_script_effects();
-    }
-
-    /// The press held at `pos` if `owned` accepts its input, now forgotten.
-    fn take_press(&mut self, pos: Pos, owned: impl Fn(Input) -> bool) -> Option<String> {
         match self.pressed.get(&pos) {
-            Some((_, i)) if owned(*i) => self.pressed.remove(&pos).map(|(l, _)| l),
-            _ => None,
+            Some(held) if held.input == input => {}
+            _ => return,
+        }
+        let held = self.pressed.remove(&pos).expect("checked above");
+        if held.scripted {
+            let visible = self.stack.visible();
+            self.scripts.release(&held.layer, pos, &visible);
+            self.apply_script_effects();
         }
     }
 
@@ -715,31 +749,38 @@ impl Engine {
     /// them went away or the deck was unplugged: their scripts get `cancel`
     /// instead of `release`. Other inputs keep theirs.
     pub fn cancel_from(&mut self, input: Input) {
-        self.cancel_where(|i| i == input);
+        self.cancel_where(|i| i == input, None);
     }
 
     /// Calls off every press held, e.g. when the session locks: no script stays
     /// in a long press, and none acts as if its key were released; each gets
     /// `cancel` instead of `release`.
     pub fn release_all(&mut self) {
-        self.cancel_where(|_| true);
+        self.cancel_where(|_| true, None);
     }
 
-    fn cancel_where(&mut self, owned: impl Fn(Input) -> bool) {
+    /// Calls off the presses held by an input `owned` accepts, at `only` or
+    /// everywhere: their scripts get `cancel`.
+    fn cancel_where(&mut self, owned: impl Fn(Input) -> bool, only: Option<Pos>) {
         let mut held: Vec<Pos> = self
             .pressed
             .iter()
-            .filter(|(_, (_, i))| owned(*i))
+            .filter(|(pos, h)| owned(h.input) && only.is_none_or(|p| p == **pos))
             .map(|(pos, _)| *pos)
             .collect();
         held.sort();
         let visible = self.stack.visible();
+        let mut cancelled = false;
         for pos in held {
-            if let Some(layer) = self.take_press(pos, &owned) {
-                self.scripts.cancel(&layer, pos, &visible);
+            let h = self.pressed.remove(&pos).expect("listed above");
+            if h.scripted {
+                self.scripts.cancel(&h.layer, pos, &visible);
+                cancelled = true;
             }
         }
-        self.apply_script_effects();
+        if cancelled {
+            self.apply_script_effects();
+        }
     }
 
     /// The script problem of the key shown at `pos`.
@@ -1720,6 +1761,138 @@ mod tests {
         assert_eq!(changes(&rec), 2);
         e.release(at);
         assert_eq!(changes(&rec), 3);
+    }
+
+    /// A key without a script is held too: while the deck holds a launcher,
+    /// the editor's press of it launches nothing; once released, it does.
+    #[test]
+    fn held_launchers_belong_to_their_input() {
+        let (mut e, rec) = engine();
+        let at: Pos = "1,1".parse().unwrap();
+        let launched = |rec: &RecordingPlatform| rec.launched.lock().unwrap().len();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 1);
+        e.press_from(editor, at);
+        e.release_from(editor, at);
+        assert_eq!(launched(&rec), 1, "the deck holds it");
+        e.release_from(deck, at);
+        e.press_from(editor, at);
+        assert_eq!(launched(&rec), 2, "free again");
+        // The other way round.
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 2, "the editor holds it");
+        e.release_from(editor, at);
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 3);
+    }
+
+    /// The deck pressing again without its key-up where its first press showed
+    /// a layer with a plain key: the script key under it, which got the first
+    /// press, has it called off; the key-up reaches the plain key it pressed
+    /// the second time, not the script.
+    #[test]
+    fn repeats_call_off_the_press_under_an_overlay() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("bas".into()),
+                ..Default::default()
+            },
+        );
+        let mut top = Layer {
+            name: "Haut".into(),
+            ..Default::default()
+        };
+        top.buttons.insert(
+            at,
+            Button {
+                appearance: Appearance {
+                    text: Some("H".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        p.layers.insert("Haut".into(), top);
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([(
+            "bas".to_string(),
+            r#"return {
+                init = function(key) key.state.c = 0 end,
+                press = function(key) deck.show("Haut") end,
+                release = function(key) deck.keys("ctrl+v") end,
+                cancel = function(key) key.state.c += 1 end,
+                tick = function(key) key.text = tostring(key.state.c) end,
+            }"#
+            .to_string(),
+        )]));
+        e.press(at);
+        assert!(e.stack().is_visible("Haut"));
+        e.press(at);
+        e.release(at);
+        e.tick(Instant::now());
+        assert!(rec.keys.lock().unwrap().is_empty(), "no release of bas");
+        assert_eq!(
+            e.scripts
+                .overlay("Main", at)
+                .and_then(|o| o.text.clone())
+                .as_deref(),
+            Some("1"),
+            "its press was called off"
+        );
+    }
+
+    /// A held script key whose binding goes (new code, or another button in
+    /// its place) has its press called off: the key is free, the editor's
+    /// press of the new key acts and is its own to release.
+    #[test]
+    fn replaced_held_keys_are_free() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(Shared(rec.clone())));
+        let src = |n: u32| {
+            format!(
+                "return {{ press = function(key) deck.keys('p{n}') end, \
+                 release = function(key) deck.keys('r{n}') end }}"
+            )
+        };
+        let keys = |rec: &RecordingPlatform| rec.keys.lock().unwrap().clone();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        e.set_script_sources(HashMap::from([("s".to_string(), src(1))]));
+        e.press_from(deck, at);
+        e.set_script_sources(HashMap::from([("s".to_string(), src(2))]));
+        e.press_from(editor, at);
+        e.release_from(deck, at);
+        e.release_from(editor, at);
+        assert_eq!(keys(&rec), ["p1", "p2", "r2"]);
+        // Replaced by a launcher.
+        e.press_from(deck, at);
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            button(Action::Launch {
+                program: "kate".into(),
+                args: vec![],
+                mode: Default::default(),
+                working_dir: None,
+            }),
+        );
+        e.reload(p);
+        e.press_from(editor, at);
+        assert_eq!(rec.launched.lock().unwrap().len(), 1, "the launcher acts");
+        e.release_from(deck, at);
+        assert_eq!(keys(&rec), ["p1", "p2", "r2", "p2"]);
     }
 
     /// The release goes to the script key that got the press, even when the

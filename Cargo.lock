@@ -819,6 +819,7 @@ dependencies = [
 name = "deckoder-render"
 version = "0.1.0"
 dependencies = [
+ "data-url",
  "deckoder-model",
  "freedesktop-icons",
  "gif",
