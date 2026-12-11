@@ -115,6 +115,9 @@ pub struct EditorApp {
     live_stack_version: u64,
     fs_rx: Receiver<notify::Result<notify::Event>>,
     _watcher: Option<notify::RecommendedWatcher>,
+    /// The directory the watch is on (device, inode): replaced under the
+    /// same name, it is watched anew.
+    watched: Option<(u64, u64)>,
     /// The files of the profile as the editor last read or wrote them.
     known: Snapshot,
     /// A change made elsewhere waits for the user's choice (banner); the
@@ -181,6 +184,7 @@ impl EditorApp {
             live_stack_version: 0,
             fs_rx,
             _watcher: watcher,
+            watched: None,
             known: Snapshot::default(),
             disk_changed: false,
             conflicts: Vec::new(),
@@ -192,6 +196,7 @@ impl EditorApp {
             pressed: None,
         };
         app.known = Snapshot::scan(&app.dir);
+        app.watched = dir_id(&app.dir);
         app.pick_edit_layer();
         if !app.dir.exists() {
             app.info(msg!("status.new_profile", dir = app.dir.display()));
@@ -531,11 +536,10 @@ impl EditorApp {
         if self.doc.take_restored() | listed {
             self.engine.reload(self.doc.profile.clone());
         }
-        // A new profile: its directory exists now.
-        if self._watcher.is_none() {
-            let (tx, rx) = channel();
-            self._watcher = watch(&self.dir, tx);
-            self.fs_rx = rx;
+        // A new profile: its directory exists now; or another directory
+        // took its place.
+        if self._watcher.is_none() || self.watched != dir_id(&self.dir) {
+            self.rewatch();
         }
     }
 
@@ -584,7 +588,20 @@ impl EditorApp {
     /// to keep. Any other change is taken at once (true): the profile read
     /// again if nothing is pending, else only the files that changed merged
     /// into it; scripts without unsaved text follow too.
+    /// Watches the profile directory as it is now.
+    fn rewatch(&mut self) {
+        let (tx, rx) = channel();
+        self._watcher = watch(&self.dir, tx);
+        self.fs_rx = rx;
+        self.watched = dir_id(&self.dir);
+    }
+
     fn check_disk(&mut self) -> bool {
+        // Another directory under the same name: the watch follows it, even
+        // when nothing differs in it.
+        if self._watcher.is_some() && self.dir.exists() && self.watched != dir_id(&self.dir) {
+            self.rewatch();
+        }
         let now = Snapshot::scan(&self.dir);
         let diff = self.known.diff(&now);
         if diff.is_empty() {
@@ -600,6 +617,7 @@ impl EditorApp {
             // Watching where the directory went: watched again once it is
             // made anew (after_write).
             self._watcher = None;
+            self.watched = None;
             self.show_conflicts(diff);
             self.error(msg!("status.dir_gone", dir = self.dir.display()));
             return false;
@@ -767,18 +785,11 @@ impl EditorApp {
         self.known.learn(&self.dir, &resolved);
         self.kept_mine.extend(by_save.iter().cloned());
         self.doc.force(layers, settings);
-        // What the save has to write, to name it if it fails.
-        let mut pending: Vec<PathBuf> = self
-            .doc
-            .pending_layers()
-            .iter()
-            .map(|n| Path::new(deckoder_model::LAYERS_DIR).join(format!("{n}.toml")))
-            .collect();
-        if self.doc.settings_pending() {
-            pending.push(PathBuf::from(deckoder_model::DECK_FILE));
-        }
         let saved = self.doc.save(&HashMap::new());
         self.after_write();
+        // Errors of the profile as a whole: shown, never taken for files in
+        // conflict (those are written over on the next choice).
+        let mut diag: Vec<String> = Vec::new();
         match saved {
             Ok(_) => {
                 for p in &by_save {
@@ -786,20 +797,8 @@ impl EditorApp {
                 }
             }
             Err(e) => {
-                let why = e.to_string();
+                diag.push(format!("{} : {e}", self.dir.display()));
                 self.save_failed(e);
-                // The files the save had to write: those kept here, else
-                // the other pending ones (deck.toml…).
-                let named = if by_save.is_empty() {
-                    &pending
-                } else {
-                    &by_save
-                };
-                failed.extend(named.iter().map(|p| (p.clone(), why.clone())));
-                // Never a success: the profile as a whole if nothing is named.
-                if named.is_empty() {
-                    failed.push((PathBuf::from("."), why));
-                }
             }
         }
         // Whatever else changed on disk, as usual; open scripts and the
@@ -809,17 +808,22 @@ impl EditorApp {
         self.scripts.refresh_from_disk(&self.doc.profile);
         self.engine.reload(self.doc.profile.clone());
         if let Err(e) = Profile::load(&self.dir) {
-            failed.push((PathBuf::from(deckoder_model::DECK_FILE), e.to_string()));
+            diag.push(e.to_string());
         }
-        if !failed.is_empty() {
+        if !failed.is_empty() || !diag.is_empty() {
+            // Only files in conflict: those the user chose to keep.
             let mut all: Vec<PathBuf> = failed.iter().map(|(p, _)| p.clone()).collect();
+            all.extend(self.kept_mine.iter().cloned());
             all.extend(self.conflicts.iter().cloned());
             all.sort();
             all.dedup();
-            self.show_conflicts(all);
+            if !all.is_empty() {
+                self.show_conflicts(all);
+            }
             let why: Vec<String> = failed
                 .iter()
                 .map(|(p, e)| format!("{} : {e}", p.display()))
+                .chain(diag)
                 .collect();
             self.error(msg!("status.kept_not_written", files = why.join(" ; ")));
             return false;
@@ -868,9 +872,7 @@ impl EditorApp {
     fn after_reload(&mut self) {
         // Watched afresh: the directory may have been moved away and back,
         // or replaced, since the watch was set.
-        let (tx, rx) = channel();
-        self._watcher = watch(&self.dir, tx);
-        self.fs_rx = rx;
+        self.rewatch();
         self.blocked = None;
         self.clear_conflicts();
         self.kept_mine.clear();
@@ -911,9 +913,7 @@ impl EditorApp {
                 self.scripts = Scripts::default();
                 self.blocked = None;
                 self.dir = dir;
-                let (tx, rx) = channel();
-                self._watcher = watch(&self.dir, tx);
-                self.fs_rx = rx;
+                self.rewatch();
                 (self.engine, self.recorder) =
                     preview_engine(&self.doc.profile, self.grid, self.favicon_dir.clone());
                 self.textures = vec![None; self.grid.key_count()];
@@ -2468,6 +2468,20 @@ fn empty_profile(dir: &Path) -> Profile {
     p
 }
 
+/// Identity of a directory (device, inode), where the platform has one.
+fn dir_id(dir: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
 fn watch(
     dir: &Path,
     tx: std::sync::mpsc::Sender<notify::Result<notify::Event>>,
@@ -2987,6 +3001,78 @@ mod tests {
 
     /// « Garder les miennes » writes the editor's version onto the text it
     /// last read: comments and unknown keys stay.
+    /// Errors of the save are no files in conflict: a retry never writes a
+    /// renamed layer over an empty base.
+    #[test]
+    fn failed_keep_lists_only_the_conflicts() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let main = a.path().join("layers/Main.toml");
+        std::fs::write(
+            &main,
+            "# à garder\nperso = 1\n[buttons.\"1,1\"]\nscript = \"compteur\"\n",
+        )
+        .unwrap();
+        let mut app = editor(a.path(), &sockets);
+        let p = app.doc.profile.clone();
+        app.scripts.open(&p, "compteur").unwrap();
+        app.scripts.set_text("compteur", "-- à moi\nreturn {}\n");
+        app.rename_layer("Main", "Autre").unwrap();
+        std::fs::write(
+            a.path().join("scripts/compteur.luau"),
+            "-- autre\nreturn {}\n",
+        )
+        .unwrap();
+        assert!(!app.check_disk());
+        let layers = a.path().join("layers");
+        let mode = |m| <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(m);
+        std::fs::set_permissions(&layers, mode(0o555)).unwrap();
+        assert!(!app.keep_mine());
+        assert!(!app.keep_mine());
+        assert!(
+            !app.conflicts.iter().any(|p| p.ends_with("Autre.toml")),
+            "{:?}",
+            app.conflicts
+        );
+        std::fs::set_permissions(&layers, mode(0o755)).unwrap();
+        assert!(app.keep_mine());
+        let text = std::fs::read_to_string(layers.join("Autre.toml")).unwrap();
+        assert!(
+            text.contains("# à garder") && text.contains("perso = 1"),
+            "{text}"
+        );
+    }
+
+    /// Another directory under the profile's name is watched in its turn,
+    /// even with nothing changed in it.
+    #[test]
+    fn replaced_directory_is_watched() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let mut app = editor(a.path(), &sockets);
+        let old = a.path().with_extension("ancien");
+        std::fs::rename(a.path(), &old).unwrap();
+        copy_dir(&old, a.path());
+        assert_ne!(app.watched, dir_id(a.path()));
+        app.check_disk();
+        assert_eq!(app.watched, dir_id(a.path()));
+        assert!(app._watcher.is_some());
+        std::fs::remove_dir_all(&old).unwrap();
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let dest = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_dir(&e.path(), &dest);
+            } else {
+                std::fs::copy(e.path(), dest).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn keeping_mine_keeps_comments() {
         let sockets = tempfile::tempdir().unwrap();
