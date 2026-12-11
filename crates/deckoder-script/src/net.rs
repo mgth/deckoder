@@ -629,6 +629,9 @@ mod tests {
     }
 
     /// Answers each connection with `answer(request head)`, until dropped.
+    /// Answers each connection once, then closes it: every answer must say
+    /// `Connection: close`, or the client may send its next request (a
+    /// redirect) on the closed connection and fail now and then.
     fn http_server(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> u16 {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -677,9 +680,9 @@ mod tests {
                 .unwrap_or_default()
                 .to_owned();
             match path.as_str() {
-                "/ici" => "HTTP/1.1 302 Found\r\nLocation: /la\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                "/ici" => "HTTP/1.1 302 Found\r\nLocation: /la\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
                 "/ailleurs" => format!(
-                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\n\r\n"
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 ),
                 _ => format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n{}",
@@ -715,10 +718,10 @@ mod tests {
             let path = head.split_whitespace().nth(1).unwrap_or_default();
             match path {
                 "/api/items?page=1" => {
-                    "HTTP/1.1 302 Found\r\nLocation: ?page=2\r\nContent-Length: 0\r\n\r\n".into()
+                    "HTTP/1.1 302 Found\r\nLocation: ?page=2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
                 }
                 "/api/items?page=2" => {
-                    "HTTP/1.1 302 Found\r\nLocation: /a//b\r\nContent-Length: 0\r\n\r\n".into()
+                    "HTTP/1.1 302 Found\r\nLocation: /a//b\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
                 }
                 _ => format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{path}",
