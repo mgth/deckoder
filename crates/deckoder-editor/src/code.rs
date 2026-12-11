@@ -165,11 +165,7 @@ impl Scripts {
 
     /// A new script from the template, opened in the code panel.
     pub fn create(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
-        // The name goes into the template's Luau string as is.
-        let plain = name
-            .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '));
-        if !valid_layer_name(name) || !plain {
+        if !valid_layer_name(name) || name.contains('.') {
             return Err("nom invalide : lettres, chiffres, tirets".into());
         }
         if self.buffers.contains_key(name) || script_file(profile, name)?.exists() {
@@ -226,7 +222,15 @@ impl Scripts {
         if std::fs::symlink_metadata(&path).is_ok() {
             return Ok(());
         }
-        let text = b.text.clone();
+        // The last saved text, or the template: a draft kept from before is
+        // published by Ctrl+S only.
+        let text = b.saved.clone().unwrap_or_else(|| {
+            if name.starts_with(&format!("{LAYERS_DIR}/")) {
+                LAYER_TEMPLATE.to_owned()
+            } else {
+                template(name)
+            }
+        });
         let write = || -> std::io::Result<()> {
             std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
             let mut f = std::fs::OpenOptions::new()
@@ -388,14 +392,34 @@ impl Scripts {
 
     /// Follows files changed on disk, for the scripts without unsaved text.
     pub fn refresh_from_disk(&mut self, profile: &Profile) {
-        for (name, b) in &mut self.buffers {
-            if !b.is_dirty()
-                && let Ok(Ok(text)) = script_file(profile, name).map(std::fs::read_to_string)
-            {
-                b.saved = Some(text.clone());
-                b.text = text;
-                b.error = None;
+        // A script without unsaved text that is gone is closed: its old
+        // text would come back with the next Ctrl+S. One that no longer
+        // reads shows why, and is never written.
+        self.buffers.retain(|name, b| {
+            if b.is_dirty() {
+                return true;
             }
+            match script_file(profile, name).map(std::fs::read_to_string) {
+                Ok(Ok(text)) => {
+                    b.saved = Some(text.clone());
+                    b.text = text;
+                    b.error = None;
+                    true
+                }
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(Err(e)) => {
+                    b.error = Some(format!("{} : {e}", script_display(name)));
+                    true
+                }
+                Err(_) => true,
+            }
+        });
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|n| !self.buffers.contains_key(n))
+        {
+            self.open = None;
         }
     }
 }
@@ -446,8 +470,15 @@ return {
 
 /// Text of a new script.
 pub fn template(name: &str) -> String {
+    // The name, in a comment and in a Luau string.
+    let comment = name.replace(['\n', '\r'], " ");
+    let quoted = name
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r");
     format!(
-        r#"-- {name} : décrivez ici ce que fait la touche.
+        r#"-- {comment} : décrivez ici ce que fait la touche.
 -- Ctrl+S enregistre ; deckoderd recharge le script aussitôt.
 
 return {{
@@ -464,7 +495,7 @@ return {{
 
     -- Dessine la touche : après init, chaque appui et toutes les `every` secondes.
     tick = function(key, dt)
-        key.text = "{name}\n" .. key.state.n
+        key.text = "{quoted}\n" .. key.state.n
         key.text_position = "center"
     end,
 }}
@@ -1637,5 +1668,36 @@ mod tests {
         assert_eq!(profile.script_names(), ["neuf"]);
         assert!(s.create(&profile, "neuf").is_err());
         assert!(s.create(&profile, "../x").is_err());
+        // Names the profile takes are taken, quoted in the template.
+        for name in ["volume+", "l'heure", "dit \"oui\""] {
+            s.create(&profile, name).unwrap();
+            let text = std::fs::read_to_string(script_file(&profile, name).unwrap()).unwrap();
+            assert!(
+                deckoder_script::describe(name, &text).is_ok(),
+                "{name}: {text}"
+            );
+        }
+    }
+
+    /// A generator written at creation gets its last saved text or the
+    /// template, never a draft kept from before: that one waits for Ctrl+S.
+    #[test]
+    fn new_file_is_never_a_draft() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            dir: tmp.path().into(),
+            settings: Default::default(),
+            layers: Default::default(),
+        };
+        let mut s = Scripts::default();
+        s.open(&profile, "layers/Gen").unwrap();
+        s.set_text("layers/Gen", "return {");
+        s.write_new_file(&profile, "layers/Gen").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("layers/Gen.luau")).unwrap(),
+            LAYER_TEMPLATE
+        );
+        assert!(s.is_dirty());
+        assert!(deckoder_script::describe("x", "return {").is_err());
     }
 }

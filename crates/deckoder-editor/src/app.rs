@@ -598,6 +598,32 @@ impl EditorApp {
             }
             return self.kept_mine.is_empty();
         }
+        // The directory of an open profile gone: nothing to merge, the
+        // document and its history stay until the user chooses.
+        if !self.dir.exists() && !self.doc.is_new() {
+            self.show_conflicts(diff);
+            self.error(format!("{} n'existe plus", self.dir.display()));
+            return false;
+        }
+        // The profile did not read: the document is a stand-in, replaced
+        // whole by the profile once it reads.
+        if self.blocked.is_some() {
+            match open_document(&self.dir) {
+                Ok(d) => {
+                    self.doc = d;
+                    self.scripts.discard_changes(&self.doc.profile);
+                    self.engine.reload(self.doc.profile.clone());
+                    self.after_reload();
+                    self.info("Le profil se lit de nouveau : rechargé");
+                    return true;
+                }
+                Err(e) => {
+                    self.blocked = Some(e);
+                    self.known = now;
+                    return false;
+                }
+            }
+        }
         let conflicts = self.conflicts_in(&diff);
         if !conflicts.is_empty() {
             self.show_conflicts(conflicts);
@@ -670,20 +696,22 @@ impl EditorApp {
         let mut resolved = Vec::new();
         let mut by_save = Vec::new();
         let mut layers = Vec::new();
-        let mut settings = false;
+        let mut settings = None;
         let written = |n: &str, p: &Profile| p.layers.get(n).is_some_and(|l| !l.generated);
         let generated = |l: Option<&deckoder_model::Layer>| l.is_some_and(|l| l.generated);
         for path in &shown {
             let full = self.dir.join(path);
             let io = |r: std::io::Result<()>| r.map_err(|e| e.to_string());
             let done = match classify(path) {
+                // Onto the text the editor last read: its comments and
+                // unknown keys stay, nothing of the other version does.
                 Changed::Settings => {
-                    settings = true;
+                    settings = Some(self.known.toml(path).map(str::to_owned));
                     by_save.push(path.clone());
                     continue;
                 }
                 Changed::Layer(n) if written(n, &profile) => {
-                    layers.push(n.to_owned());
+                    layers.push((n.to_owned(), self.known.toml(path).map(str::to_owned)));
                     by_save.push(path.clone());
                     continue;
                 }
@@ -694,7 +722,12 @@ impl EditorApp {
                     continue;
                 }
                 Changed::Layer(_) => io(doc::put_aside(&self.dir, &full).map(drop)),
-                Changed::Generator(l) if dirty.contains(&code::layer_script(l)) => {
+                // A generator only while its layer is generated: a draft
+                // left by a conversion is no file of the profile.
+                Changed::Generator(l)
+                    if generated(profile.layers.get(l))
+                        && dirty.contains(&code::layer_script(l)) =>
+                {
                     self.scripts.save_one(&profile, &code::layer_script(l))
                 }
                 Changed::Generator(l) if generated(profile.layers.get(l)) => {
@@ -715,8 +748,15 @@ impl EditorApp {
                 _ => Ok(()),
             };
             match done {
-                Ok(()) => resolved.push(path.clone()),
-                Err(e) => failed.push((path.clone(), e)),
+                Ok(()) => {
+                    self.kept_mine.remove(path);
+                    resolved.push(path.clone());
+                }
+                Err(e) => {
+                    // Still the user's choice: in conflict until written.
+                    self.kept_mine.insert(path.clone());
+                    failed.push((path.clone(), e));
+                }
             }
         }
         self.known.learn(&self.dir, &resolved);
@@ -735,9 +775,12 @@ impl EditorApp {
                 failed.extend(by_save.iter().map(|p| (p.clone(), "non enregistré".into())));
             }
         }
-        // Whatever else changed on disk, as usual.
+        // Whatever else changed on disk, as usual; open scripts and the
+        // preview follow what is there now (backups listed included).
         self.clear_conflicts();
         let rest = self.check_disk();
+        self.scripts.refresh_from_disk(&self.doc.profile);
+        self.engine.reload(self.doc.profile.clone());
         if let Err(e) = Profile::load(&self.dir) {
             failed.push((PathBuf::from(deckoder_model::DECK_FILE), e.to_string()));
         }
@@ -753,6 +796,10 @@ impl EditorApp {
                 .collect();
             self.error(format!("Version gardée non écrite : {}", why.join(" ; ")));
             return false;
+        }
+        if rest {
+            self.save_failed = false;
+            self.info("Votre version est enregistrée");
         }
         rest
     }
@@ -2254,7 +2301,7 @@ impl eframe::App for EditorApp {
                     }
                     if ui
                         .button("Garder les miennes")
-                        .on_hover_text("Votre version des fichiers modifiés ailleurs est enregistrée par-dessus ; le texte non enregistré des scripts l'est par Ctrl+S")
+                        .on_hover_text("Écrit tout de suite votre version des fichiers modifiés ailleurs, y compris le texte non enregistré des scripts en conflit, que le démon prend aussitôt ; un fichier dont l'éditeur n'a pas de version est mis de côté (.bak)")
                         .clicked()
                     {
                         self.keep_mine();
@@ -2851,5 +2898,80 @@ mod tests {
         assert!(a.path().join("layers/Gen.luau.bak").exists());
         assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
         assert!(!app.disk_changed);
+    }
+
+    /// A profile that did not read at opening is read whole once repaired:
+    /// the stand-in document never reaches the disk.
+    #[test]
+    fn repaired_profile_is_read_whole() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let bad = a.path().join("layers/Autre.toml");
+        std::fs::write(&bad, "pas du toml [").unwrap();
+        let mut app = editor(a.path(), &sockets);
+        assert!(app.blocked.is_some());
+        std::fs::write(&bad, "").unwrap();
+        assert!(app.check_disk());
+        assert!(app.blocked.is_none());
+        assert_eq!(app.doc.profile, Profile::load(a.path()).unwrap());
+        app.edit("", |p| p.settings.stack.clear());
+        assert!(app.flush());
+        let disk = Profile::load(a.path()).unwrap();
+        assert_eq!(disk.layers["Main"].buttons.len(), 1);
+    }
+
+    /// « Garder les miennes » writes the editor's version onto the text it
+    /// last read: comments and unknown keys stay.
+    #[test]
+    fn keeping_mine_keeps_comments() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let main = a.path().join("layers/Main.toml");
+        std::fs::write(
+            &main,
+            "# à garder\nperso = 1\n[buttons.\"1,1\"]\nscript = \"compteur\"\n",
+        )
+        .unwrap();
+        let mut app = editor(a.path(), &sockets);
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = Some(Color::WHITE);
+        });
+        std::fs::write(
+            &main,
+            "# à garder\nperso = 1\n[buttons.\"1,1\"]\nscript = \"compteur\"\n[buttons.\"1,2\"]\n",
+        )
+        .unwrap();
+        assert!(!app.check_disk());
+        assert!(app.keep_mine());
+        let text = std::fs::read_to_string(&main).unwrap();
+        assert!(
+            text.contains("# à garder") && text.contains("perso = 1"),
+            "{text}"
+        );
+        assert!(!text.contains("1,2"), "{text}");
+        assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
+        assert!(!app.save_failed);
+    }
+
+    /// The watcher finds the directory of an open profile gone: nothing is
+    /// merged, the history stays.
+    #[test]
+    fn vanished_directory_is_not_merged() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let dir = a.path().join("profil");
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["layers", "scripts", "deck.toml"] {
+            std::fs::rename(a.path().join(f), dir.join(f)).unwrap();
+        }
+        let mut app = editor(&dir, &sockets);
+        app.edit("", |p| p.add_layer("Neuf").unwrap());
+        let mine = app.doc.profile.clone();
+        std::fs::rename(&dir, a.path().join("ailleurs")).unwrap();
+        assert!(!app.check_disk());
+        assert!(app.disk_changed);
+        assert_eq!(app.doc.profile, mine);
+        app.doc.undo();
+        assert!(app.doc.profile.layers.contains_key("Main"));
     }
 }

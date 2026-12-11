@@ -33,6 +33,9 @@ pub struct Snapshot {
     /// Text and permissions of the layer generators, by layer name: what an
     /// undo needs to write one again after it went away.
     generators: BTreeMap<String, (Vec<u8>, u32)>,
+    /// Text of the TOML files: the base the editor's version of a file in
+    /// conflict is written onto, comments and unknown keys included.
+    tomls: BTreeMap<PathBuf, String>,
 }
 
 impl Snapshot {
@@ -92,6 +95,10 @@ impl Snapshot {
                         if let Some(layer) = generator_layer(rel) {
                             self.generators
                                 .insert(layer.to_owned(), (bytes, mode & 0o777));
+                        } else if n.ends_with(".toml")
+                            && let Ok(text) = String::from_utf8(bytes)
+                        {
+                            self.tomls.insert(rel.to_owned(), text);
                         }
                         Entry::Text(h.finish(), mode)
                     }
@@ -101,10 +108,11 @@ impl Snapshot {
                 other()
             }
         });
-        if !matches!(entry, Some(Entry::Text(..)))
-            && let Some(layer) = generator_layer(rel)
-        {
-            self.generators.remove(layer);
+        if !matches!(entry, Some(Entry::Text(..))) {
+            if let Some(layer) = generator_layer(rel) {
+                self.generators.remove(layer);
+            }
+            self.tomls.remove(rel);
         }
         match &entry {
             Some(e) => self.files.insert(rel.to_owned(), e.clone()),
@@ -158,6 +166,11 @@ impl Snapshot {
     /// Text and permissions of the generator of layer `name`, as known.
     pub fn generator(&self, name: &str) -> Option<&(Vec<u8>, u32)> {
         self.generators.get(name)
+    }
+
+    /// The text of the TOML file `rel` as known.
+    pub fn toml(&self, rel: &Path) -> Option<&str> {
+        self.tomls.get(rel).map(String::as_str)
     }
 
     /// The generators known, by layer name.

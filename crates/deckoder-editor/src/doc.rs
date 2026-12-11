@@ -77,8 +77,9 @@ pub struct Document {
     archived_files: HashMap<u64, ArchivedFile>,
     /// Layers, and the settings, to write at the next save even if they look
     /// saved: the user kept their version over a change made on disk.
-    forced: HashSet<String>,
-    force_settings: bool,
+    /// With the text to write them onto (the version last read), if any.
+    forced: HashMap<String, Option<String>>,
+    force_settings: Option<Option<String>>,
     /// A save wrote generators back: the preview must read them again.
     restored: bool,
     /// Files of the profile that saves wrote, moved or removed since last
@@ -140,8 +141,8 @@ impl Document {
             archived: Vec::new(),
             save_at: None,
             archived_files: HashMap::new(),
-            forced: HashSet::new(),
-            force_settings: false,
+            forced: HashMap::new(),
+            force_settings: None,
             restored: false,
             touched: Vec::new(),
             on_disk: false,
@@ -224,13 +225,23 @@ impl Document {
     /// Writes these layers, and the settings if `settings`, at the next save,
     /// even if they look saved: the user keeps their version over what
     /// changed on disk.
-    pub fn force(&mut self, layers: impl IntoIterator<Item = String>, settings: bool) {
+    ///
+    /// Each comes with the text it is written onto: the version the editor
+    /// last read, whose comments and unknown keys stay; none, a whole new
+    /// file.
+    pub fn force(
+        &mut self,
+        layers: impl IntoIterator<Item = (String, Option<String>)>,
+        settings: Option<Option<String>>,
+    ) {
         self.forced.extend(
             layers
                 .into_iter()
-                .filter(|n| self.profile.layers.get(n).is_some_and(|l| !l.generated)),
+                .filter(|(n, _)| self.profile.layers.get(n).is_some_and(|l| !l.generated)),
         );
-        self.force_settings |= settings;
+        if settings.is_some() {
+            self.force_settings = settings;
+        }
         self.changed();
     }
 
@@ -254,7 +265,7 @@ impl Document {
             .filter(|n| {
                 self.profile.layers.get(*n) != self.saved.layers.get(*n)
                     || self.ids.get(*n) != self.saved_ids.get(*n)
-                    || self.forced.contains(*n)
+                    || self.forced.contains_key(*n)
             })
             .cloned()
             .collect()
@@ -262,7 +273,7 @@ impl Document {
 
     /// Whether the next save writes `deck.toml`.
     pub fn settings_pending(&self) -> bool {
-        self.force_settings || self.profile.settings != self.saved.settings
+        self.force_settings.is_some() || self.profile.settings != self.saved.settings
     }
 
     /// Takes changes made on disk to files no save of the editor is about to
@@ -278,13 +289,13 @@ impl Document {
             if old == new {
                 continue;
             }
-            let id = match self.saved_ids.get(name) {
-                Some(id) => *id,
-                None => {
-                    self.next_id += 1;
-                    self.next_id - 1
-                }
-            };
+            // The layer is found by identity in each state: it may have
+            // another name there (renamed since).
+            let saved_id = self.saved_ids.get(name).copied();
+            let id = saved_id.unwrap_or_else(|| {
+                self.next_id += 1;
+                self.next_id - 1
+            });
             let states = std::iter::once((&mut self.profile, &mut self.ids)).chain(
                 self.undo
                     .iter_mut()
@@ -292,17 +303,33 @@ impl Document {
                     .map(|(p, i, _)| (p, i)),
             );
             for (p, ids) in states {
-                if p.layers.get(name) != old.as_ref() {
-                    continue;
-                }
+                let here = match (&old, saved_id) {
+                    (Some(old), Some(sid)) => {
+                        let Some(n) = ids.iter().find(|(_, i)| **i == sid).map(|(n, _)| n.clone())
+                        else {
+                            continue;
+                        };
+                        let mut was = old.clone();
+                        was.name = n.clone();
+                        if p.layers.get(&n) != Some(&was) {
+                            continue;
+                        }
+                        n
+                    }
+                    // New on disk: added where the name is free.
+                    _ if p.layers.contains_key(name) => continue,
+                    _ => name.clone(),
+                };
                 match &new {
                     Some(l) => {
-                        p.layers.insert(name.clone(), l.clone());
-                        ids.entry(name.clone()).or_insert(id);
+                        let mut l = l.clone();
+                        l.name = here.clone();
+                        p.layers.insert(here.clone(), l);
+                        ids.insert(here, id);
                     }
                     None => {
-                        p.layers.remove(name);
-                        ids.remove(name);
+                        p.layers.remove(&here);
+                        ids.remove(&here);
                     }
                 }
             }
@@ -337,8 +364,11 @@ impl Document {
     /// already: the layer counts as saved, so that undoing its creation, or
     /// converting it, takes that file aside.
     pub fn adopt_generated(&mut self, name: &str) {
+        // A layer of that name still saved keeps its file and identity
+        // until the save takes them aside.
         if let (Some(l), Some(id)) = (self.profile.layers.get(name), self.ids.get(name))
             && l.generated
+            && !self.saved.layers.contains_key(name)
         {
             self.saved.layers.insert(name.to_owned(), l.clone());
             self.saved_ids.insert(name.to_owned(), *id);
@@ -413,7 +443,7 @@ impl Document {
         self.profile != self.saved
             || self.ids != self.saved_ids
             || !self.forced.is_empty()
-            || self.force_settings
+            || self.force_settings.is_some()
     }
 
     /// Time left before [`Document::autosave`] writes, if a change waits.
@@ -740,7 +770,7 @@ impl Document {
             // A converted layer has no file yet, whatever now has the name of
             // its generator.
             let before = from
-                .filter(|_| !converted.contains(name) && !self.forced.contains(name))
+                .filter(|_| !converted.contains(name) && !self.forced.contains_key(name))
                 .and_then(|n| self.saved.layers.get(n));
             if before == Some(layer) || layer.generated {
                 continue;
@@ -775,12 +805,14 @@ impl Document {
                     }
                 }
             }
-            if self.forced.contains(name) {
-                // The user's version, whole: nothing kept of the file it
-                // replaces, which may not even read.
+            if let Some(base) = self.forced.get(name) {
+                // The user's version, onto the text last read: nothing kept
+                // of the file it replaces, which may not even read.
+                let path = self.profile.layer_path(name);
+                std::fs::create_dir_all(path.parent().expect("layer path has a parent"))?;
                 deckoder_model::write_atomic(
-                    &self.profile.layer_path(name),
-                    deckoder_model::layer_to_toml(layer, None).as_bytes(),
+                    &path,
+                    deckoder_model::layer_to_toml(layer, base.as_deref()).as_bytes(),
                 )?;
             } else {
                 self.profile.save_layer(name)?;
@@ -808,11 +840,13 @@ impl Document {
                 Err(e) => return Err(e),
             }
         }
-        if self.force_settings {
+        if let Some(base) = &self.force_settings {
             self.touched.push(self.profile.settings_path());
+            std::fs::create_dir_all(&self.profile.dir)?;
             deckoder_model::write_atomic(
                 &self.profile.settings_path(),
-                deckoder_model::settings_to_toml(&self.profile.settings, None).as_bytes(),
+                deckoder_model::settings_to_toml(&self.profile.settings, base.as_deref())
+                    .as_bytes(),
             )?;
             written += 1;
         } else if self.profile.settings != self.saved.settings {
@@ -838,7 +872,7 @@ impl Document {
         self.save_at = None;
         self.on_disk = true;
         self.forced.clear();
-        self.force_settings = false;
+        self.force_settings = None;
         self.prune_archives();
         Ok(summary(written, renamed, removed, &aside, &restored))
     }
@@ -880,7 +914,7 @@ impl Document {
         self.last_edit = None;
         self.save_at = None;
         self.forced.clear();
-        self.force_settings = false;
+        self.force_settings = None;
     }
 }
 
@@ -2405,7 +2439,7 @@ mod tests {
         std::fs::write(tmp.path().join("layers/Main.toml"), "fill = []\n").unwrap();
         std::fs::write(tmp.path().join("deck.toml"), "stack = []\n").unwrap();
         assert!(!d.is_dirty());
-        d.force(["Main".to_owned()], true);
+        d.force([("Main".to_owned(), None)], Some(None));
         assert!(d.is_dirty());
         wait_autosave(&mut d).unwrap().unwrap();
         assert!(!d.is_dirty());
@@ -2566,5 +2600,44 @@ mod tests {
             d.edit("", |p| p.settings.stack = vec![format!("L{i}")]);
         }
         assert!(d.archived.is_empty());
+    }
+
+    /// A change made elsewhere to a renamed layer reaches the states where it
+    /// still had its old name: undoing the rename keeps it.
+    #[test]
+    fn merged_change_follows_a_renamed_layer() {
+        let (tmp, mut d) = doc();
+        d.rename_layer("Main", "Nouveau", &LayerParams::new())
+            .unwrap();
+        d.save(&HashMap::new()).unwrap();
+        d.edit("", |p| p.settings.stack.clear());
+        std::fs::write(tmp.path().join("layers/Nouveau.toml"), "fill = [\"2,2\"]\n").unwrap();
+        let disk = Profile::load(tmp.path()).unwrap();
+        d.merge_disk(&disk, &BTreeSet::from(["Nouveau".to_owned()]), false);
+        d.undo();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        let p = Profile::load(tmp.path()).unwrap();
+        assert_eq!(p.layers["Main"].fill, disk.layers["Nouveau"].fill);
+        assert_eq!(p, d.profile);
+    }
+
+    /// A written layer deleted and a generated one created under its name
+    /// before the deletion is written: one file each, the profile reads.
+    #[test]
+    fn generated_layer_adopted_over_a_deleted_written_one() {
+        let (tmp, mut d) = doc();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        std::fs::write(tmp.path().join("layers/Main.luau"), LAYER_TEMPLATE).unwrap();
+        d.edit("", |p| {
+            p.add_layer("Main").unwrap();
+            p.layers.get_mut("Main").unwrap().generated = true;
+        });
+        d.adopt_generated("Main");
+        d.save(&HashMap::new()).unwrap();
+        assert!(!tmp.path().join("layers/Main.toml").exists());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
     }
 }

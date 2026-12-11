@@ -94,8 +94,8 @@ compris) : un changement fait ailleurs est repris, avec les modifications en
 cours s'il touche d'autres fichiers ; s'il touche un fichier que l'éditeur
 doit écrire, ou si le profil ne se lit plus, l'enregistrement automatique
 s'arrête et un bandeau demande quelle version garder. « Garder les miennes »
-écrit aussitôt la version de l'éditeur de chacun de ces fichiers (scripts non
-enregistrés compris) et met de côté (`.bak`) ceux dont l'éditeur n'a pas de
+écrit aussitôt la version de l'éditeur de chacun de ces fichiers, sur le texte
+qu'il avait lu (commentaires gardés), scripts non enregistrés compris, et met de côté (`.bak`) ceux dont l'éditeur n'a pas de
 version ; un fichier qui n'a pas pu être écrit reste dans le bandeau.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
