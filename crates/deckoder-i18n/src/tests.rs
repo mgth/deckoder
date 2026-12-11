@@ -334,39 +334,85 @@ fn message_is_translated_when_shown() {
 fn desktop_language_from_plasma_settings() {
     let user = tempfile::tempdir().unwrap();
     let system = tempfile::tempdir().unwrap();
+    // Most specific first, as kde_files gives them.
     let files = [
         user.path().join("plasma-localerc"),
         system.path().join("plasma-localerc"),
     ];
     let write = |i: usize, text: &str| std::fs::write(&files[i], text).unwrap();
+    let langs = || desktop_languages(&files);
     // LANG=C.UTF-8 and nothing else in the environment: KDE's choice wins.
     let pick = || {
-        let candidates = ["C.UTF-8".to_owned()]
-            .into_iter()
-            .chain(desktop_languages(&files));
+        let candidates = ["C.UTF-8".to_owned()].into_iter().chain(langs());
         first_supported(candidates).tag
     };
-    assert!(desktop_languages(&files).is_empty());
+    assert!(langs().is_empty());
     assert_eq!(pick(), "en");
-    // Only the region set, in the user's file.
+
+    // Only the region, in the user's file.
     write(0, "[Formats]\nLANG=fr_FR.UTF-8\n");
-    assert_eq!(desktop_languages(&files), ["fr_FR.UTF-8"]);
+    assert_eq!(langs(), ["fr_FR.UTF-8"]);
     assert_eq!(pick(), "fr");
+
     // The system's translations come before the user's region.
     write(0, "[Formats]\nLANG=en_US.UTF-8\n");
-    write(1, "[Translations][$i]\nLANGUAGE=fr:en\n");
-    assert_eq!(desktop_languages(&files), ["fr", "en", "en_US.UTF-8"]);
+    write(1, "[Translations]\nLANGUAGE=fr:en\n");
+    assert_eq!(langs(), ["fr", "en", "en_US.UTF-8"]);
     assert_eq!(pick(), "fr");
-    // The user's translations override the system's, key by key.
+
+    // The user's file overrides the system's...
+    write(0, "[Translations]\nLANGUAGE=en_US\n");
+    assert_eq!(langs(), ["en_US"]);
+    // ...unless the system locks the group, the entry or the whole file.
+    for locked in [
+        "[Translations][$i]\nLANGUAGE=fr:en\n",
+        "[Translations]\nLANGUAGE[$i]=fr:en\n",
+        "[$i]\n[Translations]\nLANGUAGE=fr:en\n",
+    ] {
+        write(1, locked);
+        assert_eq!(langs(), ["fr", "en"], "{locked}");
+        assert_eq!(pick(), "fr", "{locked}");
+    }
+    // A locked entry keeps its first value, in its own file too.
+    for first_wins in [
+        "[Translations][$i]\nLANGUAGE=fr\nLANGUAGE=de\n",
+        "[Translations]\nLANGUAGE[$i]=fr\nLANGUAGE=de\n",
+        "[$i]\n[Translations]\nLANGUAGE=fr\nLANGUAGE=de\n",
+    ] {
+        write(1, first_wins);
+        assert_eq!(langs(), ["fr"], "{first_wins}");
+    }
+    // A group locked further down still closes it to the files above.
+    write(1, "[Translations]\nLANGUAGE=fr\n[Translations][$i]\nX=1\n");
+    assert_eq!(langs(), ["fr"]);
+
+    // An empty or deleted entry masks the files below: the user's French
+    // region decides, not the system's English.
+    write(1, "[Translations]\nLANGUAGE=en\n");
+    for masked in [
+        "[Translations]\nLANGUAGE=\n[Formats]\nLANG=fr_FR.UTF-8\n",
+        "[Translations]\nLANGUAGE[$d]\n[Formats]\nLANG=fr_FR.UTF-8\n",
+    ] {
+        write(0, masked);
+        assert_eq!(langs(), ["fr_FR.UTF-8"], "{masked}");
+        assert_eq!(pick(), "fr", "{masked}");
+    }
+
+    // Unlocked, the last entry of a file wins; an entry for one locale is not
+    // the key's.
     write(
         0,
-        "[Formats]\nLANG=fr_FR.UTF-8\n\n[Translations]\nLANGUAGE=en_US\n",
+        "[Translations]\nLANGUAGE=de\nLANGUAGE[fr]=en\nLANGUAGE=fr\n",
     );
-    assert_eq!(desktop_languages(&files), ["en_US", "fr_FR.UTF-8"]);
-    assert_eq!(pick(), "en");
-    // An empty value is unset: the next file decides.
-    write(0, "[Translations]\nLANGUAGE=\n");
-    assert_eq!(desktop_languages(&files), ["fr", "en"]);
+    assert_eq!(langs(), ["fr"]);
+    // A key locked by the user holds against the rest of the user's file.
+    write(
+        0,
+        "[Translations]\nLANGUAGE[$i]=de\n[Translations]\nLANGUAGE=fr\n",
+    );
+    assert_eq!(langs(), ["de"]);
+    write(0, "[Translations]\nLANGUAGE[fr]=fr\n");
+    assert_eq!(langs(), ["en"]);
 }
 
 #[test]

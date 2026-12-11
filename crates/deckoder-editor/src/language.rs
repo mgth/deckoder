@@ -33,14 +33,17 @@ fn pref_file() -> Option<PathBuf> {
     Some(config_home()?.join("deckoder-editor").join("language"))
 }
 
-/// Applies `choice`; "Automatic" detects the system's language again.
+/// Applies `choice`, the system's language as last detected if `None`.
 fn apply(choice: Option<Language>) {
     let mut state = state();
-    if choice.is_none() {
-        state.system = system_language();
-    }
     state.choice = choice;
     set_language(choice.unwrap_or(state.system));
+}
+
+/// Reads the system's language again (the desktop's may have changed).
+fn detect() {
+    let system = system_language();
+    state().system = system;
 }
 
 /// Reads the saved preference, `None` (the system's) if there is none or it
@@ -66,8 +69,8 @@ fn save(file: &Path, choice: Option<Language>) -> std::io::Result<()> {
 
 /// To call at startup, before the first frame.
 pub fn init() {
-    // Read even when a language is imposed: the list still names it.
-    state().system = system_language();
+    // Read once, even when a language is imposed: the list still names it.
+    detect();
     apply(pref_file().as_deref().and_then(load));
 }
 
@@ -84,10 +87,10 @@ pub fn selector(ui: &mut Ui) {
     ComboBox::from_id_salt("deckoder-language")
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            // Picked again while already automatic: the desktop's language
-            // may have changed since it was read.
+            // Picking "Automatic", even again, reads the desktop's language
+            // anew: it may have changed since.
             if ui.selectable_label(current.is_none(), auto_label).clicked() {
-                redetect = current.is_none();
+                redetect = true;
                 wanted = None;
             }
             ui.separator();
@@ -98,14 +101,16 @@ pub fn selector(ui: &mut Ui) {
         .response
         .on_hover_text(tr!("language.tip"));
     if redetect {
+        detect();
         apply(None);
     } else if wanted != current {
         apply(wanted);
-        if let Some(file) = pref_file()
-            && let Err(e) = save(&file, wanted)
-        {
-            tracing::warn!("language preference {}: {e}", file.display());
-        }
+    }
+    if wanted != current
+        && let Some(file) = pref_file()
+        && let Err(e) = save(&file, wanted)
+    {
+        tracing::warn!("language preference {}: {e}", file.display());
     }
 }
 

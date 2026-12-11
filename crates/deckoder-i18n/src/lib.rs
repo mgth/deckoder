@@ -156,37 +156,108 @@ fn kde_files() -> Vec<PathBuf> {
 
 /// The languages KDE's settings choose, in order of preference: the
 /// translations (`[Translations] LANGUAGE=fr:en_US`), then the region
-/// (`[Formats] LANG=fr_FR.UTF-8`). Each key comes from the first of `files`
-/// that sets it, as KDE cascades them; none if no file says.
+/// (`[Formats] LANG=fr_FR.UTF-8`), as KDE itself reads them from `files`
+/// (see [`kde_values`]); none if no file says, or if the value is empty.
 fn desktop_languages(files: &[PathBuf]) -> Vec<String> {
-    let texts: Vec<String> = files
-        .iter()
-        .filter_map(|f| std::fs::read_to_string(f).ok())
-        .collect();
-    let lookup = |section, key| texts.iter().find_map(|t| ini_value(t, section, key));
-    let mut out = lookup("Translations", "LANGUAGE")
+    let values = kde_values(files);
+    let get = |group: &str, key: &str| {
+        values
+            .get(&(group.to_owned(), key.to_owned()))
+            .cloned()
+            .flatten()
+            .filter(|v| !v.is_empty())
+    };
+    let mut out = get("Translations", "LANGUAGE")
         .map(|v| split_list(&v))
         .unwrap_or_default();
-    out.extend(lookup("Formats", "LANG"));
+    out.extend(get("Formats", "LANG"));
     out
 }
 
-/// `key` of `[section]` in a KDE settings file. Markers such as `[$i]` after
-/// a group or a key are ignored; an empty value counts as unset.
-fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
-    let mut current = "";
-    for line in text.lines().map(str::trim) {
-        if let Some(group) = line.strip_prefix('[') {
-            current = group.split(']').next().unwrap_or("");
-        } else if current == section
-            && let Some((k, v)) = line.split_once('=')
-            && k.split('[').next().unwrap_or("").trim() == key
-            && !v.trim().is_empty()
-        {
-            return Some(v.trim().to_owned());
+/// The effective entries of KDE settings `files`, most specific first, keyed
+/// by (group, key); `None` for a deleted entry. KConfig's rules: the least
+/// specific file is read first and each more specific one overrides it, but
+/// `[$i]` locks (alone before any group: the whole file; after a group's
+/// name: that group; after a key: that entry). A locked entry keeps its first
+/// value, in its own file as in the files above; a group locked anywhere in a
+/// file is closed to the files above. Unlocked, the last entry of a file
+/// wins. `Key[$d]` deletes and an empty value is a value: both mask the files
+/// below. `Key[fr]=` is the value for one locale, not the key's own, and is
+/// skipped. Checked against `kreadconfig6` on the cases of the tests.
+fn kde_values(files: &[PathBuf]) -> HashMap<(String, String), Option<String>> {
+    let mut values = HashMap::new();
+    let mut locked_keys = std::collections::HashSet::new();
+    let mut locked_groups = std::collections::HashSet::new();
+    for file in files.iter().rev() {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        // Groups this file locks: closed to the files above only, its own
+        // later lines in them still count (each key once).
+        let mut new_groups = Vec::new();
+        let mut group = String::new();
+        let mut group_locked = false;
+        let mut in_group = false;
+        let mut file_locked = false;
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                let parts = brackets(line);
+                if !in_group && parts == ["$i"] {
+                    file_locked = true;
+                    continue;
+                }
+                in_group = true;
+                group = parts
+                    .iter()
+                    .filter(|p| !p.starts_with('$'))
+                    .copied()
+                    .collect::<Vec<_>>()
+                    .join("][");
+                group_locked = parts.iter().any(|p| p.starts_with('$') && p.contains('i'));
+                if group_locked {
+                    new_groups.push(group.clone());
+                }
+                continue;
+            }
+            // `Key[$d]` deletes and has no `=`.
+            let (key, value) = line.split_once('=').unwrap_or((line, ""));
+            let name = key.split('[').next().unwrap_or("").trim();
+            let options = brackets(&key[name.len()..]);
+            if options.iter().any(|o| !o.starts_with('$')) {
+                continue;
+            }
+            let flags: String = options.concat();
+            if !line.contains('=') && !flags.contains('d') {
+                continue;
+            }
+            let id = (group.clone(), name.to_owned());
+            if locked_groups.contains(&group) || locked_keys.contains(&id) {
+                continue;
+            }
+            let value = (!flags.contains('d')).then(|| value.trim().to_owned());
+            values.insert(id.clone(), value);
+            if flags.contains('i') || group_locked || file_locked {
+                locked_keys.insert(id);
+            }
+        }
+        locked_groups.extend(new_groups);
+        if file_locked {
+            break;
         }
     }
-    None
+    values
+}
+
+/// The contents of the `[…]` of `text`, in order: `[Formats][$i]` gives
+/// `Formats` and `$i`.
+fn brackets(text: &str) -> Vec<&str> {
+    text.split('[')
+        .skip(1)
+        .filter_map(|part| part.split_once(']').map(|(inside, _)| inside.trim()))
+        .collect()
 }
 
 /// The first of `candidates` that [`resolve`]s, else English. Apart from the
