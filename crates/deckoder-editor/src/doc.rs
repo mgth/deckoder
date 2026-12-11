@@ -59,17 +59,35 @@ pub struct Document {
     redo: Vec<(Profile, Ids)>,
     last_edit: Option<(String, Instant)>,
     /// Generators kept aside in this session: the name of their layer, its
-    /// identity when known, and their text. A layer that comes back generated
-    /// (undo, redo) has its script written again from there.
-    archived: Vec<(String, Option<u64>, Vec<u8>)>,
+    /// identity when known, their text and permissions. A layer that comes
+    /// back generated (undo, redo) has its script written again from there.
+    archived: Vec<(String, Option<u64>, Vec<u8>, u32)>,
     /// When the profile may be written: set by each change, pushed back by a
     /// failed write. `None` once written.
     save_at: Option<Instant>,
-    /// Files of written layers kept aside in this session (deleted, or a
-    /// conversion undone), by identity of their layer, with their permissions:
-    /// a layer that comes back written (undo, redo) gets its file again,
-    /// comments included.
-    archived_files: HashMap<u64, (Vec<u8>, u32)>,
+    /// Files of written layers kept aside in this session (deleted, a
+    /// conversion undone, or replaced by a layer of the same name), by
+    /// identity of their layer: a layer that comes back written (undo, redo)
+    /// gets its file again, comments and permissions included.
+    archived_files: HashMap<u64, ArchivedFile>,
+    /// Layers, and the settings, to write at the next save even if they look
+    /// saved: the user kept their version over a change made on disk.
+    forced: HashSet<String>,
+    force_settings: bool,
+    /// A save wrote generators back: the preview must read them again.
+    restored: bool,
+    /// Files of the profile that saves wrote, moved or removed since last
+    /// asked: the editor's own changes, not changes from elsewhere.
+    touched: Vec<PathBuf>,
+}
+
+/// A layer file kept aside.
+#[derive(Clone, Debug)]
+enum ArchivedFile {
+    /// Its bytes and permissions.
+    File(Vec<u8>, u32),
+    /// A symbolic link, by its target: removed, never followed.
+    Link(PathBuf),
 }
 
 impl Document {
@@ -104,6 +122,10 @@ impl Document {
             archived: Vec::new(),
             save_at: None,
             archived_files: HashMap::new(),
+            forced: HashSet::new(),
+            force_settings: false,
+            restored: false,
+            touched: Vec::new(),
         };
         d.sync_ids();
         d
@@ -140,10 +162,7 @@ impl Document {
                 .as_ref()
                 .is_some_and(|(k, t)| k == key && t.elapsed() < COALESCE);
         if !merge {
-            self.undo.push(before);
-            if self.undo.len() > MAX_UNDO {
-                self.undo.remove(0);
-            }
+            self.push_undo(before);
         }
         self.redo.clear();
         self.last_edit = Some((key.to_owned(), Instant::now()));
@@ -152,6 +171,79 @@ impl Document {
 
     fn changed(&mut self) {
         self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
+    }
+
+    /// One more undo step, the oldest dropped past [`MAX_UNDO`].
+    fn push_undo(&mut self, step: (Profile, Ids)) {
+        self.undo.push(step);
+        if self.undo.len() > MAX_UNDO {
+            self.undo.remove(0);
+        }
+    }
+
+    /// Frees the layer files kept in memory for identities that neither the
+    /// profile nor the history can bring back.
+    fn prune_archives(&mut self) {
+        if self.archived_files.is_empty() {
+            return;
+        }
+        let reachable: HashSet<u64> = self
+            .ids
+            .values()
+            .chain(
+                self.undo
+                    .iter()
+                    .chain(&self.redo)
+                    .flat_map(|(_, i)| i.values()),
+            )
+            .copied()
+            .collect();
+        self.archived_files.retain(|id, _| reachable.contains(id));
+    }
+
+    /// Writes these layers, and the settings if `settings`, at the next save,
+    /// even if they look saved: the user keeps their version over what
+    /// changed on disk.
+    pub fn force(&mut self, layers: impl IntoIterator<Item = String>, settings: bool) {
+        self.forced.extend(
+            layers
+                .into_iter()
+                .filter(|n| self.profile.layers.get(n).is_some_and(|l| !l.generated)),
+        );
+        self.force_settings |= settings;
+        self.changed();
+    }
+
+    /// The files saves wrote, moved or removed since the last call, even
+    /// those of a save that failed half-way.
+    pub fn take_touched(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.touched)
+    }
+
+    /// Whether the last saves wrote generators back (undo of a conversion);
+    /// cleared by the call.
+    pub fn take_restored(&mut self) -> bool {
+        std::mem::take(&mut self.restored)
+    }
+
+    /// Keeps the generators of the current generated layers, as last known on
+    /// disk, so that undoing a reload can write back one that the reload lost.
+    pub fn remember_generators(
+        &mut self,
+        known: &std::collections::BTreeMap<String, (Vec<u8>, u32)>,
+    ) {
+        for (name, layer) in &self.profile.layers {
+            if !layer.generated {
+                continue;
+            }
+            let (Some((text, mode)), Some(id)) = (known.get(name), self.ids.get(name)) else {
+                continue;
+            };
+            let entry = (name.clone(), Some(*id), text.clone(), *mode);
+            if !self.archived.contains(&entry) {
+                self.archived.push(entry);
+            }
+        }
     }
 
     /// Renames a layer and every reference to it, the parameters of kind
@@ -205,12 +297,10 @@ impl Document {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.profile != self.saved || self.ids != self.saved_ids
-    }
-
-    /// The profile as last written or read.
-    pub fn saved(&self) -> &Profile {
-        &self.saved
+        self.profile != self.saved
+            || self.ids != self.saved_ids
+            || !self.forced.is_empty()
+            || self.force_settings
     }
 
     /// Time left before [`Document::autosave`] writes, if a change waits.
@@ -359,9 +449,11 @@ impl Document {
                 .archived
                 .iter()
                 .rev()
-                .find(|(_, i, _)| i.is_some() && *i == id)
+                .find(|(_, i, _, _)| i.is_some() && *i == id)
             {
-                Some((_, _, text)) => restore.push((name.clone(), script, text.clone())),
+                Some((_, _, text, mode)) => {
+                    restore.push((name.clone(), script, text.clone(), *mode))
+                }
                 None => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -378,7 +470,7 @@ impl Document {
         let touched = leaving
             .iter()
             .chain(orphans.iter().map(|(n, _)| *n))
-            .chain(restore.iter().map(|(n, _, _)| n))
+            .chain(restore.iter().map(|(n, _, _, _)| n))
             .chain(generators.keys().filter(|n| is_generated(&self.profile, n)));
         for name in touched {
             confined(&self.profile.dir, &self.profile.layer_script_path(name)).map_err(|e| {
@@ -400,9 +492,11 @@ impl Document {
                 .get(name)
                 .filter(|_| !replaced)
                 .map(|t| t.as_bytes());
-            if let Some((bak, data)) = set_aside(&self.profile.dir, &script, text, replaced)? {
+            self.touched.push(script.clone());
+            if let Some((bak, data, mode)) = set_aside(&self.profile.dir, &script, text, replaced)?
+            {
                 self.archived
-                    .push((name.clone(), self.saved_ids.get(name).copied(), data));
+                    .push((name.clone(), self.saved_ids.get(name).copied(), data, mode));
                 aside.push((script, bak));
             }
             if replaced {
@@ -422,6 +516,7 @@ impl Document {
                 name.clone(),
                 self.past_identity(name),
                 text.as_bytes().to_vec(),
+                0o644,
             );
             if self.archived.contains(&entry) {
                 continue;
@@ -429,7 +524,7 @@ impl Document {
             // The text of a new generator, untouched, needs no backup.
             if text != LAYER_TEMPLATE {
                 let script = self.profile.layer_script_path(name);
-                if let Some((bak, _)) =
+                if let Some((bak, _, _)) =
                     set_aside(&self.profile.dir, &script, Some(text.as_bytes()), true)?
                 {
                     aside.push((script, bak));
@@ -463,25 +558,27 @@ impl Document {
             .collect();
         for name in gone {
             let path = self.profile.layer_path(&name);
-            let mode = std::fs::symlink_metadata(&path).map_or(0o600, |m| {
-                std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777
-            });
-            if let Some((bak, data)) = set_aside(&self.profile.dir, &path, None, false)? {
+            let id = self.saved_ids.get(&name).copied();
+            self.touched.push(path.clone());
+            if keep_file_aside(
+                &self.profile.dir,
+                &mut self.archived_files,
+                &path,
+                id,
+                &mut aside,
+            )? {
                 removed += 1;
-                if let Some(id) = self.saved_ids.get(&name) {
-                    self.archived_files.insert(*id, (data, mode));
-                }
-                aside.push((path, bak));
             }
             self.saved.layers.remove(&name);
             self.saved_ids.remove(&name);
         }
-        move_files(
-            &moves
-                .iter()
-                .map(|(from, to)| (self.profile.layer_path(from), self.profile.layer_path(to)))
-                .collect::<Vec<_>>(),
-        )?;
+        let paths: Vec<_> = moves
+            .iter()
+            .map(|(from, to)| (self.profile.layer_path(from), self.profile.layer_path(to)))
+            .collect();
+        self.touched
+            .extend(paths.iter().flat_map(|(a, b)| [a.clone(), b.clone()]));
+        move_files(&paths)?;
         let renamed = moves.len();
         // The saved layers now have their new names; taken out first, for the
         // names they swap.
@@ -515,18 +612,33 @@ impl Document {
             // A converted layer has no file yet, whatever now has the name of
             // its generator.
             let before = from
-                .filter(|_| !converted.contains(name))
+                .filter(|_| !converted.contains(name) && !self.forced.contains(name))
                 .and_then(|n| self.saved.layers.get(n));
             if before == Some(layer) || layer.generated {
                 continue;
             }
-            // A layer back by undo or redo: its file, comments included.
-            if let Some(id) = self.ids.get(name)
-                && let Some((data, mode)) = self.archived_files.get(id)
+            // A layer back by undo or redo: its own file, comments included.
+            // The file under its name may be another identity's (the name was
+            // reused): that one goes aside first.
+            self.touched.push(self.profile.layer_path(name));
+            let id = self.ids.get(name).copied();
+            if let Some(id) = id
+                && let Some(archived) = self.archived_files.get(&id).cloned()
             {
-                match write_new(&self.profile.layer_path(name), data, *mode) {
-                    Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => return Err(e),
-                    _ => {}
+                let path = self.profile.layer_path(name);
+                let occupant = self.saved_ids.get(name).copied().filter(|o| *o != id);
+                let there = std::fs::symlink_metadata(&path).is_ok();
+                if there && occupant.is_some() {
+                    keep_file_aside(
+                        &self.profile.dir,
+                        &mut self.archived_files,
+                        &path,
+                        occupant,
+                        &mut aside,
+                    )?;
+                }
+                if !there || occupant.is_some() {
+                    put_back(&path, &archived)?;
                 }
             }
             self.profile.save_layer(name)?;
@@ -537,25 +649,33 @@ impl Document {
             }
         }
         let mut restored = Vec::new();
-        for (_, script, text) in &restore {
+        for (_, script, text, mode) in &restore {
             // The layer may come back to a profile where nothing was ever
             // written in its directory; `confined` has checked it.
             if let Some(dir) = script.parent() {
                 std::fs::create_dir_all(dir)?;
             }
-            match write_new(script, text, 0o644) {
-                Ok(()) => restored.push(script.clone()),
+            self.touched.push(script.clone());
+            match write_new(script, text, *mode) {
+                Ok(()) => {
+                    restored.push(script.clone());
+                    self.restored = true;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e),
             }
         }
-        if self.profile.settings != self.saved.settings {
+        if self.profile.settings != self.saved.settings || self.force_settings {
+            self.touched.push(self.profile.settings_path());
             self.profile.save_settings()?;
             written += 1;
         }
         self.saved = self.profile.clone();
         self.saved_ids = self.ids.clone();
         self.save_at = None;
+        self.forced.clear();
+        self.force_settings = false;
+        self.prune_archives();
         Ok(summary(written, renamed, removed, &aside, &restored))
     }
 
@@ -564,7 +684,8 @@ impl Document {
     pub fn reload(&mut self, profile: Profile) {
         if profile != self.profile {
             let p = std::mem::replace(&mut self.profile, profile.clone());
-            self.undo.push((p, self.ids.clone()));
+            let ids = self.ids.clone();
+            self.push_undo((p, ids));
             self.redo.clear();
         }
         // A layer on disk keeps the identity it had when last saved.
@@ -584,6 +705,55 @@ impl Document {
         self.saved = profile;
         self.last_edit = None;
         self.save_at = None;
+        self.forced.clear();
+        self.force_settings = false;
+    }
+}
+
+/// Takes the file of a written layer out of profile `root`, keeping it for
+/// identity `id` in `archived`: a file goes to a backup (`.bak`…) and its bytes
+/// to memory, a symbolic link is removed and its target kept. False when there
+/// was nothing.
+fn keep_file_aside(
+    root: &Path,
+    archived: &mut HashMap<u64, ArchivedFile>,
+    path: &Path,
+    id: Option<u64>,
+    aside: &mut Vec<(PathBuf, PathBuf)>,
+) -> std::io::Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let kept = if meta.file_type().is_symlink() {
+        let target = std::fs::read_link(path)?;
+        std::fs::remove_file(path)?;
+        ArchivedFile::Link(target)
+    } else {
+        match set_aside(root, path, None, false)? {
+            Some((bak, data, mode)) => {
+                aside.push((path.to_owned(), bak));
+                ArchivedFile::File(data, mode)
+            }
+            None => return Ok(false),
+        }
+    };
+    if let Some(id) = id {
+        archived.insert(id, kept);
+    }
+    Ok(true)
+}
+
+/// Writes a layer file kept aside back at `path`, never over anything.
+fn put_back(path: &Path, archived: &ArchivedFile) -> std::io::Result<()> {
+    let done = match archived {
+        ArchivedFile::File(data, mode) => write_new(path, data, *mode),
+        ArchivedFile::Link(target) => std::os::unix::fs::symlink(target, path),
+    };
+    match done {
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -656,7 +826,7 @@ fn set_aside(
     script: &Path,
     text: Option<&[u8]>,
     keep: bool,
-) -> std::io::Result<Option<(PathBuf, Vec<u8>)>> {
+) -> std::io::Result<Option<(PathBuf, Vec<u8>, u32)>> {
     use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound};
     use std::os::unix::fs::PermissionsExt;
     confined(root, script).map_err(|e| std::io::Error::new(InvalidInput, e))?;
@@ -695,7 +865,7 @@ fn set_aside(
                         _ => {}
                     }
                 }
-                return Ok(Some((bak, data)));
+                return Ok(Some((bak, data, mode)));
             }
             Err(e) if e.kind() == AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -711,13 +881,20 @@ fn set_aside(
 /// link, with no more permissions than `mode`.
 fn write_new(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(mode)
         .open(path)?;
-    if let Err(e) = f.write_all(data).and_then(|()| f.sync_all()) {
+    // The umask narrowed the mode at creation, never widened it: the file
+    // gets exactly `mode` before any byte is in it.
+    let exact = std::fs::Permissions::from_mode(mode);
+    if let Err(e) = f
+        .set_permissions(exact)
+        .and_then(|()| f.write_all(data))
+        .and_then(|()| f.sync_all())
+    {
         let _ = std::fs::remove_file(path);
         return Err(e);
     }
@@ -1832,5 +2009,184 @@ mod tests {
             d.save(&HashMap::new()).unwrap(),
             "2 fichier(s) enregistré(s), 1 calque(s) renommé(s)"
         );
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// An autosave never writes the draft of a generator: a conversion keeps
+    /// the generator as saved aside, and its undo writes it back as it was,
+    /// permissions included, whatever the umask. The draft stays in the
+    /// editor, unsaved, until Ctrl+S.
+    #[test]
+    fn autosaved_conversion_keeps_the_saved_generator_and_the_draft() {
+        let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
+        let script = tmp.path().join("layers/Layout.luau");
+        chmod(&script, 0o751);
+        let mut s = Scripts::default();
+        s.open(&d.profile, "layers/Layout").unwrap();
+        s.set_text("layers/Layout", "-- brouillon\n");
+        convert(&mut d, "Layout");
+        wait_autosave(&mut d).unwrap().unwrap();
+        assert!(!script.exists());
+        assert_eq!(
+            read(tmp.path(), "layers/Layout.luau.bak"),
+            "-- disque\nreturn {}\n"
+        );
+        d.undo();
+        wait_autosave(&mut d).unwrap().unwrap();
+        assert_eq!(
+            read(tmp.path(), "layers/Layout.luau"),
+            "-- disque\nreturn {}\n"
+        );
+        assert_eq!(mode(&script), 0o751);
+        assert!(d.take_restored() && !d.take_restored());
+        assert!(s.is_dirty());
+        assert_eq!(s.generator_texts()["Layout"], "-- brouillon\n");
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// A layer file comes back with its own permissions, not those the umask
+    /// leaves to a new file.
+    #[test]
+    fn restored_layer_file_keeps_its_permissions() {
+        let (tmp, mut d) = doc();
+        let main = tmp.path().join("layers/Main.toml");
+        chmod(&main, 0o666);
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(mode(&main), 0o666);
+        assert!(read(tmp.path(), "layers/Main.toml").starts_with("# calque principal"));
+    }
+
+    /// A name taken by another layer meanwhile: undoing back to the first one
+    /// in one save sets the second one's file aside and gives the first one
+    /// its own; redoing gives each its file again.
+    #[test]
+    fn name_reused_by_another_layer_gives_back_each_file() {
+        let (tmp, mut d) = doc();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        d.edit("", |p| {
+            p.add_layer("Main").unwrap();
+            p.layers.get_mut("Main").unwrap().background = Some(deckoder_model::Color::WHITE);
+        });
+        d.save(&HashMap::new()).unwrap();
+        let second = read(tmp.path(), "layers/Main.toml");
+        assert!(!second.contains("calque principal"));
+        d.undo();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert!(read(tmp.path(), "layers/Main.toml").starts_with("# calque principal"));
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+        d.redo();
+        d.redo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Main.toml"), second);
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// A layer file that is a symbolic link is taken out as a link, never
+    /// through it, and comes back as the same link.
+    #[test]
+    fn deleted_linked_layer_comes_back_as_a_link() {
+        let (tmp, _) = doc();
+        let shared = tmp.path().join("partagé.toml");
+        std::fs::rename(tmp.path().join("layers/Main.toml"), &shared).unwrap();
+        let main = tmp.path().join("layers/Main.toml");
+        std::os::unix::fs::symlink("../partagé.toml", &main).unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        let text = std::fs::read_to_string(&shared).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        assert!(std::fs::symlink_metadata(&main).is_err());
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), text);
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(
+            std::fs::read_link(&main).unwrap(),
+            Path::new("../partagé.toml")
+        );
+        assert_eq!(std::fs::read_to_string(&shared).unwrap(), text);
+    }
+
+    /// A generator deleted elsewhere and lost by a reload comes back when the
+    /// reload is undone, from what the editor knew of it.
+    #[test]
+    fn undoing_a_reload_brings_back_a_lost_generator() {
+        let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
+        let known = crate::disk::Snapshot::scan(tmp.path());
+        std::fs::remove_file(tmp.path().join("layers/Layout.luau")).unwrap();
+        d.remember_generators(known.generators());
+        d.reload(Profile::load(tmp.path()).unwrap());
+        assert!(!d.profile.layers.contains_key("Layout"));
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(
+            read(tmp.path(), "layers/Layout.luau"),
+            "-- disque\nreturn {}\n"
+        );
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// Reloads count in the undo limit, and the files kept for layers no
+    /// step can bring back are dropped.
+    #[test]
+    fn history_stays_bounded() {
+        let (tmp, mut d) = doc();
+        for i in 0..MAX_UNDO + 5 {
+            let mut p = d.profile.clone();
+            p.settings.stack = vec![format!("L{i}")];
+            d.reload(p);
+        }
+        assert_eq!(d.undo.len(), MAX_UNDO);
+        drop(tmp);
+
+        let (_tmp, mut d) = doc();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(d.archived_files.len(), 1);
+        for i in 0..MAX_UNDO {
+            d.edit("", |p| p.settings.stack = vec![format!("L{i}")]);
+        }
+        d.save(&HashMap::new()).unwrap();
+        assert!(d.archived_files.is_empty());
+    }
+
+    /// The user keeps their version over a change made on disk: the layers
+    /// and settings concerned are written even if the document did not
+    /// change them.
+    #[test]
+    fn forced_files_are_written_over_the_disk() {
+        let (tmp, mut d) = doc();
+        std::fs::write(tmp.path().join("layers/Main.toml"), "fill = []\n").unwrap();
+        std::fs::write(tmp.path().join("deck.toml"), "stack = []\n").unwrap();
+        assert!(!d.is_dirty());
+        d.force(["Main".to_owned()], true);
+        assert!(d.is_dirty());
+        wait_autosave(&mut d).unwrap().unwrap();
+        assert!(!d.is_dirty());
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
     }
 }

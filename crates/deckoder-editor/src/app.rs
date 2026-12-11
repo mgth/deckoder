@@ -1,5 +1,6 @@
 //! The editor window.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -16,6 +17,7 @@ use egui::{
 use notify::{RecursiveMode, Watcher};
 
 use crate::code::{self, CodeAction, ScriptUi, Scripts};
+use crate::disk::{Changed, Snapshot, classify};
 use crate::doc::{self, Document, LayerParams};
 use crate::drop::{Dropped, interpret};
 use crate::live::Live;
@@ -110,8 +112,12 @@ pub struct EditorApp {
     live_stack_version: u64,
     fs_rx: Receiver<notify::Result<notify::Event>>,
     _watcher: Option<notify::RecommendedWatcher>,
-    ignore_fs_until: Instant,
+    /// The files of the profile as the editor last read or wrote them.
+    known: Snapshot,
+    /// A change made elsewhere waits for the user's choice (banner); the
+    /// files concerned.
     disk_changed: bool,
+    conflicts: Vec<PathBuf>,
     /// The last write of the profile failed; autosave keeps trying.
     save_failed: bool,
     quit_confirmed: bool,
@@ -169,14 +175,16 @@ impl EditorApp {
             live_stack_version: 0,
             fs_rx,
             _watcher: watcher,
-            ignore_fs_until: Instant::now(),
+            known: Snapshot::default(),
             disk_changed: false,
+            conflicts: Vec::new(),
             save_failed: false,
             quit_confirmed: false,
             scripts: Scripts::default(),
             new_param: String::new(),
             pressed: None,
         };
+        app.known = Snapshot::scan(&app.dir);
         app.pick_edit_layer();
         if !app.dir.exists() {
             app.info(format!(
@@ -413,26 +421,38 @@ impl EditorApp {
         self.doc.is_dirty() || self.scripts.is_dirty()
     }
 
-    /// Ctrl+S: writes the profile now, and the scripts.
+    /// Ctrl+S: writes the profile now, and the scripts. With the banner up,
+    /// the user keeps their version of the files changed elsewhere.
     fn save(&mut self) {
         if self.blocked.is_some() {
             return;
         }
-        self.before_write();
+        if self.disk_changed {
+            self.keep_mine();
+        } else if !self.check_disk() {
+            self.error(
+                "Le profil a changé sur le disque : choisissez la version à garder (bandeau), ou Ctrl+S encore pour garder la vôtre",
+            );
+            return;
+        }
         let result = doc::save_all(&mut self.doc, &mut self.scripts);
+        self.after_write();
         match result {
             Ok(msg) => {
-                // Ctrl+S with the banner up: the user keeps their version.
-                self.disk_changed = false;
-                self.after_write();
+                self.save_failed = false;
                 self.info(msg);
             }
-            Err(e) => self.save_failed(e),
+            // The profile is written first: still dirty, it failed; clean,
+            // a script did.
+            Err(e) if self.doc.is_dirty() => self.save_failed(e),
+            Err(e) => self.error(format!("Script non enregistré : {e}")),
         }
     }
 
     /// Writes the profile once its last change has settled. Undo and redo are
-    /// changes too: going back in the history goes back on disk.
+    /// changes too: going back in the history goes back on disk. Scripts are
+    /// left to Ctrl+S: the unsaved text of a generator stays in its buffer,
+    /// and what a conversion keeps aside is the generator as saved.
     fn autosave(&mut self, ctx: &egui::Context) {
         // A change from outside waits for the user's choice (banner).
         if self.blocked.is_some() || self.disk_changed {
@@ -446,13 +466,16 @@ impl EditorApp {
             }
             Some(_) => {}
         }
-        self.before_write();
-        match self.doc.autosave(&self.scripts.generator_texts()) {
+        if !self.check_disk() {
+            return;
+        }
+        let result = self.doc.autosave(&HashMap::new());
+        if result.is_some() {
+            self.after_write();
+        }
+        match result {
             None => {}
             Some(Ok(_)) => {
-                // The text of generators whose layer left is kept aside now.
-                self.scripts.forget_left_generators(&self.doc.profile);
-                self.after_write();
                 if self.save_failed {
                     self.info("Profil enregistré");
                 }
@@ -468,23 +491,24 @@ impl EditorApp {
     }
 
     /// Writes a pending profile change at once (quitting, opening another
-    /// profile). False if it could not be written.
+    /// profile). False if it could not be written, or if the profile changed
+    /// on disk meanwhile.
     fn flush(&mut self) -> bool {
         // A new profile nobody changed is not written.
         if self.blocked.is_some() || self.doc.autosave_in().is_none() {
             return true;
         }
-        if self.disk_changed {
+        if self.disk_changed || !self.check_disk() {
             self.error(
                 "Le profil a changé sur le disque : choisissez d'abord quelle version garder",
             );
             return false;
         }
-        self.before_write();
-        match self.doc.save(&self.scripts.generator_texts()) {
+        let result = self.doc.save(&HashMap::new());
+        self.after_write();
+        match result {
             Ok(_) => {
-                self.scripts.forget_left_generators(&self.doc.profile);
-                self.after_write();
+                self.save_failed = false;
                 true
             }
             Err(e) => {
@@ -494,12 +518,15 @@ impl EditorApp {
         }
     }
 
-    fn before_write(&mut self) {
-        // Our own writes are not changes from outside.
-        self.ignore_fs_until = Instant::now() + Duration::from_millis(1500);
-    }
-
+    /// After the editor wrote in the profile (even partly): what is on disk
+    /// now is known, and the preview reads the generators a save wrote back.
     fn after_write(&mut self) {
+        let mut paths = self.doc.take_touched();
+        paths.extend(self.scripts.take_written());
+        self.known.learn(&self.dir, &paths);
+        if self.doc.take_restored() {
+            self.engine.reload(self.doc.profile.clone());
+        }
         // A new profile: its directory exists now.
         if self._watcher.is_none() {
             let (tx, rx) = channel();
@@ -513,18 +540,150 @@ impl EditorApp {
         self.error(format!("Enregistrement impossible : {e}"));
     }
 
+    /// Compares the disk with what the editor knows of it. Nothing changed, or
+    /// only files nothing waits to write: true, and the profile is read again
+    /// if nothing is pending. A file the editor would write changed: false,
+    /// and the banner asks which version to keep.
+    fn check_disk(&mut self) -> bool {
+        let now = Snapshot::scan(&self.dir);
+        let diff = self.known.diff(&now);
+        if diff.is_empty() {
+            // Back to what the editor knows: nothing left to choose.
+            self.disk_changed = false;
+            self.conflicts.clear();
+            return true;
+        }
+        let doc_dirty = self.doc.is_dirty();
+        let dirty = self.scripts.dirty_names();
+        let conflicts: Vec<PathBuf> = diff
+            .iter()
+            .filter(|p| match classify(p) {
+                Changed::Settings | Changed::Layer(_) => doc_dirty,
+                Changed::Generator(l) => doc_dirty || dirty.contains(&code::layer_script(l)),
+                Changed::Script(n) => dirty.iter().any(|d| d == n),
+                Changed::Other => false,
+            })
+            .cloned()
+            .collect();
+        if !conflicts.is_empty() {
+            self.disk_changed = true;
+            self.conflicts = conflicts;
+            return false;
+        }
+        if doc_dirty {
+            // Only files the editor does not write changed (icons, scripts
+            // without unsaved text): the preview follows them.
+            self.scripts.refresh_from_disk(&self.doc.profile);
+            self.engine.reload(self.doc.profile.clone());
+            self.known = now;
+            return true;
+        }
+        match Profile::load(&self.dir) {
+            Ok(p) => {
+                self.doc.remember_generators(self.known.generators());
+                self.doc.reload(p.clone());
+                self.scripts.refresh_from_disk(&p);
+                self.engine.reload(p);
+                self.blocked = None;
+                self.known = now;
+                self.disk_changed = false;
+                self.conflicts.clear();
+                self.save_failed = false;
+                self.pick_edit_layer();
+                self.info("Profil modifié sur le disque : rechargé");
+                true
+            }
+            // Being edited by hand, maybe: autosave waits rather than
+            // writing over it.
+            Err(e) => {
+                self.disk_changed = true;
+                self.conflicts = diff;
+                self.error(format!("Le profil sur le disque ne se lit pas : {e}"));
+                false
+            }
+        }
+    }
+
+    /// « Garder les miennes »: what is on disk becomes the base, and each file
+    /// in conflict gets the editor's version at the next write: layers and
+    /// settings from the document, generators without unsaved text as the
+    /// editor knew them. A script with unsaved text is written by Ctrl+S;
+    /// other files (icons…) have no version of the editor's and stay.
+    fn keep_mine(&mut self) {
+        let before = std::mem::replace(&mut self.known, Snapshot::scan(&self.dir));
+        let conflicts = std::mem::take(&mut self.conflicts);
+        self.disk_changed = false;
+        let dirty = self.scripts.dirty_names();
+        let mut layers = Vec::new();
+        let mut settings = false;
+        let mut stay = Vec::new();
+        for path in &conflicts {
+            match classify(path) {
+                Changed::Settings => settings = true,
+                Changed::Layer(n) if !self.is_generated(n) => layers.push(n.to_owned()),
+                Changed::Generator(l) if dirty.contains(&code::layer_script(l)) => {}
+                Changed::Generator(l) if self.is_generated(l) => match before.generator(l) {
+                    Some((text, mode)) => {
+                        let full = self.dir.join(path);
+                        if let Err(e) = deckoder_model::write_atomic(&full, text).and_then(|()| {
+                            std::fs::set_permissions(
+                                &full,
+                                std::os::unix::fs::PermissionsExt::from_mode(*mode),
+                            )
+                        }) {
+                            self.error(format!("{} : {e}", path.display()));
+                        }
+                    }
+                    None => stay.push(path.display().to_string()),
+                },
+                Changed::Script(n) if dirty.iter().any(|d| d == n) => {}
+                _ => stay.push(path.display().to_string()),
+            }
+        }
+        self.doc.force(layers, settings);
+        self.known = Snapshot::scan(&self.dir);
+        if !stay.is_empty() {
+            self.info(format!(
+                "Gardés tels qu'ils sont sur le disque : {}",
+                stay.join(", ")
+            ));
+        }
+    }
+
     fn reload_from_disk(&mut self) {
+        // A new profile whose directory is still missing stays to be written
+        // whole at the first change.
+        if !self.dir.exists() {
+            self.doc = Document::new(empty_profile(&self.dir));
+            self.scripts.discard_changes(&self.doc.profile);
+            self.after_reload();
+            self.engine.reload(self.doc.profile.clone());
+            self.info(
+                "Le dossier n'existe pas encore : profil neuf, créé à la première modification",
+            );
+            return;
+        }
         match open_document(&self.dir) {
             Ok(d) => {
+                // What undoing the reload needs: the generators it may lose.
+                self.doc.remember_generators(self.known.generators());
                 self.doc.reload(d.profile);
                 self.scripts.discard_changes(&self.doc.profile);
-                self.blocked = None;
-                self.disk_changed = false;
-                self.pick_edit_layer();
+                self.after_reload();
+                self.engine.reload(self.doc.profile.clone());
                 self.info("Profil relu depuis le disque");
             }
             Err(e) => self.error(e),
         }
+    }
+
+    fn after_reload(&mut self) {
+        self.blocked = None;
+        self.disk_changed = false;
+        self.conflicts.clear();
+        self.save_failed = false;
+        self.known = Snapshot::scan(&self.dir);
+        self.pick_edit_layer();
     }
 
     /// Runs `then` at once when nothing is unsaved; otherwise asks first to
@@ -569,8 +728,7 @@ impl EditorApp {
                 self.selected = None;
                 self.pressed = None;
                 self.drag_from = None;
-                self.disk_changed = false;
-                self.pick_edit_layer();
+                self.after_reload();
                 self.info(format!("Profil {} ouvert", self.dir.display()));
             }
             Err(e) => self.error(e),
@@ -588,36 +746,8 @@ impl EditorApp {
                 changed = true;
             }
         }
-        if !changed {
-            return;
-        }
-        // Just after a write the events are most likely ours: ignored if the
-        // disk holds what was written, so that a change from outside made in
-        // the meantime is not missed (autosave writes often).
-        if Instant::now() < self.ignore_fs_until
-            && Profile::load(&self.dir).is_ok_and(|p| p == *self.doc.saved())
-        {
-            return;
-        }
-        if self.is_dirty() {
-            self.disk_changed = true;
-            return;
-        }
-        match Profile::load(&self.dir) {
-            Ok(p) => {
-                self.doc.reload(p.clone());
-                self.scripts.refresh_from_disk(&p);
-                self.engine.reload(p);
-                self.blocked = None;
-                self.pick_edit_layer();
-                self.info("Profil modifié sur le disque : rechargé");
-            }
-            // Being edited by hand, maybe: autosave waits rather than
-            // writing over it.
-            Err(e) => {
-                self.disk_changed = true;
-                self.error(format!("Le profil sur le disque ne se lit pas : {e}"));
-            }
+        if changed {
+            self.check_disk();
         }
     }
 
@@ -741,12 +871,19 @@ impl EditorApp {
             };
             match interpret(&file, &self.dir) {
                 Ok(Dropped::Icon(icon)) => {
+                    // A copy into the profile is the editor's own write.
+                    self.known.learn(&self.dir, &[PathBuf::from(&icon)]);
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().appearance.icon = Some(icon);
                     });
                     self.info(format!("Icône de la touche {pos} : {}", file.display()));
                 }
                 Ok(Dropped::Script(name)) => {
+                    self.known.learn(
+                        &self.dir,
+                        &[Path::new(deckoder_model::SCRIPTS_DIR)
+                            .join(format!("{name}.{}", deckoder_model::SCRIPT_EXT))],
+                    );
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().script = Some(name.clone());
                     });
@@ -990,7 +1127,8 @@ impl EditorApp {
                 }
             }
             ui.separator();
-            if self.save_failed {
+            // Undone back to what is on disk: nothing is left to write.
+            if self.save_failed && self.doc.is_dirty() {
                 ui.label(RichText::new("● profil non enregistré").color(SELECTED))
                     .on_hover_text(&self.status.text);
             }
@@ -1749,7 +1887,18 @@ impl EditorApp {
                                         if let Some(l) = p.layers.get_mut(&n) {
                                             l.generated = true;
                                         }
-                                        self.open_script(&code::layer_script(&n));
+                                        // Its generator is on disk before the
+                                        // layer that refers to it.
+                                        let script = code::layer_script(&n);
+                                        let made = self
+                                            .scripts
+                                            .open(&p, &script)
+                                            .and_then(|()| self.scripts.write_new_file(&p, &script));
+                                        self.after_write();
+                                        if let Err(e) = made {
+                                            *error = Some(e);
+                                            return;
+                                        }
                                     }
                                     self.edit("", |prof| *prof = p);
                                     self.edit_layer = Some(n);
@@ -1824,7 +1973,7 @@ impl EditorApp {
                     ui.text_edit_singleline(name).text_menu().request_focus();
                     ui.label(
                         RichText::new(format!(
-                            "Créé dans {}/<nom>.{} à l'enregistrement",
+                            "Créé tout de suite dans {}/<nom>.{}",
                             deckoder_model::SCRIPTS_DIR,
                             deckoder_model::SCRIPT_EXT
                         ))
@@ -1837,7 +1986,9 @@ impl EditorApp {
                         let enter = ui.input(|i| i.key_pressed(Key::Enter));
                         if ui.button("Créer").clicked() || enter {
                             let n = name.trim().to_owned();
-                            match self.scripts.create(&self.doc.profile, &n) {
+                            let made = self.scripts.create(&self.doc.profile, &n);
+                            self.after_write();
+                            match made {
                                 Ok(()) => {
                                     if let Some((layer, pos)) = target.clone() {
                                         self.edit("", |p| {
@@ -1978,10 +2129,13 @@ impl eframe::App for EditorApp {
         if self.disk_changed {
             egui::Panel::top("disk").show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let files: Vec<String> =
+                        self.conflicts.iter().map(|p| p.display().to_string()).collect();
                     ui.colored_label(
                         SELECTED,
                         "Le profil a changé sur le disque pendant que vous l'éditiez : l'enregistrement automatique attend.",
-                    );
+                    )
+                    .on_hover_text(format!("Modifié ailleurs : {}", files.join(", ")));
                     if ui
                         .button("Relire le disque")
                         .on_hover_text("Ctrl+Z revient ensuite à votre version du profil ; le texte non enregistré des scripts est perdu")
@@ -1991,10 +2145,10 @@ impl eframe::App for EditorApp {
                     }
                     if ui
                         .button("Garder les miennes")
-                        .on_hover_text("Votre version est enregistrée par-dessus")
+                        .on_hover_text("Votre version des fichiers modifiés ailleurs est enregistrée par-dessus ; le texte non enregistré des scripts l'est par Ctrl+S")
                         .clicked()
                     {
-                        self.disk_changed = false;
+                        self.keep_mine();
                     }
                 });
             });
@@ -2220,6 +2374,8 @@ mod tests {
         assert!(!app.doc.is_dirty());
         let profile = app.doc.profile.clone();
         app.scripts.create(&profile, "neuf").unwrap();
+        app.after_write();
+        app.scripts.set_text("neuf", "-- à moi\n");
         app.guard(Pending::Reload, &ctx);
         assert!(matches!(app.dialog, Some(Dialog::Unsaved(Pending::Reload))));
         // Ouvrir sans enregistrer.
@@ -2402,5 +2558,81 @@ mod tests {
             Some(format!("2 {PREVIEW_OFFLINE}").as_str())
         );
         assert!(server.accept().is_err(), "nothing reached the server");
+    }
+
+    /// A change made elsewhere is seen right before writing, file by file,
+    /// with no time window: nothing is written over it until the user chooses.
+    /// « Garder les miennes » writes the editor's version of each file in
+    /// conflict; with nothing pending, a change is read at once and clears
+    /// the banner.
+    #[test]
+    fn changes_on_disk_are_checked_before_writing() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let main = a.path().join("layers/Main.toml");
+        let mut app = editor(a.path(), &sockets);
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = Some(Color::WHITE);
+        });
+        let theirs = "# ailleurs\nfill = [\"1,1\"]\n";
+        std::fs::write(&main, theirs).unwrap();
+        assert!(!app.flush());
+        assert!(app.disk_changed);
+        assert_eq!(app.conflicts, [PathBuf::from("layers/Main.toml")]);
+        assert_eq!(std::fs::read_to_string(&main).unwrap(), theirs);
+
+        // Garder les miennes.
+        app.keep_mine();
+        assert!(!app.disk_changed && app.doc.is_dirty());
+        assert!(app.flush());
+        assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
+
+        // Nothing pending: read again, no banner left.
+        app.disk_changed = true;
+        std::fs::write(&main, theirs).unwrap();
+        assert!(app.check_disk());
+        assert!(!app.disk_changed && app.conflicts.is_empty());
+        assert_eq!(app.doc.profile, Profile::load(a.path()).unwrap());
+        assert!(!app.doc.is_dirty());
+
+        // Back to what the editor knows: nothing to choose either.
+        app.edit("", |p| p.settings.stack.clear());
+        std::fs::write(a.path().join("deck.toml"), "stack = []\n").unwrap();
+        assert!(!app.check_disk() && app.disk_changed);
+        std::fs::write(a.path().join("deck.toml"), "stack = [\"Main\"]\n").unwrap();
+        assert!(app.check_disk() && !app.disk_changed);
+    }
+
+    /// The editor's own writes are not changes from elsewhere: a new script
+    /// and an autosave right after it raise no banner.
+    #[test]
+    fn own_writes_are_known() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let mut app = editor(a.path(), &sockets);
+        let profile = app.doc.profile.clone();
+        app.scripts.create(&profile, "neuf").unwrap();
+        app.after_write();
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = Some(Color::WHITE);
+        });
+        assert!(app.flush());
+        assert!(!app.disk_changed);
+        assert!(app.known.diff(&Snapshot::scan(a.path())).is_empty());
+    }
+
+    /// Reading the disk again when the profile directory does not exist yet
+    /// keeps a new profile, to be written at the first change.
+    #[test]
+    fn reloading_a_missing_profile_keeps_it_new() {
+        let sockets = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("neuf");
+        let mut app = editor(&dir, &sockets);
+        app.reload_from_disk();
+        assert_eq!(app.doc.profile, empty_profile(&dir));
+        app.edit("", |p| p.settings.stack.push("Dev".into()));
+        assert!(app.flush());
+        assert_eq!(Profile::load(&dir).unwrap(), app.doc.profile);
     }
 }

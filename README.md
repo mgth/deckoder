@@ -79,17 +79,23 @@ aussitôt : le deck suit l'édition en direct. Ctrl+Z / Ctrl+Maj+Z annulent et
 rétablissent sur 200 niveaux, et chaque pas est lui aussi enregistré : revenir
 en arrière revient en arrière sur le disque. Le fichier d'un calque supprimé
 est gardé de côté (`layers/<Nom>.toml.bak`, ou `.bak.1`… si le nom est pris),
-et Ctrl+Z le remet en place avec ses commentaires.
+et Ctrl+Z le remet en place avec ses commentaires ; un lien symbolique est
+retiré, jamais suivi, et remis tel quel.
 L'historique d'annulation vit le temps de la session de l'éditeur.
 
-Seuls les fichiers modifiés sont réécrits, et leurs commentaires sont
-conservés. Les scripts, eux, ne s'enregistrent qu'avec Ctrl+S (un script à
-moitié tapé ne part pas au démon) ; quitter, relire le disque ou ouvrir un
-autre profil avec un script non enregistré demande quoi faire. Si un fichier
-change sur le disque pendant l'édition, l'éditeur le relit ; si une
-modification attendait d'être écrite, ou si le fichier ne se lit plus,
-l'enregistrement automatique s'arrête et un bandeau demande quelle version
-garder.
+Seuls les fichiers modifiés sont réécrits, avec leurs commentaires et leurs
+droits. Les scripts, eux, ne s'enregistrent qu'avec Ctrl+S (un script à
+moitié tapé ne part pas au démon) ; un nouveau script, ou le script d'un
+nouveau calque généré, est créé aussitôt à partir du modèle. Quitter, relire
+le disque ou ouvrir un autre profil avec un script non enregistré demande quoi
+faire. L'éditeur compare le disque à ce qu'il en connaît avant chaque écriture
+et à chaque changement signalé, fichier par fichier (scripts et icônes
+compris) : un changement fait ailleurs est relu ; s'il touche un fichier que
+l'éditeur doit écrire, ou si le profil ne se lit plus, l'enregistrement
+automatique s'arrête et un bandeau demande quelle version garder. « Garder les
+miennes » réécrit la version de l'éditeur de chacun de ces fichiers (Ctrl+S
+pour les scripts non enregistrés) ; les autres restent tels qu'ils sont sur le
+disque.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
 l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
@@ -302,7 +308,8 @@ return { fill = { "2,1-2," .. layer.cols }, buttons = buttons }
 (chemins relatifs, sans `..`). Les boutons ont les mêmes champs que dans un
 fichier TOML, `script` et `params` compris. L'éditeur affiche un calque généré
 en lecture seule ; « Convertir en calque écrit » le fige en TOML (le script est
-gardé en `<Nom>.luau.bak` à l'enregistrement). Exemple : `Pavé`, un pavé
+gardé en `<Nom>.luau.bak`, tel qu'il est enregistré ; Ctrl+Z le remet, et le
+texte non enregistré du script reste dans l'éditeur jusqu'à Ctrl+S). Exemple : `Pavé`, un pavé
 numérique ouvert par la touche 1,1 de Main.
 
 ## Profil

@@ -2,6 +2,7 @@
 
 mod app;
 mod code;
+mod disk;
 mod doc;
 mod drop;
 mod icon;
