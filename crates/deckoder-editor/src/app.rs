@@ -796,6 +796,10 @@ impl EditorApp {
                     &by_save
                 };
                 failed.extend(named.iter().map(|p| (p.clone(), why.clone())));
+                // Never a success: the profile as a whole if nothing is named.
+                if named.is_empty() {
+                    failed.push((PathBuf::from("."), why));
+                }
             }
         }
         // Whatever else changed on disk, as usual; open scripts and the
