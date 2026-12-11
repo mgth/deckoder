@@ -87,7 +87,7 @@ accessible au seul utilisateur).
 ### Langue
 
 L'éditeur suit la langue du système : `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
-`LANG`, puis la langue choisie dans les réglages de KDE (`plasma-localerc`), puis
+`LANG`, puis la langue et la région choisies dans KDE (`plasma-localerc`), puis
 les préférences du système ; en anglais si aucune n'est traduite. La liste en
 haut à droite (aussi sur l'écran d'erreur du profil) en impose une autre ; le
 choix est gardé dans `~/.config/deckoder-editor/language`, hors du dossier de

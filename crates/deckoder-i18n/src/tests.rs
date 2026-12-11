@@ -332,19 +332,41 @@ fn message_is_translated_when_shown() {
 
 #[test]
 fn desktop_language_from_plasma_settings() {
-    let dir = tempfile::tempdir().unwrap();
-    assert!(desktop_languages(dir.path()).is_empty());
-    std::fs::write(
-        dir.path().join("plasma-localerc"),
-        "[Formats]\nLANG=en_US.UTF-8\n\n[Translations]\nLANGUAGE=fr:en_US\n",
-    )
-    .unwrap();
-    assert_eq!(desktop_languages(dir.path()), ["fr", "en_US"]);
+    let user = tempfile::tempdir().unwrap();
+    let system = tempfile::tempdir().unwrap();
+    let files = [
+        user.path().join("plasma-localerc"),
+        system.path().join("plasma-localerc"),
+    ];
+    let write = |i: usize, text: &str| std::fs::write(&files[i], text).unwrap();
     // LANG=C.UTF-8 and nothing else in the environment: KDE's choice wins.
-    let candidates = ["C.UTF-8".to_owned()]
-        .into_iter()
-        .chain(desktop_languages(dir.path()));
-    assert_eq!(first_supported(candidates).tag, "fr");
+    let pick = || {
+        let candidates = ["C.UTF-8".to_owned()]
+            .into_iter()
+            .chain(desktop_languages(&files));
+        first_supported(candidates).tag
+    };
+    assert!(desktop_languages(&files).is_empty());
+    assert_eq!(pick(), "en");
+    // Only the region set, in the user's file.
+    write(0, "[Formats]\nLANG=fr_FR.UTF-8\n");
+    assert_eq!(desktop_languages(&files), ["fr_FR.UTF-8"]);
+    assert_eq!(pick(), "fr");
+    // The system's translations come before the user's region.
+    write(0, "[Formats]\nLANG=en_US.UTF-8\n");
+    write(1, "[Translations][$i]\nLANGUAGE=fr:en\n");
+    assert_eq!(desktop_languages(&files), ["fr", "en", "en_US.UTF-8"]);
+    assert_eq!(pick(), "fr");
+    // The user's translations override the system's, key by key.
+    write(
+        0,
+        "[Formats]\nLANG=fr_FR.UTF-8\n\n[Translations]\nLANGUAGE=en_US\n",
+    );
+    assert_eq!(desktop_languages(&files), ["en_US", "fr_FR.UTF-8"]);
+    assert_eq!(pick(), "en");
+    // An empty value is unset: the next file decides.
+    write(0, "[Translations]\nLANGUAGE=\n");
+    assert_eq!(desktop_languages(&files), ["fr", "en"]);
 }
 
 #[test]

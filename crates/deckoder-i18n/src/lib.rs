@@ -22,7 +22,7 @@
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Display;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -103,7 +103,8 @@ pub fn by_tag(tag: &str) -> Option<Language> {
 /// The POSIX variables come first, so a shell can still force a language:
 /// `LANGUAGE` (GNU's list of preferences, `fr:en`), then `LC_ALL`,
 /// `LC_MESSAGES` and `LANG`. Then the desktop's choice, which a session may
-/// not export: KDE's `plasma-localerc`. The system's preferred languages last.
+/// not export: KDE's `plasma-localerc` (language, then region). The system's
+/// preferred languages last.
 pub fn system_language() -> Language {
     let env = |key| std::env::var(key).ok();
     let preferences = env("LANGUAGE")
@@ -112,9 +113,7 @@ pub fn system_language() -> Language {
     let variables = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(env);
-    let desktop = config_home()
-        .map(|dir| desktop_languages(&dir))
-        .unwrap_or_default();
+    let desktop = desktop_languages(&kde_files());
     first_supported(
         preferences
             .chain(variables)
@@ -142,24 +141,52 @@ fn split_list(list: &str) -> Vec<String> {
     list.split(':').map(str::to_owned).collect()
 }
 
-/// The languages KDE's settings choose (`[Translations] LANGUAGE=fr:en_US` in
-/// `plasma-localerc`), in order of preference; none if the file is absent.
-fn desktop_languages(config_home: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(config_home.join("plasma-localerc")) else {
-        return Vec::new();
-    };
-    let mut section = "";
+/// KDE's `plasma-localerc` files, most specific first: the user's, then the
+/// system's (`$XDG_CONFIG_DIRS`, `/etc/xdg` by default).
+fn kde_files() -> Vec<PathBuf> {
+    let system = std::env::var_os("XDG_CONFIG_DIRS")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".into());
+    config_home()
+        .into_iter()
+        .chain(std::env::split_paths(&system).filter(|p| p.is_absolute()))
+        .map(|dir| dir.join("plasma-localerc"))
+        .collect()
+}
+
+/// The languages KDE's settings choose, in order of preference: the
+/// translations (`[Translations] LANGUAGE=fr:en_US`), then the region
+/// (`[Formats] LANG=fr_FR.UTF-8`). Each key comes from the first of `files`
+/// that sets it, as KDE cascades them; none if no file says.
+fn desktop_languages(files: &[PathBuf]) -> Vec<String> {
+    let texts: Vec<String> = files
+        .iter()
+        .filter_map(|f| std::fs::read_to_string(f).ok())
+        .collect();
+    let lookup = |section, key| texts.iter().find_map(|t| ini_value(t, section, key));
+    let mut out = lookup("Translations", "LANGUAGE")
+        .map(|v| split_list(&v))
+        .unwrap_or_default();
+    out.extend(lookup("Formats", "LANG"));
+    out
+}
+
+/// `key` of `[section]` in a KDE settings file. Markers such as `[$i]` after
+/// a group or a key are ignored; an empty value counts as unset.
+fn ini_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut current = "";
     for line in text.lines().map(str::trim) {
-        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
-            section = name;
-        } else if section == "Translations"
-            && let Some((key, value)) = line.split_once('=')
-            && key.trim() == "LANGUAGE"
+        if let Some(group) = line.strip_prefix('[') {
+            current = group.split(']').next().unwrap_or("");
+        } else if current == section
+            && let Some((k, v)) = line.split_once('=')
+            && k.split('[').next().unwrap_or("").trim() == key
+            && !v.trim().is_empty()
         {
-            return split_list(value.trim());
+            return Some(v.trim().to_owned());
         }
     }
-    Vec::new()
+    None
 }
 
 /// The first of `candidates` that [`resolve`]s, else English. Apart from the

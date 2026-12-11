@@ -9,8 +9,23 @@ use std::sync::Mutex;
 use deckoder_i18n::{LANGUAGES, Language, by_tag, config_home, set_language, system_language, tr};
 use egui::{ComboBox, Ui};
 
-/// Language imposed by the user (`None`: the system's).
-static CHOICE: Mutex<Option<Language>> = Mutex::new(None);
+/// The user's choice, and the system's language as detected: one value for
+/// the "Automatic (…)" label and for the texts, read again only when the
+/// user picks "Automatic", not on every frame.
+struct State {
+    /// Imposed by the user; `None`: the system's.
+    choice: Option<Language>,
+    system: Language,
+}
+
+static STATE: Mutex<State> = Mutex::new(State {
+    choice: None,
+    system: LANGUAGES[0],
+});
+
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Under an absolute configuration folder only: an empty or relative
 /// `XDG_CONFIG_HOME` would move the choice with the working directory.
@@ -18,9 +33,14 @@ fn pref_file() -> Option<PathBuf> {
     Some(config_home()?.join("deckoder-editor").join("language"))
 }
 
+/// Applies `choice`; "Automatic" detects the system's language again.
 fn apply(choice: Option<Language>) {
-    set_language(choice.unwrap_or_else(system_language));
-    *CHOICE.lock().unwrap_or_else(|e| e.into_inner()) = choice;
+    let mut state = state();
+    if choice.is_none() {
+        state.system = system_language();
+    }
+    state.choice = choice;
+    set_language(choice.unwrap_or(state.system));
 }
 
 /// Reads the saved preference, `None` (the system's) if there is none or it
@@ -46,19 +66,30 @@ fn save(file: &Path, choice: Option<Language>) -> std::io::Result<()> {
 
 /// To call at startup, before the first frame.
 pub fn init() {
+    // Read even when a language is imposed: the list still names it.
+    state().system = system_language();
     apply(pref_file().as_deref().and_then(load));
 }
 
 /// Language picker: "Automatic (…)" then each language in its own name.
 pub fn selector(ui: &mut Ui) {
-    let current = *CHOICE.lock().unwrap_or_else(|e| e.into_inner());
-    let auto_label = tr!("language.auto", language = system_language().native_name);
+    let (current, system) = {
+        let state = state();
+        (state.choice, state.system)
+    };
+    let auto_label = tr!("language.auto", language = system.native_name);
     let shown = current.map_or(auto_label.clone(), |l| l.native_name.to_owned());
     let mut wanted = current;
+    let mut redetect = false;
     ComboBox::from_id_salt("deckoder-language")
         .selected_text(shown)
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut wanted, None, auto_label);
+            // Picked again while already automatic: the desktop's language
+            // may have changed since it was read.
+            if ui.selectable_label(current.is_none(), auto_label).clicked() {
+                redetect = current.is_none();
+                wanted = None;
+            }
             ui.separator();
             for l in LANGUAGES {
                 ui.selectable_value(&mut wanted, Some(l), l.native_name);
@@ -66,7 +97,9 @@ pub fn selector(ui: &mut Ui) {
         })
         .response
         .on_hover_text(tr!("language.tip"));
-    if wanted != current {
+    if redetect {
+        apply(None);
+    } else if wanted != current {
         apply(wanted);
         if let Some(file) = pref_file()
             && let Err(e) = save(&file, wanted)
