@@ -38,6 +38,20 @@ pub fn script_file(profile: &Profile, name: &str) -> Result<PathBuf, String> {
 /// through links. What does not exist yet is accepted: the editor creates it
 /// there, as a plain directory or file.
 pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
+    let shown = confined_dir(root, path)?;
+    let link = |p: &Path| format!("lien symbolique refusé : {}", p.display());
+    match kind_of(path)? {
+        None => Ok(()),
+        Some(t) if t.is_symlink() => Err(link(&shown)),
+        Some(t) if !t.is_file() => Err(format!("{} n'est pas un fichier", shown.display())),
+        Some(_) => Ok(()),
+    }
+}
+
+/// Like [`confined`], for the directory of `path` only: `path` itself may be
+/// a link, to be removed or made, never followed. Returns `path` as shown,
+/// relative to the profile.
+pub(crate) fn confined_dir(root: &Path, path: &Path) -> Result<PathBuf, String> {
     let (Some(dir), Some(file)) = (path.parent(), path.file_name()) else {
         return Err(format!("{} : chemin invalide", path.display()));
     };
@@ -47,7 +61,7 @@ pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
     let shown = Path::new(kind).join(file);
     let link = |p: &Path| format!("lien symbolique refusé : {}", p.display());
     match kind_of(dir)? {
-        None => return Ok(()),
+        None => return Ok(shown),
         Some(t) if t.is_symlink() => return Err(link(Path::new(kind))),
         Some(t) if !t.is_dir() => {
             return Err(format!(
@@ -64,12 +78,7 @@ pub(crate) fn confined(root: &Path, path: &Path) -> Result<(), String> {
     if canonical(dir)? != canonical(root)?.join(kind) {
         return Err(format!("{} : hors du profil", Path::new(kind).display()));
     }
-    match kind_of(path)? {
-        None => Ok(()),
-        Some(t) if t.is_symlink() => Err(link(&shown)),
-        Some(t) if !t.is_file() => Err(format!("{} n'est pas un fichier", shown.display())),
-        Some(_) => Ok(()),
-    }
+    Ok(shown)
 }
 
 /// What `p` itself is, links not followed; `None` if nothing is there.
@@ -156,14 +165,48 @@ impl Scripts {
 
     /// A new script from the template, opened in the code panel.
     pub fn create(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
-        if !valid_layer_name(name) || name.contains('.') {
+        // The name goes into the template's Luau string as is.
+        let plain = name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' '));
+        if !valid_layer_name(name) || !plain {
             return Err("nom invalide : lettres, chiffres, tirets".into());
         }
         if self.buffers.contains_key(name) || script_file(profile, name)?.exists() {
             return Err(format!("le script « {name} » existe déjà"));
         }
         self.open(profile, name)?;
-        self.write_new_file(profile, name)
+        let made = self.write_new_file(profile, name);
+        if made.is_err() {
+            // Nothing is left of the attempt: it can be made again.
+            self.buffers.remove(name);
+            if self.open.as_deref() == Some(name) {
+                self.open = None;
+            }
+        }
+        made
+    }
+
+    /// Writes the text of the buffer `name` now, whatever else is unsaved.
+    pub fn save_one(&mut self, profile: &Profile, name: &str) -> Result<(), String> {
+        let path = script_file(profile, name)?;
+        let b = self
+            .buffers
+            .get_mut(name)
+            .ok_or_else(|| format!("{} n'est pas ouvert", script_display(name)))?;
+        if let Some(e) = &b.error {
+            return Err(e.clone());
+        }
+        let write = || -> std::io::Result<()> {
+            std::fs::create_dir_all(path.parent().expect("script path has a parent"))?;
+            deckoder_model::write_atomic(&path, b.text.as_bytes())
+        };
+        let done = write().map_err(|e| format!("{} : {e}", script_display(name)));
+        if done.is_ok() {
+            b.saved = Some(b.text.clone());
+        }
+        self.written.push(path);
+        done
     }
 
     /// Writes the text of `name`, a script opened but not on disk yet, so that
@@ -176,7 +219,11 @@ impl Scripts {
             .buffers
             .get_mut(name)
             .ok_or_else(|| format!("{} n'est pas ouvert", script_display(name)))?;
-        if b.saved.is_some() || b.error.is_some() {
+        if let Some(e) = &b.error {
+            return Err(e.clone());
+        }
+        // On disk already, as the buffer read it.
+        if std::fs::symlink_metadata(&path).is_ok() {
             return Ok(());
         }
         let text = b.text.clone();
@@ -186,8 +233,12 @@ impl Scripts {
                 .write(true)
                 .create_new(true)
                 .open(&path)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()
+            // A file only partly written is not left behind.
+            f.write_all(text.as_bytes())
+                .and_then(|()| f.sync_all())
+                .inspect_err(|_| {
+                    let _ = std::fs::remove_file(&path);
+                })
         };
         let done = write().map_err(|e| format!("{} : {e}", script_display(name)));
         self.written.push(path.clone());

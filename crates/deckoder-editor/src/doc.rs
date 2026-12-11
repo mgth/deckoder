@@ -3,13 +3,14 @@
 //! Every change is written to disk shortly after it is made ([`Document::autosave`]),
 //! undo and redo included: the undo history is what lets the user go back.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use deckoder_model::{Button, EditError, LAYERS_DIR, LoadError, Profile, SCRIPT_EXT};
 
-use crate::code::{LAYER_TEMPLATE, Scripts, confined};
+use crate::code::{LAYER_TEMPLATE, Scripts, confined, confined_dir};
 
 /// Edits of the same kind closer than this share one undo step (typing a label,
 /// dragging a slider).
@@ -55,8 +56,12 @@ pub struct Document {
     saved: Profile,
     saved_ids: Ids,
     next_id: u64,
-    undo: Vec<(Profile, Ids)>,
-    redo: Vec<(Profile, Ids)>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// The generators on disk when the current state was last there: set
+    /// for a state left by a reload, so that coming back to it writes back
+    /// the generators the reload lost, in the revision it had.
+    gens: Gens,
     last_edit: Option<(String, Instant)>,
     /// Generators kept aside in this session: the name of their layer, its
     /// identity when known, their text and permissions. A layer that comes
@@ -79,7 +84,18 @@ pub struct Document {
     /// Files of the profile that saves wrote, moved or removed since last
     /// asked: the editor's own changes, not changes from elsewhere.
     touched: Vec<PathBuf>,
+    /// The profile was read from disk, or written there once.
+    on_disk: bool,
 }
+
+/// Text and permissions of generators, by layer name.
+pub type Generators = BTreeMap<String, (Vec<u8>, u32)>;
+
+/// The generators a state of the history needs, when the disk lost them.
+type Gens = Option<Rc<Generators>>;
+
+/// A state of the history.
+type Step = (Profile, Ids, Gens);
 
 /// A layer file kept aside.
 #[derive(Clone, Debug)]
@@ -95,6 +111,7 @@ impl Document {
         let profile = Profile::load(dir)?;
         let mut d = Self::with_saved(profile.clone(), profile);
         d.saved_ids = d.ids.clone();
+        d.on_disk = true;
         Ok(d)
     }
 
@@ -118,6 +135,7 @@ impl Document {
             next_id: 0,
             undo: Vec::new(),
             redo: Vec::new(),
+            gens: None,
             last_edit: None,
             archived: Vec::new(),
             save_at: None,
@@ -126,6 +144,7 @@ impl Document {
             force_settings: false,
             restored: false,
             touched: Vec::new(),
+            on_disk: false,
         };
         d.sync_ids();
         d
@@ -150,7 +169,7 @@ impl Document {
     }
 
     fn apply(&mut self, key: &str, f: impl FnOnce(&mut Profile, &mut Ids)) {
-        let before = (self.profile.clone(), self.ids.clone());
+        let before = (self.profile.clone(), self.ids.clone(), self.gens.clone());
         f(&mut self.profile, &mut self.ids);
         self.sync_ids();
         if self.profile == before.0 && self.ids == before.1 {
@@ -173,20 +192,19 @@ impl Document {
         self.save_at = Some(Instant::now() + AUTOSAVE_DELAY);
     }
 
-    /// One more undo step, the oldest dropped past [`MAX_UNDO`].
-    fn push_undo(&mut self, step: (Profile, Ids)) {
+    /// One more undo step, the oldest dropped past [`MAX_UNDO`], and with it
+    /// what only it could bring back.
+    fn push_undo(&mut self, step: Step) {
         self.undo.push(step);
         if self.undo.len() > MAX_UNDO {
             self.undo.remove(0);
+            self.prune_archives();
         }
     }
 
-    /// Frees the layer files kept in memory for identities that neither the
-    /// profile nor the history can bring back.
+    /// Frees the layer files and generators kept in memory for identities
+    /// that neither the profile nor the history can bring back.
     fn prune_archives(&mut self) {
-        if self.archived_files.is_empty() {
-            return;
-        }
         let reachable: HashSet<u64> = self
             .ids
             .values()
@@ -194,11 +212,13 @@ impl Document {
                 self.undo
                     .iter()
                     .chain(&self.redo)
-                    .flat_map(|(_, i)| i.values()),
+                    .flat_map(|(_, i, _)| i.values()),
             )
             .copied()
             .collect();
         self.archived_files.retain(|id, _| reachable.contains(id));
+        self.archived
+            .retain(|(_, id, _, _)| id.is_none_or(|id| reachable.contains(&id)));
     }
 
     /// Writes these layers, and the settings if `settings`, at the next save,
@@ -214,6 +234,117 @@ impl Document {
         self.changed();
     }
 
+    /// The layer `name` as last saved or read.
+    pub fn saved_layer(&self, name: &str) -> Option<&deckoder_model::Layer> {
+        self.saved.layers.get(name)
+    }
+
+    /// A new profile, never written: nothing of it is on disk yet.
+    pub fn is_new(&self) -> bool {
+        !self.on_disk
+    }
+
+    /// The layers whose files (`.toml`, or the generator) the next save
+    /// writes, moves or removes.
+    pub fn pending_layers(&self) -> BTreeSet<String> {
+        self.profile
+            .layers
+            .keys()
+            .chain(self.saved.layers.keys())
+            .filter(|n| {
+                self.profile.layers.get(*n) != self.saved.layers.get(*n)
+                    || self.ids.get(*n) != self.saved_ids.get(*n)
+                    || self.forced.contains(*n)
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Whether the next save writes `deck.toml`.
+    pub fn settings_pending(&self) -> bool {
+        self.force_settings || self.profile.settings != self.saved.settings
+    }
+
+    /// Takes changes made on disk to files no save of the editor is about to
+    /// write: the layers `layers` and, if `settings`, the settings, as `disk`
+    /// has them. Every state of the history that still had them as last
+    /// saved gets the new version too, so that undoing the user's own edits
+    /// does not undo a change made elsewhere; a state the user changed them
+    /// in keeps its version.
+    pub fn merge_disk(&mut self, disk: &Profile, layers: &BTreeSet<String>, settings: bool) {
+        for name in layers {
+            let old = self.saved.layers.get(name).cloned();
+            let new = disk.layers.get(name).cloned();
+            if old == new {
+                continue;
+            }
+            let id = match self.saved_ids.get(name) {
+                Some(id) => *id,
+                None => {
+                    self.next_id += 1;
+                    self.next_id - 1
+                }
+            };
+            let states = std::iter::once((&mut self.profile, &mut self.ids)).chain(
+                self.undo
+                    .iter_mut()
+                    .chain(self.redo.iter_mut())
+                    .map(|(p, i, _)| (p, i)),
+            );
+            for (p, ids) in states {
+                if p.layers.get(name) != old.as_ref() {
+                    continue;
+                }
+                match &new {
+                    Some(l) => {
+                        p.layers.insert(name.clone(), l.clone());
+                        ids.entry(name.clone()).or_insert(id);
+                    }
+                    None => {
+                        p.layers.remove(name);
+                        ids.remove(name);
+                    }
+                }
+            }
+            match new {
+                Some(l) => {
+                    self.saved.layers.insert(name.clone(), l);
+                    self.saved_ids.insert(name.clone(), id);
+                }
+                None => {
+                    self.saved.layers.remove(name);
+                    self.saved_ids.remove(name);
+                }
+            }
+        }
+        if settings && self.saved.settings != disk.settings {
+            let old = std::mem::replace(&mut self.saved.settings, disk.settings.clone());
+            let states = std::iter::once(&mut self.profile).chain(
+                self.undo
+                    .iter_mut()
+                    .chain(self.redo.iter_mut())
+                    .map(|(p, _, _)| p),
+            );
+            for p in states {
+                if p.settings == old {
+                    p.settings = disk.settings.clone();
+                }
+            }
+        }
+    }
+
+    /// The generated layer `name`, just added, has its generator on disk
+    /// already: the layer counts as saved, so that undoing its creation, or
+    /// converting it, takes that file aside.
+    pub fn adopt_generated(&mut self, name: &str) {
+        if let (Some(l), Some(id)) = (self.profile.layers.get(name), self.ids.get(name))
+            && l.generated
+        {
+            self.saved.layers.insert(name.to_owned(), l.clone());
+            self.saved_ids.insert(name.to_owned(), *id);
+        }
+    }
+
     /// The files saves wrote, moved or removed since the last call, even
     /// those of a save that failed half-way.
     pub fn take_touched(&mut self) -> Vec<PathBuf> {
@@ -224,26 +355,6 @@ impl Document {
     /// cleared by the call.
     pub fn take_restored(&mut self) -> bool {
         std::mem::take(&mut self.restored)
-    }
-
-    /// Keeps the generators of the current generated layers, as last known on
-    /// disk, so that undoing a reload can write back one that the reload lost.
-    pub fn remember_generators(
-        &mut self,
-        known: &std::collections::BTreeMap<String, (Vec<u8>, u32)>,
-    ) {
-        for (name, layer) in &self.profile.layers {
-            if !layer.generated {
-                continue;
-            }
-            let (Some((text, mode)), Some(id)) = (known.get(name), self.ids.get(name)) else {
-                continue;
-            };
-            let entry = (name.clone(), Some(*id), text.clone(), *mode);
-            if !self.archived.contains(&entry) {
-                self.archived.push(entry);
-            }
-        }
     }
 
     /// Renames a layer and every reference to it, the parameters of kind
@@ -277,20 +388,22 @@ impl Document {
     }
 
     pub fn undo(&mut self) {
-        if let Some((p, ids)) = self.undo.pop() {
+        if let Some((p, ids, gens)) = self.undo.pop() {
             let p = std::mem::replace(&mut self.profile, p);
             let ids = std::mem::replace(&mut self.ids, ids);
-            self.redo.push((p, ids));
+            let gens = std::mem::replace(&mut self.gens, gens);
+            self.redo.push((p, ids, gens));
             self.last_edit = None;
             self.changed();
         }
     }
 
     pub fn redo(&mut self) {
-        if let Some((p, ids)) = self.redo.pop() {
+        if let Some((p, ids, gens)) = self.redo.pop() {
             let p = std::mem::replace(&mut self.profile, p);
             let ids = std::mem::replace(&mut self.ids, ids);
-            self.undo.push((p, ids));
+            let gens = std::mem::replace(&mut self.gens, gens);
+            self.undo.push((p, ids, gens));
             self.last_edit = None;
             self.changed();
         }
@@ -326,26 +439,21 @@ impl Document {
         Some(result)
     }
 
-    /// The saved name each layer comes from: the layer with the same identity,
-    /// or else the saved layer of the same name that no other layer comes from.
+    /// The saved name each layer comes from: the saved layer with the same
+    /// identity.
     fn origins(&self) -> BTreeMap<String, String> {
         let saved_by_id: HashMap<u64, &String> =
             self.saved_ids.iter().map(|(n, id)| (*id, n)).collect();
-        let current: HashSet<u64> = self.ids.values().copied().collect();
         self.profile
             .layers
             .keys()
             .filter_map(|name| {
+                // By identity only: a layer that takes the name of another
+                // one has a file of its own, the other's goes aside first.
                 let from = self
                     .ids
                     .get(name)
-                    .and_then(|id| saved_by_id.get(id).copied())
-                    .or_else(|| {
-                        self.saved_ids
-                            .get_key_value(name)
-                            .filter(|(_, id)| !current.contains(id))
-                            .map(|(n, _)| n)
-                    })?;
+                    .and_then(|id| saved_by_id.get(id).copied())?;
                 Some((name.clone(), from.clone()))
             })
             .collect()
@@ -354,14 +462,14 @@ impl Document {
     /// The identity of the layer `name` in the nearest state of the history,
     /// before or after the current one, where it is generated.
     fn past_identity(&self, name: &str) -> Option<u64> {
-        let generated = |(p, ids): &(Profile, Ids)| {
+        let generated = |(p, ids, _): &Step| {
             p.layers
                 .get(name)
                 .is_some_and(|l| l.generated)
                 .then(|| ids.get(name).copied())
                 .flatten()
         };
-        let nth_last = |v: &[(Profile, Ids)], i: usize| {
+        let nth_last = |v: &[Step], i: usize| {
             let j = v.len().checked_sub(i + 1)?;
             generated(&v[j])
         };
@@ -441,19 +549,29 @@ impl Document {
         let mut restore = Vec::new();
         for (name, _) in self.profile.layers.iter().filter(|(_, l)| l.generated) {
             let script = self.profile.layer_script_path(name);
-            if generators.contains_key(name) || std::fs::symlink_metadata(&script).is_ok() {
+            if std::fs::symlink_metadata(&script).is_ok() {
                 continue;
             }
+            // The revision this state had on disk when a reload left it,
+            // else the generator kept aside for its identity. Written back
+            // even when the editor holds unsaved text for it: that text is
+            // saved over it by Ctrl+S, keeping its permissions.
             let id = self.ids.get(name).copied();
-            match self
-                .archived
-                .iter()
-                .rev()
-                .find(|(_, i, _, _)| i.is_some() && *i == id)
-            {
-                Some((_, _, text, mode)) => {
-                    restore.push((name.clone(), script, text.clone(), *mode))
-                }
+            let kept = self
+                .gens
+                .as_ref()
+                .and_then(|g| g.get(name))
+                .map(|(t, m)| (t, m))
+                .or_else(|| {
+                    self.archived
+                        .iter()
+                        .rev()
+                        .find(|(_, i, _, _)| i.is_some() && *i == id)
+                        .map(|(_, _, text, mode)| (text, mode))
+                });
+            match kept {
+                Some((text, mode)) => restore.push((name.clone(), script, text.clone(), *mode)),
+                None if generators.contains_key(name) => {}
                 None => {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::NotFound,
@@ -493,7 +611,8 @@ impl Document {
                 .filter(|_| !replaced)
                 .map(|t| t.as_bytes());
             self.touched.push(script.clone());
-            if let Some((bak, data, mode)) = set_aside(&self.profile.dir, &script, text, replaced)?
+            if let Some((bak, data, mode)) =
+                set_aside(&self.profile.dir, &script, text, None, replaced)?
             {
                 self.archived
                     .push((name.clone(), self.saved_ids.get(name).copied(), data, mode));
@@ -512,21 +631,29 @@ impl Document {
             }
         }
         for (name, text) in orphans {
-            let entry = (
-                name.clone(),
-                self.past_identity(name),
-                text.as_bytes().to_vec(),
-                0o644,
-            );
+            let id = self.past_identity(name);
+            // Unsaved text of a generator kept aside: the permissions of the
+            // generator it was typed for.
+            let mode = self
+                .archived
+                .iter()
+                .rev()
+                .find(|(n, i, _, _)| (id.is_some() && *i == id) || n == name)
+                .map_or_else(default_mode, |(_, _, _, m)| *m);
+            let entry = (name.clone(), id, text.as_bytes().to_vec(), mode);
             if self.archived.contains(&entry) {
                 continue;
             }
             // The text of a new generator, untouched, needs no backup.
             if text != LAYER_TEMPLATE {
                 let script = self.profile.layer_script_path(name);
-                if let Some((bak, _, _)) =
-                    set_aside(&self.profile.dir, &script, Some(text.as_bytes()), true)?
-                {
+                if let Some((bak, _, _)) = set_aside(
+                    &self.profile.dir,
+                    &script,
+                    Some(text.as_bytes()),
+                    Some(mode),
+                    true,
+                )? {
                     aside.push((script, bak));
                 }
             }
@@ -600,6 +727,7 @@ impl Document {
         }
 
         let mut written = 0;
+        let mut linked = Vec::new();
         for (name, layer) in &self.profile.layers {
             // A moved layer comes from its own name now.
             let from = origins.get(name).map(|f| {
@@ -638,10 +766,25 @@ impl Document {
                     )?;
                 }
                 if !there || occupant.is_some() {
-                    put_back(&path, &archived)?;
+                    put_back(&self.profile.dir, &path, &archived)?;
+                    // A link comes back as it is: never written through nor
+                    // replaced, the layer is what its target holds now.
+                    if matches!(archived, ArchivedFile::Link(_)) {
+                        linked.push(name.clone());
+                        continue;
+                    }
                 }
             }
-            self.profile.save_layer(name)?;
+            if self.forced.contains(name) {
+                // The user's version, whole: nothing kept of the file it
+                // replaces, which may not even read.
+                deckoder_model::write_atomic(
+                    &self.profile.layer_path(name),
+                    deckoder_model::layer_to_toml(layer, None).as_bytes(),
+                )?;
+            } else {
+                self.profile.save_layer(name)?;
+            }
             written += 1;
             self.saved.layers.insert(name.clone(), layer.clone());
             if let Some(id) = self.ids.get(name) {
@@ -665,14 +808,35 @@ impl Document {
                 Err(e) => return Err(e),
             }
         }
-        if self.profile.settings != self.saved.settings || self.force_settings {
+        if self.force_settings {
+            self.touched.push(self.profile.settings_path());
+            deckoder_model::write_atomic(
+                &self.profile.settings_path(),
+                deckoder_model::settings_to_toml(&self.profile.settings, None).as_bytes(),
+            )?;
+            written += 1;
+        } else if self.profile.settings != self.saved.settings {
             self.touched.push(self.profile.settings_path());
             self.profile.save_settings()?;
             written += 1;
         }
+        // Layers back as links: what their target holds now.
+        // A target that does not read leaves the layer as the editor had it.
+        if !linked.is_empty()
+            && let Ok(disk) = Profile::load(&self.profile.dir)
+        {
+            for name in &linked {
+                match disk.layers.get(name) {
+                    Some(l) => self.profile.layers.insert(name.clone(), l.clone()),
+                    None => self.profile.layers.remove(name),
+                };
+            }
+            self.sync_ids();
+        }
         self.saved = self.profile.clone();
         self.saved_ids = self.ids.clone();
         self.save_at = None;
+        self.on_disk = true;
         self.forced.clear();
         self.force_settings = false;
         self.prune_archives();
@@ -681,13 +845,22 @@ impl Document {
 
     /// Replaces the document with what is on disk; the undo history is kept, so a
     /// reload can be undone.
-    pub fn reload(&mut self, profile: Profile) {
+    ///
+    /// `known` are the generators the editor last saw on disk: the states
+    /// left behind need them if the reload loses one.
+    pub fn reload(&mut self, profile: Profile, known: &Generators) {
         if profile != self.profile {
+            let snapshot = Rc::new(known.clone());
+            for (_, _, gens) in &mut self.undo {
+                gens.get_or_insert_with(|| snapshot.clone());
+            }
+            let gens = self.gens.take().or(Some(snapshot));
             let p = std::mem::replace(&mut self.profile, profile.clone());
             let ids = self.ids.clone();
-            self.push_undo((p, ids));
+            self.push_undo((p, ids, gens));
             self.redo.clear();
         }
+        self.gens = None;
         // A layer on disk keeps the identity it had when last saved.
         let mut ids = Ids::new();
         for name in profile.layers.keys() {
@@ -703,6 +876,7 @@ impl Document {
         self.ids = ids.clone();
         self.saved_ids = ids;
         self.saved = profile;
+        self.on_disk = true;
         self.last_edit = None;
         self.save_at = None;
         self.forced.clear();
@@ -727,11 +901,15 @@ fn keep_file_aside(
         Err(e) => return Err(e),
     };
     let kept = if meta.file_type().is_symlink() {
+        // The link itself is removed, never what it points to; its directory
+        // must be the profile's own.
+        confined_dir(root, path)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
         let target = std::fs::read_link(path)?;
         std::fs::remove_file(path)?;
         ArchivedFile::Link(target)
     } else {
-        match set_aside(root, path, None, false)? {
+        match set_aside(root, path, None, None, false)? {
             Some((bak, data, mode)) => {
                 aside.push((path.to_owned(), bak));
                 ArchivedFile::File(data, mode)
@@ -745,8 +923,51 @@ fn keep_file_aside(
     Ok(true)
 }
 
+/// Takes the file `path` of profile `root` out of the profile, to a backup
+/// of its own (`.bak`…); a link is removed, never followed. Returns the
+/// backup, if any.
+pub fn put_aside(root: &Path, path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let mut aside = Vec::new();
+    keep_file_aside(root, &mut HashMap::new(), path, None, &mut aside)?;
+    Ok(aside.pop().map(|(_, bak)| bak))
+}
+
+/// Replaces `path`, a file of the profile `root`, with `data` and exactly the
+/// permissions `mode`, which it has before it takes the place of the old one.
+pub fn replace_file(root: &Path, path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, InvalidInput};
+    confined_dir(root, path).map_err(|e| std::io::Error::new(InvalidInput, e))?;
+    let dir = path.parent().expect("profile file has a parent");
+    std::fs::create_dir_all(dir)?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    for i in 0..1000 {
+        let tmp = dir.join(format!(".deckoder-{name}.{}.{i}.tmp", std::process::id()));
+        match write_new(&tmp, data, mode) {
+            Ok(()) => {
+                return std::fs::rename(&tmp, path).inspect_err(|_| {
+                    let _ = std::fs::remove_file(&tmp);
+                });
+            }
+            Err(e) if e.kind() == AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        AlreadyExists,
+        "aucun nom temporaire libre",
+    ))
+}
+
+/// The permissions of a new file, the umask applied.
+fn default_mode() -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    deckoder_model::new_file_permissions().mode() & 0o777
+}
+
 /// Writes a layer file kept aside back at `path`, never over anything.
-fn put_back(path: &Path, archived: &ArchivedFile) -> std::io::Result<()> {
+fn put_back(root: &Path, path: &Path, archived: &ArchivedFile) -> std::io::Result<()> {
+    confined_dir(root, path)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let done = match archived {
         ArchivedFile::File(data, mode) => write_new(path, data, *mode),
         ArchivedFile::Link(target) => std::os::unix::fs::symlink(target, path),
@@ -825,6 +1046,7 @@ fn set_aside(
     root: &Path,
     script: &Path,
     text: Option<&[u8]>,
+    mode: Option<u32>,
     keep: bool,
 ) -> std::io::Result<Option<(PathBuf, Vec<u8>, u32)>> {
     use std::io::ErrorKind::{AlreadyExists, InvalidInput, NotFound};
@@ -840,9 +1062,10 @@ fn set_aside(
         (None, Some(_)) => std::fs::read(script)?,
         (None, None) => return Ok(None),
     };
-    let mode = meta
-        .as_ref()
-        .map_or(0o644, |m| m.permissions().mode() & 0o777);
+    let mode = mode.unwrap_or_else(|| {
+        meta.as_ref()
+            .map_or_else(default_mode, |m| m.permissions().mode() & 0o777)
+    });
     // A generator never saved may be archived before anything else was
     // written in its directory, in a profile that has none yet. `confined`
     // has checked that it is the profile's own (and no link).
@@ -1513,7 +1736,7 @@ mod tests {
             "# écrit à la main\n[buttons.\"1,1\"]\n",
         )
         .unwrap();
-        d.reload(Profile::load(tmp.path()).unwrap());
+        d.reload(Profile::load(tmp.path()).unwrap(), &Generators::new());
         d.undo();
         d.save(&HashMap::new()).unwrap();
         assert!(tmp.path().join("layers/Gen.luau").exists());
@@ -2136,8 +2359,7 @@ mod tests {
         let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
         let known = crate::disk::Snapshot::scan(tmp.path());
         std::fs::remove_file(tmp.path().join("layers/Layout.luau")).unwrap();
-        d.remember_generators(known.generators());
-        d.reload(Profile::load(tmp.path()).unwrap());
+        d.reload(Profile::load(tmp.path()).unwrap(), known.generators());
         assert!(!d.profile.layers.contains_key("Layout"));
         d.undo();
         d.save(&HashMap::new()).unwrap();
@@ -2156,7 +2378,7 @@ mod tests {
         for i in 0..MAX_UNDO + 5 {
             let mut p = d.profile.clone();
             p.settings.stack = vec![format!("L{i}")];
-            d.reload(p);
+            d.reload(p, &Generators::new());
         }
         assert_eq!(d.undo.len(), MAX_UNDO);
         drop(tmp);
@@ -2188,5 +2410,161 @@ mod tests {
         wait_autosave(&mut d).unwrap().unwrap();
         assert!(!d.is_dirty());
         assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// Two layers of the same name and the same contents are still two
+    /// files: undoing back to the first gives it its own, comments included;
+    /// so does replacing a layer before its deletion was ever written.
+    #[test]
+    fn identity_decides_the_file_not_the_contents() {
+        let (tmp, _) = doc();
+        std::fs::write(tmp.path().join("layers/Main.toml"), "# premier\n").unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        d.edit("", |p| p.add_layer("Main").unwrap());
+        d.save(&HashMap::new()).unwrap();
+        assert!(!read(tmp.path(), "layers/Main.toml").contains("premier"));
+        d.undo();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Main.toml"), "# premier\n");
+
+        // Deleted and made again in one save.
+        let (tmp, mut d) = doc();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.edit("", |p| p.add_layer("Main").unwrap());
+        d.save(&HashMap::new()).unwrap();
+        assert!(read(tmp.path(), "layers/Main.toml.bak").starts_with("# calque principal"));
+        d.undo();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert!(read(tmp.path(), "layers/Main.toml").starts_with("# calque principal"));
+    }
+
+    /// Each state left by a reload comes back with the generator it had then:
+    /// a conversion not written yet, or a revision changed and reverted
+    /// elsewhere before the generator was deleted.
+    #[test]
+    fn states_left_by_a_reload_keep_their_generator_revision() {
+        let (tmp, mut d) = generated_layout("-- un\nreturn {}\n");
+        let script = tmp.path().join("layers/Layout.luau");
+        // Converted here, deleted elsewhere before the conversion was written.
+        convert(&mut d, "Layout");
+        let known = crate::disk::Snapshot::scan(tmp.path());
+        std::fs::remove_file(&script).unwrap();
+        d.reload(Profile::load(tmp.path()).unwrap(), known.generators());
+        d.undo();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Layout.luau"), "-- un\nreturn {}\n");
+
+        // Changed elsewhere (read), then deleted elsewhere (read again): each
+        // undo writes back the revision of its state.
+        let (tmp, mut d) = generated_layout("-- un\nreturn {}\n");
+        let script = tmp.path().join("layers/Layout.luau");
+        d.edit("", |p| p.settings.stack.clear());
+        d.save(&HashMap::new()).unwrap();
+        let known = crate::disk::Snapshot::scan(tmp.path());
+        std::fs::write(&script, "-- deux\nreturn {}\n").unwrap();
+        let mut p = Profile::load(tmp.path()).unwrap();
+        p.settings.stack = vec!["Main".into()];
+        std::fs::write(tmp.path().join("deck.toml"), "stack = [\"Main\"]\n").unwrap();
+        d.reload(p, known.generators());
+        let known = crate::disk::Snapshot::scan(tmp.path());
+        std::fs::remove_file(&script).unwrap();
+        d.reload(Profile::load(tmp.path()).unwrap(), known.generators());
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert_eq!(
+            read(tmp.path(), "layers/Layout.luau"),
+            "-- deux\nreturn {}\n"
+        );
+    }
+
+    /// A link comes back as a link, never replaced by a copy of what the
+    /// layer was: the layer is what its target holds now.
+    #[test]
+    fn restored_link_follows_its_target() {
+        let (tmp, _) = doc();
+        let shared = tmp.path().join("partagé.toml");
+        std::fs::rename(tmp.path().join("layers/Main.toml"), &shared).unwrap();
+        let main = tmp.path().join("layers/Main.toml");
+        std::os::unix::fs::symlink("../partagé.toml", &main).unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        d.save(&HashMap::new()).unwrap();
+        std::fs::write(&shared, "fill = [\"2,2\"]\n").unwrap();
+        d.undo();
+        d.save(&HashMap::new()).unwrap();
+        assert!(std::fs::symlink_metadata(&main).unwrap().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&shared).unwrap(),
+            "fill = [\"2,2\"]\n"
+        );
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
+    }
+
+    /// A layers/ directory that is a link: no layer file is removed or made
+    /// through it.
+    #[test]
+    fn linked_layers_directory_is_not_written_through() {
+        let (tmp, _) = doc();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::rename(tmp.path().join("layers"), outside.path().join("layers")).unwrap();
+        std::fs::write(outside.path().join("cible.toml"), "fill = []\n").unwrap();
+        std::fs::remove_file(outside.path().join("layers/Main.toml")).unwrap();
+        std::os::unix::fs::symlink("../cible.toml", outside.path().join("layers/Main.toml"))
+            .unwrap();
+        std::os::unix::fs::symlink(outside.path().join("layers"), tmp.path().join("layers"))
+            .unwrap();
+        let mut d = Document::load(tmp.path()).unwrap();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        assert!(d.save(&HashMap::new()).is_err());
+        assert!(std::fs::symlink_metadata(outside.path().join("layers/Main.toml")).is_ok());
+    }
+
+    /// The unsaved text of a converted generator is kept aside with the
+    /// generator's permissions, and undoing gives the generator back with
+    /// them even when Ctrl+S follows at once.
+    #[test]
+    fn generator_permissions_survive_ctrl_s() {
+        let (tmp, mut d) = generated_layout("-- disque\nreturn {}\n");
+        let script = tmp.path().join("layers/Layout.luau");
+        chmod(&script, 0o600);
+        let mut s = Scripts::default();
+        s.open(&d.profile, "layers/Layout").unwrap();
+        s.set_text("layers/Layout", "-- brouillon\n");
+        convert(&mut d, "Layout");
+        wait_autosave(&mut d).unwrap().unwrap();
+        save_all(&mut d, &mut s).unwrap();
+        assert_eq!(mode(&tmp.path().join("layers/Layout.luau.bak.1")), 0o600);
+        d.undo();
+        save_all(&mut d, &mut s).unwrap();
+        assert_eq!(mode(&script), 0o600);
+    }
+
+    /// Generators kept aside for identities nothing can bring back are freed
+    /// too.
+    #[test]
+    fn unreachable_generators_are_freed() {
+        let (_tmp, mut d) = generated_layout("return {}\n");
+        d.edit("", |p| {
+            p.remove_layer("Layout");
+        });
+        d.save(&HashMap::new()).unwrap();
+        assert!(!d.archived.is_empty());
+        for i in 0..MAX_UNDO {
+            d.edit("", |p| p.settings.stack = vec![format!("L{i}")]);
+        }
+        assert!(d.archived.is_empty());
     }
 }

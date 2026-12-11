@@ -1,6 +1,6 @@
 //! The editor window.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -118,6 +118,9 @@ pub struct EditorApp {
     /// files concerned.
     disk_changed: bool,
     conflicts: Vec<PathBuf>,
+    /// Files the user kept their version of, not written yet: in conflict
+    /// until they are.
+    kept_mine: BTreeSet<PathBuf>,
     /// The last write of the profile failed; autosave keeps trying.
     save_failed: bool,
     quit_confirmed: bool,
@@ -178,6 +181,7 @@ impl EditorApp {
             known: Snapshot::default(),
             disk_changed: false,
             conflicts: Vec::new(),
+            kept_mine: BTreeSet::new(),
             save_failed: false,
             quit_confirmed: false,
             scripts: Scripts::default(),
@@ -428,7 +432,9 @@ impl EditorApp {
             return;
         }
         if self.disk_changed {
-            self.keep_mine();
+            if !self.keep_mine() {
+                return;
+            }
         } else if !self.check_disk() {
             self.error(
                 "Le profil a changé sur le disque : choisissez la version à garder (bandeau), ou Ctrl+S encore pour garder la vôtre",
@@ -518,13 +524,15 @@ impl EditorApp {
         }
     }
 
-    /// After the editor wrote in the profile (even partly): what is on disk
-    /// now is known, and the preview reads the generators a save wrote back.
+    /// After the editor wrote in the profile (even partly): the files it
+    /// wrote are known as they are now, and the preview reads the scripts
+    /// again when generators came back or files came and went (a generator
+    /// may list the profile).
     fn after_write(&mut self) {
         let mut paths = self.doc.take_touched();
         paths.extend(self.scripts.take_written());
-        self.known.learn(&self.dir, &paths);
-        if self.doc.take_restored() {
+        let listed = self.known.learn(&self.dir, &paths);
+        if self.doc.take_restored() | listed {
             self.engine.reload(self.doc.profile.clone());
         }
         // A new profile: its directory exists now.
@@ -540,134 +548,239 @@ impl EditorApp {
         self.error(format!("Enregistrement impossible : {e}"));
     }
 
-    /// Compares the disk with what the editor knows of it. Nothing changed, or
-    /// only files nothing waits to write: true, and the profile is read again
-    /// if nothing is pending. A file the editor would write changed: false,
-    /// and the banner asks which version to keep.
+    /// The changed paths `diff` that a write of the editor is about to
+    /// replace, move or remove: a layer or the settings the next save
+    /// writes, a script with unsaved text, a file the user kept their
+    /// version of.
+    fn conflicts_in(&self, diff: &[PathBuf]) -> Vec<PathBuf> {
+        let layers = self.doc.pending_layers();
+        let settings = self.doc.settings_pending();
+        let dirty = self.scripts.dirty_names();
+        diff.iter()
+            .filter(|p| {
+                self.kept_mine.contains(*p)
+                    || match classify(p) {
+                        Changed::Settings => settings,
+                        Changed::Layer(n) => layers.contains(n),
+                        Changed::Generator(l) => {
+                            layers.contains(l) || dirty.contains(&code::layer_script(l))
+                        }
+                        Changed::Script(n) => dirty.iter().any(|d| d == n),
+                        Changed::Other => false,
+                    }
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn show_conflicts(&mut self, conflicts: Vec<PathBuf>) {
+        self.disk_changed = true;
+        self.conflicts = conflicts;
+    }
+
+    fn clear_conflicts(&mut self) {
+        self.disk_changed = false;
+        self.conflicts.clear();
+    }
+
+    /// Compares the disk with what the editor knows of it. A change to a file
+    /// the editor is about to write: false, and the banner asks which version
+    /// to keep. Any other change is taken at once (true): the profile read
+    /// again if nothing is pending, else only the files that changed merged
+    /// into it; scripts without unsaved text follow too.
     fn check_disk(&mut self) -> bool {
         let now = Snapshot::scan(&self.dir);
         let diff = self.known.diff(&now);
         if diff.is_empty() {
             // Back to what the editor knows: nothing left to choose.
-            self.disk_changed = false;
-            self.conflicts.clear();
-            return true;
+            if self.kept_mine.is_empty() {
+                self.clear_conflicts();
+            }
+            return self.kept_mine.is_empty();
         }
-        let doc_dirty = self.doc.is_dirty();
-        let dirty = self.scripts.dirty_names();
-        let conflicts: Vec<PathBuf> = diff
-            .iter()
-            .filter(|p| match classify(p) {
-                Changed::Settings | Changed::Layer(_) => doc_dirty,
-                Changed::Generator(l) => doc_dirty || dirty.contains(&code::layer_script(l)),
-                Changed::Script(n) => dirty.iter().any(|d| d == n),
-                Changed::Other => false,
-            })
-            .cloned()
-            .collect();
+        let conflicts = self.conflicts_in(&diff);
         if !conflicts.is_empty() {
-            self.disk_changed = true;
-            self.conflicts = conflicts;
+            self.show_conflicts(conflicts);
             return false;
         }
-        if doc_dirty {
-            // Only files the editor does not write changed (icons, scripts
-            // without unsaved text): the preview follows them.
-            self.scripts.refresh_from_disk(&self.doc.profile);
-            self.engine.reload(self.doc.profile.clone());
-            self.known = now;
-            return true;
-        }
-        match Profile::load(&self.dir) {
-            Ok(p) => {
-                self.doc.remember_generators(self.known.generators());
-                self.doc.reload(p.clone());
-                self.scripts.refresh_from_disk(&p);
-                self.engine.reload(p);
-                self.blocked = None;
-                self.known = now;
-                self.disk_changed = false;
-                self.conflicts.clear();
-                self.save_failed = false;
-                self.pick_edit_layer();
-                self.info("Profil modifié sur le disque : rechargé");
-                true
-            }
-            // Being edited by hand, maybe: autosave waits rather than
-            // writing over it.
-            Err(e) => {
-                self.disk_changed = true;
-                self.conflicts = diff;
-                self.error(format!("Le profil sur le disque ne se lit pas : {e}"));
-                false
+        let mut layers = BTreeSet::new();
+        let mut settings = false;
+        for p in &diff {
+            match classify(p) {
+                Changed::Settings => settings = true,
+                Changed::Layer(n) | Changed::Generator(n) => {
+                    layers.insert(n.to_owned());
+                }
+                Changed::Script(_) | Changed::Other => {}
             }
         }
+        if settings || !layers.is_empty() {
+            match Profile::load(&self.dir) {
+                // Being edited by hand, maybe: autosave waits rather than
+                // writing over it.
+                Err(e) => {
+                    self.show_conflicts(diff);
+                    self.error(format!("Le profil sur le disque ne se lit pas : {e}"));
+                    return false;
+                }
+                Ok(disk) if self.doc.is_dirty() => {
+                    self.doc.merge_disk(&disk, &layers, settings);
+                    self.info("Modifié sur le disque, repris avec vos modifications en cours");
+                }
+                Ok(disk) => {
+                    self.doc.reload(disk, self.known.generators());
+                    self.save_failed = false;
+                    self.info("Profil modifié sur le disque : rechargé");
+                }
+            }
+            self.blocked = None;
+            self.pick_edit_layer();
+        }
+        self.scripts.refresh_from_disk(&self.doc.profile);
+        self.engine.reload(self.doc.profile.clone());
+        self.known = now;
+        self.clear_conflicts();
+        true
     }
 
-    /// « Garder les miennes »: what is on disk becomes the base, and each file
-    /// in conflict gets the editor's version at the next write: layers and
-    /// settings from the document, generators without unsaved text as the
-    /// editor knew them. A script with unsaved text is written by Ctrl+S;
-    /// other files (icons…) have no version of the editor's and stay.
-    fn keep_mine(&mut self) {
-        let before = std::mem::replace(&mut self.known, Snapshot::scan(&self.dir));
-        let conflicts = std::mem::take(&mut self.conflicts);
-        self.disk_changed = false;
+    /// « Garder les miennes »: each file in conflict gets the editor's
+    /// version: layers and settings from the document, written whole;
+    /// generators as the editor last saw them; scripts with their unsaved
+    /// text; a file the editor has no version of goes aside (`.bak`). Other
+    /// changes on disk are taken as usual. Only what was written leaves the
+    /// banner: a file that could not be stays in conflict. The list is
+    /// checked again first: a file that changed since it was shown asks
+    /// again.
+    fn keep_mine(&mut self) -> bool {
+        let now = Snapshot::scan(&self.dir);
+        let pending = self.conflicts_in(&self.known.diff(&now));
+        if pending.iter().any(|p| !self.conflicts.contains(p)) {
+            let mut all = pending;
+            all.extend(self.conflicts.iter().cloned());
+            all.sort();
+            all.dedup();
+            self.show_conflicts(all);
+            self.error("D'autres fichiers ont changé entre-temps : vérifiez la liste du bandeau, puis choisissez à nouveau");
+            return false;
+        }
+        let shown = std::mem::take(&mut self.conflicts);
         let dirty = self.scripts.dirty_names();
+        let profile = self.doc.profile.clone();
+        let mut failed: Vec<(PathBuf, String)> = Vec::new();
+        let mut resolved = Vec::new();
+        let mut by_save = Vec::new();
         let mut layers = Vec::new();
         let mut settings = false;
-        let mut stay = Vec::new();
-        for path in &conflicts {
-            match classify(path) {
-                Changed::Settings => settings = true,
-                Changed::Layer(n) if !self.is_generated(n) => layers.push(n.to_owned()),
-                Changed::Generator(l) if dirty.contains(&code::layer_script(l)) => {}
-                Changed::Generator(l) if self.is_generated(l) => match before.generator(l) {
-                    Some((text, mode)) => {
-                        let full = self.dir.join(path);
-                        if let Err(e) = deckoder_model::write_atomic(&full, text).and_then(|()| {
-                            std::fs::set_permissions(
-                                &full,
-                                std::os::unix::fs::PermissionsExt::from_mode(*mode),
-                            )
-                        }) {
-                            self.error(format!("{} : {e}", path.display()));
-                        }
+        let written = |n: &str, p: &Profile| p.layers.get(n).is_some_and(|l| !l.generated);
+        let generated = |l: Option<&deckoder_model::Layer>| l.is_some_and(|l| l.generated);
+        for path in &shown {
+            let full = self.dir.join(path);
+            let io = |r: std::io::Result<()>| r.map_err(|e| e.to_string());
+            let done = match classify(path) {
+                Changed::Settings => {
+                    settings = true;
+                    by_save.push(path.clone());
+                    continue;
+                }
+                Changed::Layer(n) if written(n, &profile) => {
+                    layers.push(n.to_owned());
+                    by_save.push(path.clone());
+                    continue;
+                }
+                // Deleted or converted here: the save takes the file aside,
+                // for an undo to bring back.
+                Changed::Layer(n) if self.doc.saved_layer(n).is_some_and(|l| !l.generated) => {
+                    by_save.push(path.clone());
+                    continue;
+                }
+                Changed::Layer(_) => io(doc::put_aside(&self.dir, &full).map(drop)),
+                Changed::Generator(l) if dirty.contains(&code::layer_script(l)) => {
+                    self.scripts.save_one(&profile, &code::layer_script(l))
+                }
+                Changed::Generator(l) if generated(profile.layers.get(l)) => {
+                    match self.known.generator(l) {
+                        Some((text, mode)) => io(doc::replace_file(&self.dir, &full, text, *mode)),
+                        None => Err("version de l'éditeur inconnue".into()),
                     }
-                    None => stay.push(path.display().to_string()),
-                },
-                Changed::Script(n) if dirty.iter().any(|d| d == n) => {}
-                _ => stay.push(path.display().to_string()),
+                }
+                Changed::Generator(l) if generated(self.doc.saved_layer(l)) => {
+                    by_save.push(path.clone());
+                    continue;
+                }
+                Changed::Generator(_) => io(doc::put_aside(&self.dir, &full).map(drop)),
+                Changed::Script(n) if dirty.iter().any(|d| d == n) => {
+                    self.scripts.save_one(&profile, n)
+                }
+                // Nothing of the editor's: as on disk.
+                _ => Ok(()),
+            };
+            match done {
+                Ok(()) => resolved.push(path.clone()),
+                Err(e) => failed.push((path.clone(), e)),
             }
         }
+        self.known.learn(&self.dir, &resolved);
+        self.kept_mine.extend(by_save.iter().cloned());
         self.doc.force(layers, settings);
-        self.known = Snapshot::scan(&self.dir);
-        if !stay.is_empty() {
-            self.info(format!(
-                "Gardés tels qu'ils sont sur le disque : {}",
-                stay.join(", ")
-            ));
+        let saved = self.doc.save(&HashMap::new());
+        self.after_write();
+        match saved {
+            Ok(_) => {
+                for p in &by_save {
+                    self.kept_mine.remove(p);
+                }
+            }
+            Err(e) => {
+                self.save_failed(e);
+                failed.extend(by_save.iter().map(|p| (p.clone(), "non enregistré".into())));
+            }
         }
+        // Whatever else changed on disk, as usual.
+        self.clear_conflicts();
+        let rest = self.check_disk();
+        if let Err(e) = Profile::load(&self.dir) {
+            failed.push((PathBuf::from(deckoder_model::DECK_FILE), e.to_string()));
+        }
+        if !failed.is_empty() {
+            let mut all: Vec<PathBuf> = failed.iter().map(|(p, _)| p.clone()).collect();
+            all.extend(self.conflicts.iter().cloned());
+            all.sort();
+            all.dedup();
+            self.show_conflicts(all);
+            let why: Vec<String> = failed
+                .iter()
+                .map(|(p, e)| format!("{} : {e}", p.display()))
+                .collect();
+            self.error(format!("Version gardée non écrite : {}", why.join(" ; ")));
+            return false;
+        }
+        rest
     }
 
     fn reload_from_disk(&mut self) {
-        // A new profile whose directory is still missing stays to be written
-        // whole at the first change.
         if !self.dir.exists() {
-            self.doc = Document::new(empty_profile(&self.dir));
-            self.scripts.discard_changes(&self.doc.profile);
-            self.after_reload();
-            self.engine.reload(self.doc.profile.clone());
-            self.info(
-                "Le dossier n'existe pas encore : profil neuf, créé à la première modification",
-            );
+            // A new profile whose directory is still missing stays to be
+            // written whole at the first change.
+            if self.doc.is_new() {
+                self.doc = Document::new(empty_profile(&self.dir));
+                self.scripts.discard_changes(&self.doc.profile);
+                self.after_reload();
+                self.engine.reload(self.doc.profile.clone());
+                self.info(
+                    "Le dossier n'existe pas encore : profil neuf, créé à la première modification",
+                );
+            } else {
+                // Nothing to read: the profile and its history stay.
+                self.error(format!(
+                    "{} n'existe plus : rien à relire ; « Garder les miennes » réécrit votre version",
+                    self.dir.display()
+                ));
+            }
             return;
         }
         match open_document(&self.dir) {
             Ok(d) => {
-                // What undoing the reload needs: the generators it may lose.
-                self.doc.remember_generators(self.known.generators());
-                self.doc.reload(d.profile);
+                self.doc.reload(d.profile, self.known.generators());
                 self.scripts.discard_changes(&self.doc.profile);
                 self.after_reload();
                 self.engine.reload(self.doc.profile.clone());
@@ -679,8 +792,8 @@ impl EditorApp {
 
     fn after_reload(&mut self) {
         self.blocked = None;
-        self.disk_changed = false;
-        self.conflicts.clear();
+        self.clear_conflicts();
+        self.kept_mine.clear();
         self.save_failed = false;
         self.known = Snapshot::scan(&self.dir);
         self.pick_edit_layer();
@@ -871,19 +984,12 @@ impl EditorApp {
             };
             match interpret(&file, &self.dir) {
                 Ok(Dropped::Icon(icon)) => {
-                    // A copy into the profile is the editor's own write.
-                    self.known.learn(&self.dir, &[PathBuf::from(&icon)]);
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().appearance.icon = Some(icon);
                     });
                     self.info(format!("Icône de la touche {pos} : {}", file.display()));
                 }
                 Ok(Dropped::Script(name)) => {
-                    self.known.learn(
-                        &self.dir,
-                        &[Path::new(deckoder_model::SCRIPTS_DIR)
-                            .join(format!("{name}.{}", deckoder_model::SCRIPT_EXT))],
-                    );
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().script = Some(name.clone());
                     });
@@ -1901,6 +2007,9 @@ impl EditorApp {
                                         }
                                     }
                                     self.edit("", |prof| *prof = p);
+                                    if *generated {
+                                        self.doc.adopt_generated(&n);
+                                    }
                                     self.edit_layer = Some(n);
                                     self.show_edit_layer();
                                     keep = false;
@@ -2581,10 +2690,9 @@ mod tests {
         assert_eq!(app.conflicts, [PathBuf::from("layers/Main.toml")]);
         assert_eq!(std::fs::read_to_string(&main).unwrap(), theirs);
 
-        // Garder les miennes.
-        app.keep_mine();
-        assert!(!app.disk_changed && app.doc.is_dirty());
-        assert!(app.flush());
+        // Garder les miennes: written at once.
+        assert!(app.keep_mine());
+        assert!(!app.disk_changed && !app.doc.is_dirty());
         assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
 
         // Nothing pending: read again, no banner left.
@@ -2634,5 +2742,114 @@ mod tests {
         app.edit("", |p| p.settings.stack.push("Dev".into()));
         assert!(app.flush());
         assert_eq!(Profile::load(&dir).unwrap(), app.doc.profile);
+    }
+
+    /// A change made elsewhere to a file no pending write touches is merged
+    /// with the edit in progress, not a conflict; undoing the edit keeps it.
+    #[test]
+    fn independent_changes_are_merged() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let mut app = editor(a.path(), &sockets);
+        app.edit("", |p| p.settings.stack.clear());
+        let theirs = "[buttons.\"1,1\"]\nscript = \"compteur\"\n[buttons.\"1,2\"]\n";
+        std::fs::write(a.path().join("layers/Main.toml"), theirs).unwrap();
+        assert!(app.check_disk());
+        assert!(!app.disk_changed);
+        assert!(app.doc.is_dirty());
+        assert_eq!(app.doc.profile.layers["Main"].buttons.len(), 2);
+        assert!(app.flush());
+        let disk = Profile::load(a.path()).unwrap();
+        assert_eq!(disk, app.doc.profile);
+        assert!(disk.settings.stack.is_empty());
+        // The edit undone: the button added elsewhere stays.
+        app.doc.undo();
+        assert!(app.flush());
+        let disk = Profile::load(a.path()).unwrap();
+        assert_eq!(disk.settings.stack, ["Main"]);
+        assert_eq!(disk.layers["Main"].buttons.len(), 2);
+    }
+
+    /// « Garder les miennes » asks again when another file changed since the
+    /// banner showed the list; it writes the whole layer, nothing kept of a
+    /// file that does not read, and takes aside a layer file the editor has
+    /// no version of.
+    #[test]
+    fn keeping_mine_checks_the_list_and_writes_whole_files() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let main = a.path().join("layers/Main.toml");
+        let mut app = editor(a.path(), &sockets);
+        app.edit("", |p| {
+            p.layers.get_mut("Main").unwrap().background = Some(Color::WHITE);
+            p.settings.stack.clear();
+        });
+        std::fs::write(&main, "[buttons.\"99,99\"]\n").unwrap();
+        assert!(!app.check_disk());
+        assert_eq!(app.conflicts, [PathBuf::from("layers/Main.toml")]);
+        // Changed since: asked again, nothing written.
+        std::fs::write(a.path().join("deck.toml"), "stack = [\"Main\", \"X\"]\n").unwrap();
+        assert!(!app.keep_mine());
+        assert_eq!(app.conflicts.len(), 2);
+        assert_eq!(
+            std::fs::read_to_string(&main).unwrap(),
+            "[buttons.\"99,99\"]\n"
+        );
+        // An invalid layer added elsewhere.
+        std::fs::write(a.path().join("layers/X.toml"), "pas du toml [").unwrap();
+        assert!(!app.keep_mine());
+        assert!(app.conflicts.contains(&PathBuf::from("layers/X.toml")));
+        assert!(app.keep_mine());
+        assert!(!app.disk_changed);
+        assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
+        assert!(!std::fs::read_to_string(&main).unwrap().contains("99,99"));
+        assert!(!a.path().join("layers/X.toml").exists());
+        assert!(a.path().join("layers/X.toml.bak").exists());
+    }
+
+    /// The directory of an open profile gone: reading the disk again keeps
+    /// the profile and its history.
+    #[test]
+    fn reloading_a_vanished_profile_keeps_it() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let dir = a.path().join("profil");
+        std::fs::rename(a.path().join("layers"), a.path().join("l")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::rename(a.path().join("l"), dir.join("layers")).unwrap();
+        std::fs::rename(a.path().join("deck.toml"), dir.join("deck.toml")).unwrap();
+        let mut app = editor(&dir, &sockets);
+        app.edit("", |p| p.settings.stack.clear());
+        let mine = app.doc.profile.clone();
+        std::fs::rename(&dir, a.path().join("ailleurs")).unwrap();
+        app.reload_from_disk();
+        assert_eq!(app.doc.profile, mine);
+        assert!(app.doc.can_undo());
+        assert!(app.status.error);
+    }
+
+    /// A new generated layer counts as saved with its generator: undoing its
+    /// creation takes the file aside.
+    #[test]
+    fn undone_new_generated_layer_takes_its_generator_aside() {
+        let sockets = tempfile::tempdir().unwrap();
+        let a = counter_profile();
+        let mut app = editor(a.path(), &sockets);
+        let mut p = app.doc.profile.clone();
+        p.add_layer("Gen").unwrap();
+        p.layers.get_mut("Gen").unwrap().generated = true;
+        let script = code::layer_script("Gen");
+        app.scripts.open(&p, &script).unwrap();
+        app.scripts.write_new_file(&p, &script).unwrap();
+        app.after_write();
+        app.edit("", |prof| *prof = p);
+        app.doc.adopt_generated("Gen");
+        assert!(a.path().join("layers/Gen.luau").exists());
+        app.doc.undo();
+        assert!(app.flush());
+        assert!(!a.path().join("layers/Gen.luau").exists());
+        assert!(a.path().join("layers/Gen.luau.bak").exists());
+        assert_eq!(Profile::load(a.path()).unwrap(), app.doc.profile);
+        assert!(!app.disk_changed);
     }
 }

@@ -89,13 +89,14 @@ moitié tapé ne part pas au démon) ; un nouveau script, ou le script d'un
 nouveau calque généré, est créé aussitôt à partir du modèle. Quitter, relire
 le disque ou ouvrir un autre profil avec un script non enregistré demande quoi
 faire. L'éditeur compare le disque à ce qu'il en connaît avant chaque écriture
-et à chaque changement signalé, fichier par fichier (scripts et icônes
-compris) : un changement fait ailleurs est relu ; s'il touche un fichier que
-l'éditeur doit écrire, ou si le profil ne se lit plus, l'enregistrement
-automatique s'arrête et un bandeau demande quelle version garder. « Garder les
-miennes » réécrit la version de l'éditeur de chacun de ces fichiers (Ctrl+S
-pour les scripts non enregistrés) ; les autres restent tels qu'ils sont sur le
-disque.
+et à chaque changement signalé, fichier par fichier (scripts, icônes et droits
+compris) : un changement fait ailleurs est repris, avec les modifications en
+cours s'il touche d'autres fichiers ; s'il touche un fichier que l'éditeur
+doit écrire, ou si le profil ne se lit plus, l'enregistrement automatique
+s'arrête et un bandeau demande quelle version garder. « Garder les miennes »
+écrit aussitôt la version de l'éditeur de chacun de ces fichiers (scripts non
+enregistrés compris) et met de côté (`.bak`) ceux dont l'éditeur n'a pas de
+version ; un fichier qui n'a pas pu être écrit reste dans le bandeau.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
 l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par

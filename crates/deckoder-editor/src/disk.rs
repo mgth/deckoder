@@ -10,17 +10,18 @@ use std::path::{Path, PathBuf};
 
 use deckoder_model::{LAYERS_DIR, SCRIPT_EXT};
 
-/// Directories below the profile that are looked into, at most.
-const MAX_DEPTH: usize = 4;
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Entry {
-    /// A text file of the profile (`.toml`, `.luau`), by content.
-    Text(u64),
-    /// Another file (an icon…), by size, modification time and inode.
-    Other(u64, i64, i64, u64),
+    /// A text file of the profile (`.toml`, `.luau`), by content and
+    /// permissions.
+    Text(u64, u32),
+    /// Another file (an icon…), or a text file that does not read, by size,
+    /// modification time, inode and permissions.
+    Other(u64, i64, i64, u64, u32),
+    /// Neither file, directory nor link (a pipe…): never opened.
+    Special(u64, u32),
     Link(PathBuf),
-    Dir,
+    Dir(u32),
 }
 
 /// The files of a profile directory, relative to it. Hidden entries (`.git`,
@@ -38,11 +39,11 @@ impl Snapshot {
     /// Reads `dir`; a missing directory is an empty profile.
     pub fn scan(dir: &Path) -> Snapshot {
         let mut s = Snapshot::default();
-        s.walk(dir, Path::new(""), 0);
+        s.walk(dir, Path::new(""));
         s
     }
 
-    fn walk(&mut self, root: &Path, rel: &Path, depth: usize) {
+    fn walk(&mut self, root: &Path, rel: &Path) {
         let Ok(entries) = std::fs::read_dir(root.join(rel)) else {
             return;
         };
@@ -53,8 +54,9 @@ impl Snapshot {
                 continue;
             }
             let rel = rel.join(n);
-            if self.read(root, &rel) == Some(Entry::Dir) && depth < MAX_DEPTH {
-                self.walk(root, &rel, depth + 1);
+            // Links are not followed: no loop.
+            if matches!(self.read(root, &rel), Some(Entry::Dir(_))) {
+                self.walk(root, &rel);
             }
         }
     }
@@ -64,30 +66,42 @@ impl Snapshot {
     fn read(&mut self, root: &Path, rel: &Path) -> Option<Entry> {
         let path = root.join(rel);
         let n = rel.file_name()?.to_str()?;
-        let entry = std::fs::symlink_metadata(&path).ok().and_then(|meta| {
-            if meta.file_type().is_symlink() {
-                Some(Entry::Link(std::fs::read_link(&path).unwrap_or_default()))
-            } else if meta.is_dir() {
-                Some(Entry::Dir)
-            } else if is_text(n) {
-                let bytes = std::fs::read(&path).ok()?;
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                bytes.hash(&mut h);
-                if let Some(layer) = generator_layer(rel) {
-                    let mode = meta.permissions().mode() & 0o777;
-                    self.generators.insert(layer.to_owned(), (bytes, mode));
-                }
-                Some(Entry::Text(h.finish()))
-            } else {
-                Some(Entry::Other(
+        let entry = std::fs::symlink_metadata(&path).ok().map(|meta| {
+            let mode = meta.permissions().mode() & 0o7777;
+            let other = || {
+                Entry::Other(
                     meta.len(),
                     meta.mtime(),
                     meta.mtime_nsec(),
                     meta.ino(),
-                ))
+                    mode,
+                )
+            };
+            let kind = meta.file_type();
+            if kind.is_symlink() {
+                Entry::Link(std::fs::read_link(&path).unwrap_or_default())
+            } else if kind.is_dir() {
+                Entry::Dir(mode)
+            } else if !kind.is_file() {
+                Entry::Special(meta.ino(), mode)
+            } else if is_text(n) {
+                match read_file(&path) {
+                    Some(bytes) => {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        bytes.hash(&mut h);
+                        if let Some(layer) = generator_layer(rel) {
+                            self.generators
+                                .insert(layer.to_owned(), (bytes, mode & 0o777));
+                        }
+                        Entry::Text(h.finish(), mode)
+                    }
+                    None => other(),
+                }
+            } else {
+                other()
             }
         });
-        if !matches!(entry, Some(Entry::Text(_)))
+        if !matches!(entry, Some(Entry::Text(..)))
             && let Some(layer) = generator_layer(rel)
         {
             self.generators.remove(layer);
@@ -101,8 +115,10 @@ impl Snapshot {
 
     /// Takes the paths the editor wrote, moved or removed as they are now,
     /// with their directories; nothing else: a change made elsewhere at the
-    /// same time is still seen by [`Snapshot::diff`].
-    pub fn learn(&mut self, root: &Path, paths: &[PathBuf]) {
+    /// same time is still seen by [`Snapshot::diff`]. True if a file came or
+    /// went: scripts that list the profile see something else.
+    pub fn learn(&mut self, root: &Path, paths: &[PathBuf]) -> bool {
+        let before: std::collections::BTreeSet<PathBuf> = self.files.keys().cloned().collect();
         for p in paths {
             let rel = p.strip_prefix(root).unwrap_or(p);
             if rel.is_absolute()
@@ -118,6 +134,7 @@ impl Snapshot {
                 self.read(root, &at);
             }
         }
+        self.files.keys().ne(before.iter())
     }
 
     /// The paths, relative to the profile, that differ between `self` and
@@ -147,6 +164,19 @@ impl Snapshot {
     pub fn generators(&self) -> &BTreeMap<String, (Vec<u8>, u32)> {
         &self.generators
     }
+}
+
+/// The bytes of `path`, found a regular file just before: read only if it
+/// still is one once open.
+fn read_file(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    if !f.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// Not part of the profile: hidden entries, backups, temporary files.
@@ -274,6 +304,32 @@ mod tests {
         known.learn(tmp.path(), &[p("layers/Gen.luau")]);
         assert!(known.generator("Gen").is_none());
         assert_eq!(known.diff(&Snapshot::scan(tmp.path())).len(), 1);
+    }
+
+    #[test]
+    fn pipes_permissions_and_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = |n: &str| tmp.path().join(n);
+        std::fs::create_dir_all(p("icons/a/b/c/d/e")).unwrap();
+        std::fs::write(p("deck.toml"), "stack = []\n").unwrap();
+        // A pipe named like a layer is never opened (it would block).
+        std::fs::create_dir_all(p("layers")).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(p("layers/Tube.toml"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let before = Snapshot::scan(tmp.path());
+        // Permissions only.
+        std::fs::set_permissions(p("deck.toml"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Deep below the profile.
+        std::fs::write(p("icons/a/b/c/d/e/x.png"), "png").unwrap();
+        let mut d = before.diff(&Snapshot::scan(tmp.path()));
+        d.sort();
+        assert_eq!(
+            d,
+            [PathBuf::from("deck.toml"), "icons/a/b/c/d/e/x.png".into()]
+        );
     }
 
     #[test]
