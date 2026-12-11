@@ -556,8 +556,9 @@ fn undecodable_data_urls(svg: &[u8]) -> Vec<String> {
     const SVG_NS: &str = "http://www.w3.org/2000/svg";
     const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
     let mut problems = Vec::new();
+    // usvg takes elements without a namespace for SVG ones too.
     for node in doc.descendants().filter(|n| {
-        n.tag_name().namespace() == Some(SVG_NS)
+        matches!(n.tag_name().namespace(), None | Some(SVG_NS))
             && matches!(n.tag_name().name(), "image" | "feImage")
     }) {
         // As usvg: `href` before `xlink:href`.
@@ -1200,6 +1201,98 @@ mod tests {
             assert_eq!(draw(site.display().to_string()), Vec::<String>::new());
         }
         assert!(draw(svg(&broken[0]))[0].contains("image/png"));
+    }
+
+    /// usvg also draws an `<svg>` without the SVG namespace: its embedded
+    /// images whose `data:` text does not decode are reported as well, in an
+    /// `image`, a `feImage` or a nested `svg`, in markup, a local SVG and a
+    /// local SVGZ.
+    #[test]
+    fn undecodable_data_urls_without_a_namespace_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let text = base64(&png);
+        let cut = &text[..text.len() / 4 * 4 - 3];
+        let documents = |href: &str| {
+            [
+                format!(
+                    r#"<svg width="10" height="10"><image width="10" height="10" href="{href}"/></svg>"#
+                ),
+                format!(
+                    r#"<svg width="10" height="10"><filter id="f"><feImage href="{href}"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"#
+                ),
+                format!(
+                    r#"<svg width="10" height="10"><svg width="10" height="10"><image width="10" height="10" href="{href}"/></svg></svg>"#
+                ),
+            ]
+        };
+        let mut r = renderer();
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, tmp.path(), 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        for svg in documents(&format!("data:image/png;base64,{text}")) {
+            assert_eq!(draw(svg), Vec::<String>::new());
+        }
+        for (i, svg) in documents(&format!("data:image/png;base64,{cut}"))
+            .into_iter()
+            .enumerate()
+        {
+            let w = draw(svg.clone());
+            assert!(w.len() == 1 && w[0].contains("Base64"), "markup {i}: {w:?}");
+            let name = format!("icone-{i}.svg");
+            std::fs::write(tmp.path().join(&name), &svg).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("Base64"),
+                "file {i}: {w:?}"
+            );
+            let name = format!("icone-{i}.svgz");
+            std::fs::write(tmp.path().join(&name), gzip(svg.as_bytes())).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("Base64"),
+                "svgz {i}: {w:?}"
+            );
+        }
+    }
+
+    /// `data` in a gzip stream of stored (uncompressed) deflate blocks.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        let mut blocks = data.chunks(0xffff).peekable();
+        if blocks.peek().is_none() {
+            out.extend([1, 0, 0, 0xff, 0xff]);
+        }
+        while let Some(block) = blocks.next() {
+            let len = block.len() as u16;
+            out.push(u8::from(blocks.peek().is_none()));
+            out.extend(len.to_le_bytes());
+            out.extend((!len).to_le_bytes());
+            out.extend(block);
+        }
+        let mut crc = !0u32;
+        for b in data {
+            crc ^= *b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    crc >> 1 ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend((!crc).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out
     }
 
     fn base64(data: &[u8]) -> String {

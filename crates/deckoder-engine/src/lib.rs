@@ -209,8 +209,16 @@ impl Engine {
 
     /// Switches to another deck geometry; every key is redrawn.
     pub fn set_grid(&mut self, grid: Grid) {
+        let changed = grid != self.grid;
         self.grid = grid;
-        self.sync_scripts();
+        self.generate_layers();
+        // Layers generated for the new grid may follow other windows; the
+        // scripts' `init` sees the layers the focus shows on this deck. (Only
+        // on a change: a deck plugged in again keeps the layers hidden by hand.)
+        if changed {
+            self.apply_focus_rules();
+        }
+        self.bind_scripts();
         self.invalidate();
     }
 
@@ -1505,6 +1513,63 @@ mod tests {
         assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
         assert!(e.stack().is_visible("Dev"));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["c"]);
+    }
+
+    /// The active window is known before the deck connects: once the deck's
+    /// grid is known, the layers generated for it follow the focus rules they
+    /// have on it, before the scripts' `init` (which acts only when shown).
+    #[test]
+    fn focus_rules_follow_the_grid_of_generated_layers() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SCRIPTS_DIR)).unwrap();
+        std::fs::write(
+            dir.path().join(SCRIPTS_DIR).join("v.luau"),
+            "return { init = function(key) if not key.hidden then deck.keys(\"cinq\") end end }",
+        )
+        .unwrap();
+        let mut p = profile();
+        p.dir = dir.path().to_owned();
+        for name in ["Huit", "Cinq"] {
+            p.layers.insert(
+                name.into(),
+                Layer {
+                    name: name.into(),
+                    generated: true,
+                    ..Default::default()
+                },
+            );
+        }
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([
+            (
+                "layers/Huit".to_string(),
+                r#"return { focus = layer.cols == 8 and { "kate" } or {}, buttons = {} }"#
+                    .to_string(),
+            ),
+            (
+                "layers/Cinq".to_string(),
+                r#"if layer.cols ~= 5 then return { buttons = {} } end
+                return { focus = { "kate" }, buttons = { [pos(3, 1)] = { script = "v" } } }"#
+                    .to_string(),
+            ),
+        ]));
+        e.set_active_window(Some(WindowInfo {
+            class: "kate".into(),
+            ..Default::default()
+        }));
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert!(e.stack().is_visible("Huit") && !e.stack().is_visible("Cinq"));
+        e.set_grid(Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        });
+        e.tick(Instant::now());
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert!(!e.stack().is_visible("Huit"), "hidden on a 5-column deck");
+        assert!(e.stack().is_visible("Cinq"), "shown on a 5-column deck");
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["cinq"]);
     }
 
     #[test]

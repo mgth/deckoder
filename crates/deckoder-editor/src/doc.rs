@@ -467,6 +467,11 @@ impl Document {
         }
         let mut restored = Vec::new();
         for (_, script, text) in &restore {
+            // The layer may come back to a profile where nothing was ever
+            // written in its directory; `confined` has checked it.
+            if let Some(dir) = script.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
             match write_new(script, text, 0o644) {
                 Ok(()) => restored.push(script.clone()),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1451,6 +1456,26 @@ mod tests {
             assert_eq!(back, d.profile);
             assert!(!d.is_dirty() && !s.is_dirty());
         }
+
+        // In a new profile, with no layers/ directory: the first generator,
+        // left as its template, created, undone and saved, then redone and
+        // saved, is written back with its directory.
+        let (tmp, mut d) = doc();
+        d.edit("", |p| {
+            p.remove_layer("Main");
+        });
+        let mut s = Scripts::default();
+        save_all(&mut d, &mut s).unwrap();
+        std::fs::remove_dir_all(tmp.path().join("layers")).unwrap();
+        let template = crate::code::LAYER_TEMPLATE;
+        new_generated(&mut d, &mut s, "Neuf", template);
+        d.undo();
+        save_all(&mut d, &mut s).unwrap();
+        assert!(!tmp.path().join("layers").exists());
+        d.redo();
+        save_all(&mut d, &mut s).unwrap();
+        assert_eq!(read(tmp.path(), "layers/Neuf.luau"), template);
+        assert_eq!(Profile::load(tmp.path()).unwrap(), d.profile);
 
         // A conversion saved, then undone: the written file goes, the
         // generator comes back; redone, it goes aside again.

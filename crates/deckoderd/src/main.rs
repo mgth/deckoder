@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use deckoder_engine::{Engine, Grid, Input, Network, favicon};
 use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
-use deckoder_platform::{KWin, Layout, RecordingPlatform, SystemPlatform};
+use deckoder_platform::{KWin, Layout, Platform, RecordingPlatform, SystemPlatform};
 use deckoder_render::Renderer;
 use notify::{EventKind, RecursiveMode, Watcher};
 
@@ -323,13 +324,16 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         }
         e => anyhow::anyhow!("répertoire d'exécution : {e}"),
     })?;
-    let profile = load(&dir)?;
+    let (profile, watcher, fs_rx) =
+        load_watched::<notify::RecommendedWatcher>(&dir, notify::Config::default(), load)?;
     let mut brightness = profile.settings.brightness;
     let mut lock_brightness = profile.settings.lock_brightness;
     let mut keyboard = profile.settings.keyboard.clone();
     let (tx, rx) = channel();
-    let quit = tx.clone();
+    let (quit, stopping) = (tx.clone(), Arc::new(AtomicBool::new(false)));
+    let stop = stopping.clone();
     ctrlc::set_handler(move || {
+        stop.store(true, Ordering::SeqCst);
         let _ = quit.send(Event::Quit);
     })
     .context("gestion des signaux")?;
@@ -358,18 +362,18 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let platform = Arc::new(SystemPlatform::new(kwin, layout));
     // The scripts' init runs in Engine::new, before the engine can be told.
     platform.set_locked(locked);
-    let mut engine = Engine::new(profile, Grid::XL, Box::new(platform.clone()));
+    let Some(mut engine) = start_engine(profile, Box::new(platform.clone()), &stopping) else {
+        tracing::info!("arrêt avant le lancement des scripts");
+        return Ok(());
+    };
     engine.set_locked(locked);
     if let Some(dir) = favicon::cache_dir() {
         engine.enable_favicons(dir);
     }
     engine.set_device_colors(true);
 
-    let (fs_tx, fs_rx) = channel();
-    let mut watcher = notify::recommended_watcher(fs_tx).context("surveillance des fichiers")?;
-    watcher
-        .watch(&dir, RecursiveMode::Recursive)
-        .with_context(|| format!("surveillance de {}", dir.display()))?;
+    // Dropped when the daemon stops.
+    let _watcher = watcher;
     tracing::info!(
         "profil {} chargé ; modifications rechargées à chaud",
         dir.display()
@@ -524,6 +528,44 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     }
 }
 
+/// File events of the profile directory.
+type FileEvents = Receiver<notify::Result<notify::Event>>;
+
+/// Watches the profile directory, then reads the profile with `read`: a save
+/// made while it is read, or before the main loop starts, is a change the
+/// main loop reloads.
+fn load_watched<W: Watcher>(
+    dir: &Path,
+    config: notify::Config,
+    read: impl FnOnce(&Path) -> Result<Profile>,
+) -> Result<(Profile, W, FileEvents)> {
+    let (fs_tx, fs_rx) = channel();
+    let watcher = W::new(fs_tx, config)
+        .context("surveillance des fichiers")
+        .and_then(|mut w| {
+            w.watch(dir, RecursiveMode::Recursive)
+                .with_context(|| format!("surveillance de {}", dir.display()))?;
+            Ok(w)
+        });
+    // A missing or unreadable profile is the error to report.
+    let profile = read(dir)?;
+    Ok((profile, watcher?, fs_rx))
+}
+
+/// The daemon's engine, whose `Engine::new` runs the scripts' `init`, unless
+/// a stop was asked meanwhile (SIGTERM during the KWin or session bus
+/// start-up): an `init` must not launch or type anything after it.
+fn start_engine(
+    profile: Profile,
+    platform: Box<dyn Platform>,
+    stopping: &AtomicBool,
+) -> Option<Engine> {
+    if stopping.load(Ordering::SeqCst) {
+        return None;
+    }
+    Some(Engine::new(profile, Grid::XL, platform))
+}
+
 fn stack_notice(engine: &Engine) -> Notice {
     Notice::Stack {
         order: engine.stack().order().to_vec(),
@@ -532,7 +574,7 @@ fn stack_notice(engine: &Engine) -> Notice {
 }
 
 /// Drains file events; true if any of them changed the profile.
-fn profile_changed(rx: &Receiver<notify::Result<notify::Event>>) -> bool {
+fn profile_changed(rx: &FileEvents) -> bool {
     let mut changed = false;
     while let Ok(ev) = rx.try_recv() {
         match ev {
@@ -734,6 +776,8 @@ icon = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1
     fn check_sees_undecodable_data_urls() {
         // Nine characters: one past a whole Base64 group.
         let image = r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,iVBORw0KG"/></svg>"#;
+        // usvg also draws it without the SVG namespace.
+        let bare = r#"<svg width="10" height="10"><image width="10" height="10" href="data:image/png;base64,iVBORw0KG"/></svg>"#;
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path();
         write(dir, "deck.toml", "stack = [\"Main\"]\n");
@@ -741,19 +785,92 @@ icon = '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1
             dir,
             "layers/Main.toml",
             &format!(
-                "[buttons.\"1,5\"]\nicon = '{image}'\n\n[buttons.\"1,6\"]\nicon = \"icons/coupe.svg\"\n"
+                "[buttons.\"1,5\"]\nicon = '{image}'\n\n[buttons.\"1,6\"]\nicon = \"icons/coupe.svg\"\n\n\
+                 [buttons.\"1,7\"]\nicon = '{bare}'\n\n[buttons.\"1,8\"]\nicon = \"icons/nue.svg\"\n"
             ),
         );
         write(dir, "icons/coupe.svg", image);
+        write(dir, "icons/nue.svg", bare);
         let (_, problems) = find_problems(open(dir).unwrap());
-        assert_eq!(problems.len(), 2, "{problems:?}");
-        for (p, key) in problems.iter().zip(["1,5", "1,6"]) {
+        assert_eq!(problems.len(), 4, "{problems:?}");
+        for (p, key) in problems.iter().zip(["1,5", "1,6", "1,7", "1,8"]) {
             assert!(
                 p.starts_with(&format!("touche {key} : ")) && p.contains("Base64"),
                 "{problems:?}"
             );
         }
         assert!(!check(dir.to_path_buf()).unwrap());
+    }
+
+    /// A stop asked before the engine starts (SIGTERM during the KWin or
+    /// session bus start-up): no script `init` runs, so nothing is typed.
+    #[test]
+    fn a_pending_stop_runs_no_init() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(
+            dir,
+            "layers/Main.toml",
+            "[buttons.\"1,1\"]\nscript = \"tape\"\n",
+        );
+        write(
+            dir,
+            "scripts/tape.luau",
+            "return { init = function(key) deck.keys(\"x\") end }",
+        );
+        let started = |stop: bool| {
+            let rec = Arc::new(RecordingPlatform::default());
+            let engine = start_engine(
+                open(dir).unwrap(),
+                Box::new(rec.clone()),
+                &AtomicBool::new(stop),
+            );
+            if let Some(e) = &engine {
+                assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+            }
+            let keys = rec.keys.lock().unwrap().clone();
+            (engine.is_some(), keys)
+        };
+        assert_eq!(started(false), (true, vec!["x".to_string()]));
+        assert_eq!(started(true), (false, Vec::new()));
+    }
+
+    /// The profile directory is watched before the profile is read: an
+    /// editor's save right after the read is a change to reload.
+    #[test]
+    fn a_save_during_the_first_read_is_seen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(dir, "deck.toml", "stack = [\"Main\"]\n");
+        write(dir, "layers/Main.toml", "[buttons.\"1,1\"]\ntext = \"A\"\n");
+        // Polled: inotify watches may all be taken on a developer's machine.
+        let config = notify::Config::default()
+            .with_poll_interval(Duration::from_millis(20))
+            .with_compare_contents(true);
+        let (profile, _watcher, events) =
+            load_watched::<notify::PollWatcher>(dir, config.clone(), |d| {
+                let p = open(d)?;
+                write(d, "layers/Main.toml", "[buttons.\"1,1\"]\ntext = \"B\"\n");
+                Ok(p)
+            })
+            .unwrap();
+        let text = &profile.layers["Main"].buttons[&"1,1".parse().unwrap()]
+            .appearance
+            .text;
+        assert_eq!(text.as_deref(), Some("A"));
+        let end = Instant::now() + Duration::from_secs(5);
+        while !profile_changed(&events) {
+            assert!(Instant::now() < end, "the save was missed");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // A missing profile is reported as such, not as a watch failure.
+        let gone = dir.join("absent");
+        let e = load_watched::<notify::PollWatcher>(&gone, config, open)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(e.contains("n'existe pas"), "{e}");
     }
 
     /// Two layers of an exclusive group in the start-up stack: only the one the
