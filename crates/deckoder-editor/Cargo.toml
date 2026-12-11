@@ -19,6 +19,7 @@ deckoder-engine.workspace = true
 deckoder-script.workspace = true
 deckoder-platform.workspace = true
 deckoder-ipc.workspace = true
+deckoder-i18n.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rfd.workspace = true
