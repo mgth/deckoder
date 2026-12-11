@@ -1,0 +1,29 @@
+# Ligne 2 : son et lecture.
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+script = "volume"
+
+[buttons."2,2"]
+script = "volume"
+params = { micro = true }
+
+[buttons."2,3"]
+text = "Son −"
+action = { type = "volume", change = "-5%" }
+
+[buttons."2,4"]
+text = "Son +"
+action = { type = "volume", change = "+5%" }
+
+[buttons."2,6"]
+icon = "media-skip-backward"
+action = { type = "keys", keys = "XF86AudioPrev" }
+
+[buttons."2,7"]
+icon = "media-playback-start"
+action = { type = "keys", keys = "XF86AudioPlay" }
+
+[buttons."2,8"]
+icon = "media-skip-forward"
+action = { type = "keys", keys = "XF86AudioNext" }

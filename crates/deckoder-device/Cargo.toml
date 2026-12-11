@@ -1,0 +1,11 @@
+[package]
+name = "deckoder-device"
+description = "Deckoder device layer: Stream Deck hardware access and hotplug"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+elgato-streamdeck.workspace = true
+image.workspace = true
+tracing.workspace = true

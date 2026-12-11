@@ -1,0 +1,15 @@
+[package]
+name = "deckoder-ipc"
+description = "Deckoder daemon ↔ editor protocol over a Unix socket (JSON lines)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

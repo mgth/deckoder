@@ -1,0 +1,70 @@
+//! Connection to a running `deckoderd`.
+
+use std::sync::{Arc, Mutex};
+
+use deckoder_ipc::{Client, Notice, Request};
+
+#[derive(Clone, Debug, Default)]
+pub struct LiveState {
+    pub connected: bool,
+    /// Model of the deck the daemon drives, if one is plugged in.
+    pub device: Option<String>,
+    /// Daemon's layer stack: order from bottom to top, visible layers.
+    pub stack: Option<(Vec<String>, Vec<String>)>,
+    /// Bumped on every stack notice, to apply each one once.
+    pub stack_version: u64,
+    /// Last reload report: success, message.
+    pub profile: Option<(bool, String)>,
+}
+
+pub struct Live {
+    client: Client,
+    state: Arc<Mutex<LiveState>>,
+}
+
+impl Live {
+    pub fn start(ctx: egui::Context) -> Self {
+        Self::start_at(ctx, deckoder_ipc::socket_path())
+    }
+
+    /// Connects to the daemon listening at `socket`.
+    pub fn start_at(ctx: egui::Context, socket: std::path::PathBuf) -> Self {
+        let state: Arc<Mutex<LiveState>> = Arc::default();
+        let shared = state.clone();
+        let client = Client::start(socket, move |notice| {
+            {
+                let mut s = shared.lock().unwrap();
+                match notice {
+                    None => *s = LiveState::default(),
+                    Some(Notice::Device { connected, model }) => {
+                        s.connected = true;
+                        s.device = if connected { model } else { None };
+                    }
+                    Some(Notice::Stack { order, visible }) => {
+                        s.connected = true;
+                        s.stack = Some((order, visible));
+                        s.stack_version += 1;
+                    }
+                    Some(Notice::Profile { ok, message }) => {
+                        s.connected = true;
+                        s.profile = Some((ok, message));
+                    }
+                }
+            }
+            ctx.request_repaint();
+        });
+        Self { client, state }
+    }
+
+    pub fn state(&self) -> LiveState {
+        self.state.lock().unwrap().clone()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.client.is_connected()
+    }
+
+    pub fn send(&self, req: &Request) -> bool {
+        self.client.send(req)
+    }
+}

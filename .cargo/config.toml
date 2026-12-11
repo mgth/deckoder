@@ -1,0 +1,6 @@
+[env]
+# aws-lc-sys (TLS des scripts) se lie sinon à une AWS-LC du système quand il en
+# trouve une : sur CachyOS, `-lcrypto` désigne alors l'OpenSSL du système et
+# l'édition de liens échoue. La copie intégrée, liée statiquement, donne le même
+# résultat partout.
+AWS_LC_SYS_USE_SYSTEM = "0"

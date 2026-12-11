@@ -1,0 +1,57 @@
+# Lignes 1 à 3 : lanceurs de tous les jours.
+fill = ["1,1-3,8"]
+
+[buttons."1,1"]
+text = "Pavé"
+icon = "accessories-calculator"
+action = { type = "layer", op = "toggle", layer = "Pavé" }
+active = { when = "Pavé", background = "#1d2b3a" }
+
+[buttons."1,2"]
+action = { type = "launch", program = "bitwarden", mode = "single" }
+
+[buttons."1,3"]
+action = { type = "launch", program = "dolphin", mode = "single" }
+
+[buttons."1,4"]
+action = { type = "launch", program = "firefox", mode = "toggle" }
+
+[buttons."1,5"]
+script = "compteur"
+params = { titre = "Cafés" }
+
+# Type de bouton défini en script (scripts/meteo.luau) qui interroge le réseau.
+[buttons."1,6"]
+script = "meteo"
+params = { latitude = 45.74, longitude = 3.44 }
+action = { type = "open", target = "https://meteofrance.com/previsions-meteo-france/neuville/63160" }
+
+# Touches animées par un script Luau (dossier scripts/).
+[buttons."1,7"]
+script = "chrono"
+
+[buttons."1,8"]
+script = "horloge"
+
+[buttons."3,2"]
+icon = "internet-web-browser"
+text = "WhatsApp"
+action = { type = "open", target = "https://web.whatsapp.com" }
+
+[buttons."3,4"]
+action = { type = "launch", program = "vlc", mode = "single" }
+
+[buttons."3,5"]
+action = { type = "launch", program = "kate", mode = "single" }
+
+[buttons."3,6"]
+icon = "utilities-terminal"
+action = { type = "launch", program = "konsole" }
+
+[buttons."3,7"]
+icon = "libreoffice-writer"
+action = { type = "launch", program = "libreoffice", args = ["--writer"] }
+
+[buttons."3,8"]
+icon = "libreoffice-calc"
+action = { type = "launch", program = "libreoffice", args = ["--calc"] }

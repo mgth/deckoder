@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Deckoder
+GenericName=Éditeur de profils Stream Deck
+Comment=Modifie les calques, touches et scripts du Stream Deck
+Exec=deckoder
+Icon=deckoder
+Terminal=false
+Categories=Utility;
+Keywords=stream;deck;elgato;touches;macro;
+StartupWMClass=deckoder

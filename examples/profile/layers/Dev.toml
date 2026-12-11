@@ -1,0 +1,46 @@
+# Ligne 2 : projets. Le remplissage cache la ligne 2 de Main.
+fill = ["2,1-2,8"]
+# Affiché tant que VS Code ou Kate a le focus.
+focus = ["code-oss", "kate"]
+
+[buttons."2,1"]
+text = "LBM"
+action = { type = "launch", program = "code", args = ["~/dev/lbm"] }
+
+[buttons."2,2"]
+text = "Piano"
+action = { type = "launch", program = "code", args = ["~/dev/piano"] }
+
+[buttons."2,3"]
+text = "Deckoder"
+action = { type = "launch", program = "code", args = ["~/dev/deckoder"] }
+
+[buttons."2,4"]
+text = "Spatial"
+action = { type = "launch", program = "code", args = ["~/dev/spatial-renderer"] }
+
+# Séquence : ouvre un terminal, attend qu'il soit prêt, puis lance la compilation.
+[buttons."2,5"]
+text = "Build"
+icon = "run-build"
+
+[buttons."2,5".action]
+type = "sequence"
+actions = [
+    { type = "launch", program = "konsole", args = ["--workdir", "~/dev/deckoder"] },
+    { type = "wait", seconds = 1.0 },
+    { type = "type", text = "cargo build" },
+    { type = "keys", keys = "Return" },
+]
+
+# Bouton d'un type défini en script (scripts/raccourci.luau).
+[buttons."2,6"]
+script = "raccourci"
+params = { touches = "ctrl+shift+p", titre = "Palette" }
+
+[buttons."2,7"]
+action = { type = "launch", program = "kate", mode = "single" }
+
+[buttons."2,8"]
+icon = "utilities-terminal"
+action = { type = "launch", program = "konsole", working_dir = "~/dev" }

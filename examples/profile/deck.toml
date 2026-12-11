@@ -1,0 +1,27 @@
+# Profil Deckoder d'exemple, repris d'Automation (Program.cs).
+# Positions « ligne,colonne » numérotées à partir de 1, comme dans Automation.
+
+brightness = 80
+
+# Calques visibles au démarrage, du bas vers le haut.
+stack = ["Main", "Menu"]
+
+# Groupe exclusif : afficher un de ces calques cache les autres.
+[groups]
+menu = ["Dev", "Gfx", "Music", "Helpdesk", "Net", "CAD", "SYS"]
+
+# Apparence par défaut de toutes les touches.
+[style]
+background = "#000000"
+text_color = "#ffffff"
+text_size = 0.17
+
+[render]
+corner_radius = 0.18
+# Correction de l'écran du Stream Deck XL, appliquée par le démon (pas dans
+# l'aperçu de l'éditeur) : calibration ArgyllCMS d'Automation, puis rendu
+# sous-pixel. La LUT a été mesurée avec le ClearType : garder les deux ensemble.
+lut = "color/streamdeck-xl.cube"
+
+[render.cleartype]
+blur = 1.0

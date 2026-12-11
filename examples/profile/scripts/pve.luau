@@ -1,0 +1,328 @@
+-- Type de bouton « Proxmox » : état d'un serveur Proxmox VE, ou d'une de ses
+-- VM ou de ses conteneurs.
+--
+-- Un voyant dit si le nœud est en ligne ou la VM démarrée (vert), s'ils sont
+-- arrêtés ou injoignables (rouge), ou s'il y a un problème (orange : jeton
+-- refusé, réponse inattendue). Sans jeton, la touche dit seulement si
+-- l'interface web répond. Avec un jeton d'API, elle montre le CPU et la
+-- mémoire du nœud ou de la VM en barres, ou, sans nœud ni VM, combien de
+-- nœuds du cluster sont en ligne. Un appui ouvre l'interface web, sur la VM
+-- s'il y en a une, ou affiche le calque `calque` s'il est choisi.
+--
+-- Sans nœud ni VM, la touche est un voyant de santé du cluster : vert si tous
+-- les nœuds sont en ligne et toutes les VM de `vms` démarrées, rouge sinon.
+--
+-- Quand la touche n'est pas affichée, elle ne demande rien (sauf si
+-- `intervalle_cache` est fixé) et se remet à jour dès qu'elle réapparaît.
+--
+-- Jeton en lecture seule : Datacenter → Permissions → API Tokens → Add, avec
+-- « Privilege Separation », puis lui donner le rôle PVEAuditor sur « / ».
+-- Il s'écrit `utilisateur@royaume!nom=secret` : `deck@pve!deckoder=1234-…`.
+
+local VERT, ORANGE, ROUGE, GRIS = "#2fbf5b", "#f0a020", "#e5484d", "#6b6b6b"
+local POLICE = "Noto Sans, DejaVu Sans, sans-serif"
+
+-- L'état d'une VM ou d'un conteneur, désigné par son numéro ou son nom, dans
+-- la liste des ressources du cluster.
+local function lire_vm(qui, ressources)
+    local trouvees = {}
+    for _, v in ressources do
+        if tostring(v.vmid) == qui or v.name == qui then
+            table.insert(trouvees, v)
+        end
+    end
+    if #trouvees == 0 then
+        return { voyant = ORANGE, message = "VM inconnue" }
+    end
+    if #trouvees > 1 then
+        return { voyant = ORANGE, message = "nom en double" }
+    end
+    local v = trouvees[1]
+    local etat = { nom = v.name, vm = v.type .. "/" .. v.vmid }
+    if v.template == 1 then
+        etat.voyant, etat.message = GRIS, "modèle"
+    elseif v.status == "running" then
+        etat.voyant = VERT
+        etat.cpu = v.cpu or 0
+        etat.ram = if v.maxmem and v.maxmem > 0 then v.mem / v.maxmem else 0
+    elseif v.status == "stopped" then
+        etat.voyant, etat.message = ROUGE, "arrêtée"
+    else
+        etat.voyant, etat.message = ORANGE, v.status or "?"
+    end
+    return etat
+end
+
+-- La santé du cluster d'après la liste de ses ressources : nœuds en ligne, et
+-- VM de `p.vms` (numéros ou noms séparés par des virgules) démarrées.
+local function lire_cluster(p, ressources)
+    local noeuds, en_ligne = 0, 0
+    for _, r in ressources do
+        if r.type == "node" then
+            noeuds += 1
+            if r.status == "online" then
+                en_ligne += 1
+            end
+        end
+    end
+    local lignes = { string.format("%d/%d nœuds", en_ligne, noeuds) }
+    local sain = noeuds > 0 and en_ligne == noeuds
+    local voyant = nil
+    if p.vms then
+        local voulues, demarrees = 0, 0
+        for qui in string.gmatch(tostring(p.vms), "[^,%s]+") do
+            voulues += 1
+            local trouvee = nil
+            for _, r in ressources do
+                if (r.type == "qemu" or r.type == "lxc") and (tostring(r.vmid) == qui or r.name == qui) then
+                    trouvee = r
+                    break
+                end
+            end
+            if not trouvee then
+                voyant = ORANGE
+            elseif trouvee.status == "running" then
+                demarrees += 1
+            end
+        end
+        sain = sain and demarrees == voulues
+        table.insert(lignes, string.format("%d/%d VM", demarrees, voulues))
+    end
+    return { voyant = voyant or (if sain then VERT else ROUGE), message = lignes }
+end
+
+-- L'état d'après la réponse : voyant, et message ou barres (0 à 1).
+local function lire(p, r)
+    if r.status == 0 then
+        return { voyant = ROUGE, message = "injoignable" }
+    end
+    if not p.jeton then
+        if p.vm then
+            return { voyant = ORANGE, message = "jeton requis" }
+        end
+        if r.status >= 200 and r.status < 400 then
+            return { voyant = VERT, message = "en ligne" }
+        end
+        return { voyant = ORANGE, message = "HTTP " .. r.status }
+    end
+    if r.status == 401 then
+        return { voyant = ORANGE, message = "jeton refusé" }
+    end
+    if r.status ~= 200 then
+        return { voyant = ORANGE, message = "HTTP " .. r.status }
+    end
+    local ok, json = pcall(net.json_decode, r.body)
+    local noeuds = ok and type(json) == "table" and json.data
+    if type(noeuds) ~= "table" then
+        return { voyant = ORANGE, message = "réponse ?" }
+    end
+    if p.vm then
+        return lire_vm(tostring(p.vm), noeuds)
+    end
+    if p.noeud then
+        for _, n in noeuds do
+            if n.node == p.noeud then
+                if n.status ~= "online" then
+                    return { voyant = ROUGE, message = "hors ligne" }
+                end
+                local ram = if n.maxmem and n.maxmem > 0 then n.mem / n.maxmem else 0
+                return { voyant = VERT, cpu = n.cpu or 0, ram = ram }
+            end
+        end
+        return { voyant = ORANGE, message = "nœud inconnu" }
+    end
+    return lire_cluster(p, noeuds)
+end
+
+local function xml(s)
+    return (string.gsub(s, '[&<>"]', { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;" }))
+end
+
+local function texte(x, y, taille, couleur, contenu, ancre)
+    return string.format(
+        '<text x="%g" y="%g" font-family="%s" font-size="%g" fill="%s" text-anchor="%s">%s</text>',
+        x,
+        y,
+        POLICE,
+        taille,
+        couleur,
+        ancre or "start",
+        xml(contenu)
+    )
+end
+
+-- Une barre étiquetée : libellé à gauche, pourcentage à droite, jauge dessous.
+local function barre(y, libelle, v)
+    v = math.clamp(v, 0, 1)
+    local couleur = if v >= 0.9 then ROUGE elseif v >= 0.75 then ORANGE else "#4ea1ff"
+    local plein = if v > 0
+        then string.format('<rect x="8" y="%g" width="%.1f" height="9" rx="3" fill="%s"/>', y + 5, 84 * v, couleur)
+        else ""
+    return texte(8, y, 14, "#b8b8b8", libelle)
+        .. texte(92, y, 14, "#ffffff", string.format("%d %%", math.floor(v * 100 + 0.5)), "end")
+        .. string.format('<rect x="8" y="%g" width="84" height="9" rx="3" fill="#2e2e2e"/>', y + 5)
+        .. plein
+end
+
+-- Le titre tient à gauche du voyant (71 unités) : un nom long rapetisse,
+-- puis est coupé.
+local function titre_ajuste(titre)
+    local n = utf8.len(titre) or #titre
+    local taille = math.clamp(112 / math.max(n, 1), 11, 20)
+    local max = math.floor(71 / (0.6 * taille))
+    if n > max then
+        titre = string.sub(titre, 1, utf8.offset(titre, max) - 1) .. "…"
+    end
+    return texte(8, 27, taille, "#ffffff", titre)
+end
+
+-- La touche entière en SVG : titre et voyant en haut, barres ou message dessous.
+local function dessin(titre, etat)
+    local svg = {
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">',
+        titre_ajuste(titre),
+        string.format(
+            '<circle cx="88" cy="19" r="7" fill="%s" stroke="#000000" stroke-opacity="0.35" stroke-width="2"/>'
+                .. '<circle cx="85.5" cy="16.5" r="2.4" fill="#ffffff" fill-opacity="0.45"/>',
+            etat.voyant or GRIS
+        ),
+    }
+    if etat.cpu then
+        table.insert(svg, barre(52, "CPU", etat.cpu))
+        table.insert(svg, barre(82, "RAM", etat.ram))
+    else
+        local lignes = etat.message or "…"
+        if type(lignes) == "string" then
+            lignes = { lignes }
+        end
+        -- Une ou deux lignes, centrées dans le bas de la touche.
+        local y = if #lignes > 1 then 60 else 70
+        for _, l in lignes do
+            table.insert(svg, texte(50, y, 15, "#d0d0d0", l, "middle"))
+            y += 22
+        end
+    end
+    table.insert(svg, "</svg>")
+    return table.concat(svg)
+end
+
+return {
+    button = {
+        label = "Proxmox",
+        description = "État d'un serveur Proxmox VE ; l'appui ouvre son interface",
+        params = {
+            {
+                name = "hote",
+                kind = "text",
+                label = "Adresse",
+                help = "Interface web du nœud : https://pve1:8006",
+            },
+            { name = "noeud", kind = "text?", label = "Nœud", help = "Nom du nœud (pve1) ; vide : tout le cluster" },
+            {
+                name = "vm",
+                kind = "text?",
+                label = "VM",
+                help = "Numéro (103) ou nom (TrueNAS) d'une VM ou d'un conteneur ; demande un jeton",
+            },
+            {
+                name = "jeton",
+                kind = "secret?",
+                label = "Jeton d'API",
+                help = "Secret du trousseau qui contient deck@pve!deckoder=…, rôle PVEAuditor ; vide : seulement joignable ou non",
+            },
+            {
+                name = "vms",
+                kind = "text?",
+                label = "VM à surveiller",
+                help = "Sans nœud ni VM : numéros ou noms, séparés par des virgules, qui doivent tourner",
+            },
+            { name = "titre", kind = "text?", label = "Titre", help = "Par défaut, le nœud ou l'adresse" },
+            {
+                name = "calque",
+                kind = "layer?",
+                label = "Calque à l'appui",
+                help = "Un appui affiche ou cache ce calque au lieu d'ouvrir l'interface web",
+            },
+            { name = "intervalle", kind = "number", default = 30, label = "Intervalle (s)" },
+            {
+                name = "intervalle_cache",
+                kind = "number?",
+                label = "Intervalle caché (s)",
+                help = "Quand la touche n'est pas affichée ; vide : aucune requête",
+            },
+        },
+    },
+
+    every = 1,
+    -- Cachée : en pause, ou au rythme de `intervalle_cache` (voir init).
+    every_hidden = false,
+
+    -- Relancé quand le script est rechargé ou que les paramètres changent : la
+    -- cadence cachée suit `intervalle_cache` dès le départ, avant la première
+    -- décision.
+    init = function(key)
+        local p, s = key.params, key.state
+        local cache = p.intervalle_cache or 0
+        key.every_hidden = if cache > 0 then cache else false
+        -- La réponse attendue par l'ancienne version ne viendra plus : on
+        -- redemande au premier tick. Une réponse obtenue pour un autre serveur,
+        -- une autre VM ou un autre jeton ne vaut plus (un appui ouvrirait
+        -- l'ancienne VM). Le jeton compte par son identifiant, la partie avant
+        -- « = » (deck@pve!deckoder), à qui Proxmox donne ses droits : il n'a
+        -- rien de secret, et le secret lui-même n'est jamais gardé ici.
+        s.attente, s.demande = nil, nil
+        local jeton = if p.jeton then string.match(p.jeton, "^([^=]*)=") or "?" else "-"
+        local pour = table.concat({
+            p.hote,
+            tostring(p.noeud),
+            tostring(p.vm),
+            tostring(p.vms),
+            jeton,
+        }, "\n")
+        if s.pour ~= pour then
+            s.etat, s.pour = nil, pour
+        end
+    end,
+
+    tick = function(key)
+        local p, s = key.params, key.state
+        local hote = string.gsub(p.hote, "/+$", "")
+        -- Cachée, la touche demande au rythme de ses tick cachés.
+        local pas = if key.hidden then p.intervalle_cache or p.intervalle else p.intervalle
+        if not s.attente and (not s.demande or deck.now() - s.demande >= pas) then
+            local url, options = hote .. "/", nil
+            if p.jeton then
+                url = hote
+                    .. (if p.vm
+                        then "/api2/json/cluster/resources?type=vm"
+                        elseif p.noeud then "/api2/json/nodes"
+                        else "/api2/json/cluster/resources")
+                options = { headers = { Authorization = "PVEAPIToken=" .. p.jeton } }
+            end
+            net.http(url, options, function(key, r)
+                key.state.attente = false
+                key.state.etat = lire(key.params, r)
+            end)
+            s.demande, s.attente = deck.now(), true
+        end
+        local etat = s.etat or {}
+        local titre = p.titre
+            or (if p.vm then etat.nom or tostring(p.vm) else p.noeud)
+            or string.match(hote, "^%a+://([^/:]+)")
+            or hote
+        key.icon = dessin(titre, etat)
+        key.icon_scale = 1
+        key.text = nil
+    end,
+
+    press = function(key)
+        if key.params.calque then
+            deck.toggle(key.params.calque)
+            return
+        end
+        local hote = string.gsub(key.params.hote, "/+$", "")
+        local vm = key.state.etat and key.state.etat.vm
+        -- L'interface s'ouvre sur la VM : « qemu/103 » dans l'adresse.
+        deck.open(if vm then hote .. "/#v1:0:=" .. string.gsub(vm, "/", "%%2F") .. ":4:::::::" else hote)
+    end,
+}

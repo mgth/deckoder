@@ -1,0 +1,16 @@
+[package]
+name = "deckoder-platform"
+description = "Deckoder platform services: programs, windows (KWin), keystrokes, audio, session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+deckoder-model.workspace = true
+tracing.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+zbus.workspace = true
+evdev.workspace = true
+xkbcommon.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,1348 @@
+//! Renders the image of a key from its [`Appearance`].
+//!
+//! Keys are drawn at `SUPERSAMPLE` times their final size, then scaled down, which is
+//! what Automation did (288 px for 96 px keys). The result keeps an alpha channel
+//! (transparent outside the rounded corners): the device composes it onto black, an
+//! editor onto its own background.
+
+pub mod color;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Mutex;
+
+use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
+use image::RgbaImage;
+use resvg::tiny_skia::{self, Mask, MaskType, Pixmap, PixmapPaint, Transform};
+use resvg::usvg;
+
+const SUPERSAMPLE: u32 = 3;
+const DEFAULT_ICON_SCALE: f32 = 0.8;
+const DEFAULT_TEXT_SIZE: f32 = 0.2;
+const PADDING: f32 = 0.06;
+const LINE_HEIGHT: f32 = 1.15;
+const ICON_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
+/// SVG icons written by scripts kept parsed; past this, the cache starts over.
+const MAX_INLINE_ICONS: usize = 64;
+
+/// Whether an icon is SVG markup rather than a name or a path.
+pub fn is_inline_svg(icon: &str) -> bool {
+    let t = icon.trim_start();
+    t.starts_with("<svg") || (t.starts_with("<?xml") && t.contains("<svg"))
+}
+
+/// A rendered key and what went wrong while drawing it.
+pub struct Rendered {
+    pub image: RgbaImage,
+    pub warnings: Vec<String>,
+    /// Images the key's SVG icon refers to that could not be loaded (a missing
+    /// neighbouring PNG…): the icon is drawn without them. Given with every key
+    /// that shows the icon, but logged only once, when the icon is loaded, so a
+    /// caller that draws frame after frame need not log them again.
+    pub resource_warnings: Vec<String>,
+}
+
+enum Icon {
+    Svg(Box<usvg::Tree>),
+    Raster(Pixmap),
+}
+
+/// A loaded icon and the images it refers to that could not be loaded.
+struct Loaded {
+    icon: Icon,
+    problems: Vec<String>,
+}
+
+pub struct Renderer {
+    options: RenderOptions,
+    icon_theme: String,
+    fonts: usvg::FontdbResolver,
+    /// Loaded icons by resolved path and whether their SVG may read local files;
+    /// `None` for files that failed to load.
+    icons: HashMap<(PathBuf, bool), Option<Rc<Loaded>>>,
+    /// Where deckoder stores what it downloads (the icons of web sites).
+    downloads: Option<PathBuf>,
+    /// SVG icons given as markup, by hash of the markup.
+    inline: HashMap<u64, Option<Rc<Loaded>>>,
+    /// Colour correction for the deck's screen, when rendering for it.
+    lut: Option<color::Lut>,
+    cleartype: Option<color::ClearType>,
+}
+
+impl Renderer {
+    pub fn new(options: RenderOptions) -> Self {
+        let icon_theme = if options.icon_theme.is_empty() {
+            desktop_icon_theme()
+        } else {
+            options.icon_theme.clone()
+        };
+        Self {
+            options,
+            icon_theme,
+            fonts: usvg::FontdbResolver::system(),
+            icons: HashMap::new(),
+            downloads: default_downloads_dir(),
+            inline: HashMap::new(),
+            lut: None,
+            cleartype: None,
+        }
+    }
+
+    /// Renders for the deck's screen (with the profile's LUT and ClearType,
+    /// relative to `base_dir`), or for a monitor with `None`. Returns what could
+    /// not be loaded.
+    pub fn set_device_colors(&mut self, base_dir: Option<&Path>) -> Vec<String> {
+        self.lut = None;
+        self.cleartype = None;
+        let Some(dir) = base_dir else {
+            return Vec::new();
+        };
+        let mut errors = Vec::new();
+        if !self.options.lut.is_empty() {
+            match color::Lut::load(&dir.join(&self.options.lut)) {
+                Ok(l) => self.lut = Some(l),
+                Err(e) => errors.push(e),
+            }
+        }
+        if let Some(ct) = &self.options.cleartype {
+            if ct.kernel.is_empty() {
+                self.cleartype = Some(color::ClearType::xl(ct.blur));
+            } else {
+                match color::ClearType::load(&dir.join(&ct.kernel), ct.blur) {
+                    Ok(c) => self.cleartype = Some(c),
+                    Err(e) => errors.push(e),
+                }
+            }
+        }
+        errors
+    }
+
+    /// Whether keys are rendered for the deck's screen.
+    pub fn device_colors(&self) -> bool {
+        self.lut.is_some() || self.cleartype.is_some()
+    }
+
+    pub fn options(&self) -> &RenderOptions {
+        &self.options
+    }
+
+    /// Sets the directory of downloaded icons (by default the site icons' cache,
+    /// `$XDG_CACHE_HOME/deckoder/favicons`). An SVG found there came from the
+    /// network and may only use the images embedded in it; one that a profile or
+    /// a script names anywhere else was chosen locally and reads the files next
+    /// to it, as any SVG viewer does.
+    pub fn set_downloads_dir(&mut self, dir: Option<PathBuf>) {
+        self.downloads = dir;
+        self.icons.clear();
+    }
+
+    /// Forgets loaded icons, so that edited files are read again.
+    pub fn clear_cache(&mut self) {
+        self.icons.clear();
+        self.inline.clear();
+    }
+
+    /// Draws a key `size` pixels wide. Relative icon paths start at `base_dir`.
+    pub fn render(&mut self, a: &Appearance, base_dir: &Path, size: u32) -> Rendered {
+        self.render_marked(a, base_dir, size, false)
+    }
+
+    /// Like [`Renderer::render`]; `marked` adds the red error mark, e.g. for a key
+    /// whose script failed.
+    pub fn render_marked(
+        &mut self,
+        a: &Appearance,
+        base_dir: &Path,
+        size: u32,
+        marked: bool,
+    ) -> Rendered {
+        let mut warnings = Vec::new();
+        let mut resource_warnings = Vec::new();
+        let s = (size.max(1) * SUPERSAMPLE) as f32;
+        let mut pix = Pixmap::new(s as u32, s as u32).expect("non-zero key size");
+        pix.fill(skia_color(a.background.unwrap_or(Color::BLACK)));
+
+        let text = a.text.as_deref().filter(|t| !t.is_empty());
+        let position = a.text_position.unwrap_or_default();
+        let font_size = a.text_size.unwrap_or(DEFAULT_TEXT_SIZE).clamp(0.02, 1.0) * s;
+        let lines = text.map_or(0, |t| t.lines().count().max(1));
+        let text_height = lines as f32 * font_size * LINE_HEIGHT;
+
+        if let Some(name) = a.icon.as_deref().filter(|n| !n.is_empty()) {
+            // The icon fills the space the label leaves, centred in it.
+            let (top, bottom) = match (text.is_some(), position) {
+                (true, TextPosition::Bottom) => (0.0, s - text_height - PADDING * s),
+                (true, TextPosition::Top) => (text_height + PADDING * s, s),
+                _ => (0.0, s),
+            };
+            let room = (bottom - top).max(1.0);
+            let box_size =
+                (a.icon_scale.unwrap_or(DEFAULT_ICON_SCALE).clamp(0.0, 1.0) * s).min(room);
+            match self.icon(name, base_dir) {
+                Ok(loaded) => {
+                    draw_icon(&mut pix, &loaded.icon, s / 2.0, top + room / 2.0, box_size);
+                    resource_warnings.extend(loaded.problems.iter().cloned());
+                }
+                Err(e) => {
+                    warnings.push(e);
+                    draw_error_mark(&mut pix, s);
+                }
+            }
+        }
+
+        if let Some(text) = text {
+            let color = a.text_color.unwrap_or(Color::WHITE);
+            if let Err(e) = self.draw_text(
+                &mut pix,
+                text,
+                position,
+                font_size,
+                color,
+                a.bold.unwrap_or(false),
+            ) {
+                warnings.push(e);
+            }
+        }
+
+        if marked {
+            draw_error_mark(&mut pix, s);
+        }
+        if let Some(lut) = &self.lut {
+            lut.apply(pix.data_mut());
+        }
+        if self.options.corner_radius > 0.0 {
+            round_corners(&mut pix, self.options.corner_radius * s);
+        }
+
+        let image = match &mut self.cleartype {
+            Some(ct) => ct.downscale(pix.data(), s as usize, SUPERSAMPLE as usize),
+            None => downscale(pix, size),
+        };
+        Rendered {
+            image,
+            warnings,
+            resource_warnings,
+        }
+    }
+
+    fn icon(&mut self, name: &str, base_dir: &Path) -> Result<Rc<Loaded>, String> {
+        if is_inline_svg(name) {
+            return self.inline_icon(name);
+        }
+        let (path, trusted) = self
+            .resolve_icon(name, base_dir)
+            .ok_or_else(|| format!("icône introuvable : « {name} »"))?;
+        let fonts = &self.fonts;
+        let entry = self
+            .icons
+            .entry((path.clone(), trusted))
+            .or_insert_with(|| match load_icon(&path, trusted, fonts) {
+                Ok(loaded) => {
+                    // Logged here, once per load, not at each frame drawn.
+                    for p in &loaded.problems {
+                        tracing::warn!("{p}");
+                    }
+                    Some(Rc::new(loaded))
+                }
+                Err(e) => {
+                    tracing::warn!("{}: {e}", path.display());
+                    None
+                }
+            });
+        entry
+            .clone()
+            .ok_or_else(|| format!("icône illisible : {}", path.display()))
+    }
+
+    /// An icon given as SVG markup, e.g. drawn by a script.
+    fn inline_icon(&mut self, svg: &str) -> Result<Rc<Loaded>, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        svg.hash(&mut h);
+        let key = h.finish();
+        if self.inline.len() >= MAX_INLINE_ICONS && !self.inline.contains_key(&key) {
+            self.inline.clear();
+        }
+        let fonts = &self.fonts;
+        let entry = self.inline.entry(key).or_insert_with(|| {
+            match svg_tree(svg.as_bytes(), Resources::Inline, fonts) {
+                Ok((tree, problems)) => {
+                    // Logged here, once per load, not at each frame drawn.
+                    for p in &problems {
+                        tracing::warn!("icône SVG : {p}");
+                    }
+                    Some(Rc::new(Loaded {
+                        icon: Icon::Svg(Box::new(tree)),
+                        problems,
+                    }))
+                }
+                Err(e) => {
+                    tracing::warn!("icône SVG : {e}");
+                    None
+                }
+            }
+        });
+        entry.clone().ok_or_else(|| "icône SVG illisible".into())
+    }
+
+    /// A file path if `name` looks like one, otherwise an icon of the theme; and
+    /// whether the icon may read the local files it refers to: every file chosen
+    /// locally may (the profile's, an icon library's, the theme's), a downloaded
+    /// one can only use the images embedded in it.
+    fn resolve_icon(&self, name: &str, base_dir: &Path) -> Option<(PathBuf, bool)> {
+        let looks_like_path = name.contains('/')
+            || Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| ICON_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        if looks_like_path {
+            let path = expand_home(name);
+            let path = if path.is_absolute() {
+                path
+            } else {
+                base_dir.join(path)
+            };
+            if !path.is_file() {
+                return None;
+            }
+            let trusted = !self.is_download(&path);
+            return Some((path, trusted));
+        }
+        freedesktop_icons::lookup(name)
+            .with_theme(&self.icon_theme)
+            .with_size(256)
+            .with_cache()
+            .find()
+            .map(|p| (p, true))
+    }
+
+    /// Whether `path` is in the directory of downloads, links and `..` resolved.
+    /// When either cannot be resolved, it is counted as downloaded.
+    fn is_download(&self, path: &Path) -> bool {
+        let Some(dir) = &self.downloads else {
+            return false;
+        };
+        let dir = match std::fs::canonicalize(dir) {
+            Ok(d) => d,
+            // No directory, no download in it.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        };
+        std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
+    }
+
+    fn draw_text(
+        &self,
+        pix: &mut Pixmap,
+        text: &str,
+        position: TextPosition,
+        font_size: f32,
+        color: Color,
+        bold: bool,
+    ) -> Result<(), String> {
+        let s = pix.width() as f32;
+        let mut size = font_size;
+        // Shrinks the font until the widest line fits.
+        for _ in 0..4 {
+            let tree = self.text_tree(text, position, size, color, bold, s)?;
+            let width = tree.root().bounding_box().map_or(0.0, |b| b.width());
+            let max = s * (1.0 - 2.0 * PADDING);
+            if width <= max || size < 4.0 {
+                resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+                return Ok(());
+            }
+            size *= max / width * 0.98;
+        }
+        let tree = self.text_tree(text, position, size, color, bold, s)?;
+        resvg::render(&tree, Transform::identity(), &mut pix.as_mut());
+        Ok(())
+    }
+
+    fn text_tree(
+        &self,
+        text: &str,
+        position: TextPosition,
+        font_size: f32,
+        color: Color,
+        bold: bool,
+        s: f32,
+    ) -> Result<usvg::Tree, String> {
+        let lines: Vec<&str> = text.lines().collect();
+        let n = lines.len().max(1) as f32;
+        let line = font_size * LINE_HEIGHT;
+        // Baseline of the first line; 0.8 em approximates the ascent.
+        let first = match position {
+            TextPosition::Top => PADDING * s + font_size * 0.8,
+            TextPosition::Center => (s - n * line) / 2.0 + font_size * 0.8,
+            TextPosition::Bottom => s - PADDING * s - (n - 1.0) * line - font_size * 0.25,
+        };
+        let families = self
+            .options
+            .fonts
+            .iter()
+            .map(|f| {
+                if f.contains(' ') {
+                    format!("'{f}'")
+                } else {
+                    f.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}"><text font-family="{}" font-size="{font_size}" font-weight="{}" fill="{}" fill-opacity="{}" text-anchor="middle">"#,
+            escape(&families),
+            if bold { "bold" } else { "normal" },
+            hex(color),
+            color.a as f32 / 255.0,
+        );
+        for (i, l) in lines.iter().enumerate() {
+            svg.push_str(&format!(
+                r#"<tspan x="{}" y="{}">{}</tspan>"#,
+                s / 2.0,
+                first + i as f32 * line,
+                escape(l)
+            ));
+        }
+        svg.push_str("</text></svg>");
+        let resolvers = usvg::Resolvers {
+            font: &self.fonts,
+            ..Default::default()
+        };
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)
+            .map_err(|e| format!("texte « {text} » : {e}"))
+    }
+}
+
+/// Where the images an SVG refers to may come from.
+enum Resources<'a> {
+    /// Files, relative paths starting at this directory: an icon chosen locally.
+    Local(&'a Path),
+    /// Only images embedded as `data:` URLs, those that cannot be decoded
+    /// reported: markup written by a script or a profile.
+    Inline,
+    /// Only images embedded as `data:` URLs, those that cannot be decoded
+    /// dropped without a word: a site's downloaded icon, which the user did
+    /// not write and cannot fix.
+    Downloaded,
+}
+
+/// Directory of the site icons that deckoder downloads; the same rule as
+/// `deckoder_script::favicon::cache_dir`.
+fn default_downloads_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
+    Some(base.join("deckoder").join("favicons"))
+}
+
+/// Parses an SVG; its text uses the system fonts, its images come from
+/// `resources`. Also returns the images of a local SVG or of SVG markup that
+/// could not be loaded or decoded (usvg and resvg skip them and only log it);
+/// markup and a downloaded SVG are refused local files on purpose, which is
+/// no problem to report, and a downloaded SVG's own broken images are none
+/// either.
+fn svg_tree(
+    data: &[u8],
+    resources: Resources,
+    fonts: &usvg::FontdbResolver,
+) -> Result<(usvg::Tree, Vec<String>), String> {
+    let opt = usvg::Options {
+        resources_dir: match resources {
+            Resources::Local(dir) => Some(dir.to_path_buf()),
+            Resources::Inline | Resources::Downloaded => None,
+        },
+        ..Default::default()
+    };
+    let failures = Mutex::new(Vec::new());
+    let mut resolvers = usvg::Resolvers {
+        font: fonts,
+        ..Default::default()
+    };
+    let (by_name, by_data) = (
+        usvg::ImageHrefResolver::default_string_resolver(),
+        usvg::ImageHrefResolver::default_data_resolver(),
+    );
+    let report = !matches!(resources, Resources::Downloaded);
+    if report {
+        failures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(undecodable_data_urls(data));
+    }
+    let found = &failures;
+    // Copied into both resolvers.
+    let failed = move |problem: String| {
+        if report {
+            found
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(problem);
+        }
+    };
+    // usvg reads only the header of a raster image; one whose pixels cannot
+    // be decoded is dropped here, as resvg would skip it (with a log line at
+    // each frame).
+    resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
+        let image = by_data(mime, data.clone(), opt, r).filter(decodes);
+        match &image {
+            None => failed(format!("image intégrée ({mime}) illisible")),
+            // Its own embedded images that usvg drops unread.
+            Some(usvg::ImageKind::SVG(_)) => {
+                undecodable_data_urls(&data).into_iter().for_each(&failed)
+            }
+            Some(_) => {}
+        }
+        image
+    });
+    resolvers.image_href.resolve_string = match resources {
+        // The default resolver reads any path the SVG names.
+        Resources::Inline | Resources::Downloaded => Box::new(|_, _, _| None),
+        Resources::Local(_) => Box::new(move |href, opt, r| {
+            let image = by_name(href, opt, r).filter(decodes);
+            match &image {
+                // A `data:` URL that does not parse comes here; it was
+                // reported by `undecodable_data_urls`.
+                None if looks_like_data_url(href) => {}
+                None => failed(format!("image « {href} » introuvable ou illisible")),
+                Some(usvg::ImageKind::SVG(_)) => {
+                    if let Ok(data) = std::fs::read(opt.get_abs_path(Path::new(href))) {
+                        undecodable_data_urls(&data).into_iter().for_each(&failed)
+                    }
+                }
+                Some(_) => {}
+            }
+            image
+        }),
+    };
+    let tree = usvg::Tree::from_data(data, &opt, &resolvers).map_err(|e| e.to_string())?;
+    drop(resolvers);
+    Ok((
+        tree,
+        failures.into_inner().unwrap_or_else(|e| e.into_inner()),
+    ))
+}
+
+/// The embedded images of an SVG document (not of the SVG images it embeds)
+/// whose `data:` URL does not decode: usvg drops them, with a log line,
+/// before any resolver sees them. They are found as usvg finds them: the
+/// `href` of `image` and `feImage` elements, decoded by the same decoder.
+fn undecodable_data_urls(svg: &[u8]) -> Vec<String> {
+    let unzipped;
+    let svg = if svg.starts_with(&[0x1f, 0x8b]) {
+        match usvg::decompress_svgz(svg) {
+            Ok(d) => {
+                unzipped = d;
+                &unzipped[..]
+            }
+            // usvg refuses the whole icon: reported as such.
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        svg
+    };
+    let Ok(text) = std::str::from_utf8(svg) else {
+        return Vec::new();
+    };
+    let options = usvg::roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Ok(doc) = usvg::roxmltree::Document::parse_with_options(text, options) else {
+        return Vec::new();
+    };
+    const SVG_NS: &str = "http://www.w3.org/2000/svg";
+    const XLINK_NS: &str = "http://www.w3.org/1999/xlink";
+    let mut problems = Vec::new();
+    // usvg takes elements without a namespace for SVG ones too.
+    for node in doc.descendants().filter(|n| {
+        matches!(n.tag_name().namespace(), None | Some(SVG_NS))
+            && matches!(n.tag_name().name(), "image" | "feImage")
+    }) {
+        // As usvg: `href` before `xlink:href`.
+        let attr = |ns| {
+            node.attributes()
+                .find(|a| a.name() == "href" && a.namespace() == ns)
+                .map(|a| a.value())
+        };
+        let Some(href) = attr(None).or_else(|| attr(Some(XLINK_NS))) else {
+            continue;
+        };
+        if !looks_like_data_url(href) {
+            continue;
+        }
+        match data_url::DataUrl::process(href) {
+            Ok(url) => {
+                if url.decode_to_vec().is_err() {
+                    let mime = url.mime_type();
+                    problems.push(format!(
+                        "image intégrée ({}/{}) illisible : texte Base64 invalide",
+                        mime.type_, mime.subtype
+                    ));
+                }
+            }
+            Err(_) => problems.push("image intégrée illisible : adresse data: invalide".into()),
+        }
+    }
+    problems
+}
+
+/// Whether `href` is meant as a `data:` URL (as the URL parser reads the
+/// scheme: surrounding spaces ignored, any case).
+fn looks_like_data_url(href: &str) -> bool {
+    href.trim_matches(|c: char| c.is_ascii_whitespace() || c.is_ascii_control())
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
+}
+
+/// Whether resvg can draw `image`: usvg's resolvers accept a raster image
+/// on its header alone, resvg decodes its pixels when drawing and skips it,
+/// with a log line at each frame, if they are broken (a truncated file). Each
+/// format is decoded here by the decoder resvg uses for it, with its options.
+fn decodes(image: &usvg::ImageKind) -> bool {
+    use zune_jpeg::zune_core::colorspace::ColorSpace;
+    use zune_jpeg::zune_core::options::DecoderOptions;
+    match image {
+        usvg::ImageKind::SVG(_) => true,
+        usvg::ImageKind::PNG(data) => Pixmap::decode_png(data).is_ok(),
+        usvg::ImageKind::JPEG(data) => {
+            let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::RGBA);
+            let mut d =
+                zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(&data[..]), options);
+            d.decode_headers().is_ok()
+                && d.output_colorspace() == Some(ColorSpace::RGBA)
+                && d.decode().is_ok()
+        }
+        usvg::ImageKind::GIF(data) => {
+            let mut options = gif::DecodeOptions::new();
+            options.set_color_output(gif::ColorOutput::RGBA);
+            options
+                .read_info(&data[..])
+                .is_ok_and(|mut d| matches!(d.read_next_frame(), Ok(Some(_))))
+        }
+        usvg::ImageKind::WEBP(data) => {
+            image_webp::WebPDecoder::new(std::io::Cursor::new(&data[..])).is_ok_and(|mut d| {
+                d.output_buffer_size()
+                    .is_some_and(|n| d.read_image(&mut vec![0; n]).is_ok())
+            })
+        }
+    }
+}
+
+/// Loads an SVG or raster icon; SVG text uses the system fonts. An SVG reads
+/// the local images it refers to only if `trusted`; those it could not load
+/// are named in the problems, after the icon's path.
+fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result<Loaded, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let data = std::fs::read(path).map_err(|e| e.to_string())?;
+    if ext == "svg" || ext == "svgz" {
+        let resources = match path.parent() {
+            Some(dir) if trusted => Resources::Local(dir),
+            _ => Resources::Downloaded,
+        };
+        let (tree, problems) = svg_tree(&data, resources, fonts)?;
+        return Ok(Loaded {
+            icon: Icon::Svg(Box::new(tree)),
+            problems: problems
+                .into_iter()
+                .map(|p| format!("{} : {p}", path.display()))
+                .collect(),
+        });
+    }
+    let img = image::load_from_memory(&data)
+        .map_err(|e| e.to_string())?
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let mut data = img.into_raw();
+    for px in data.as_chunks_mut::<4>().0 {
+        let a = px[3] as u16;
+        for c in &mut px[..3] {
+            *c = ((*c as u16 * a + 127) / 255) as u8;
+        }
+    }
+    let size = tiny_skia::IntSize::from_wh(w, h).ok_or("image vide")?;
+    Pixmap::from_vec(data, size)
+        .map(|p| Loaded {
+            icon: Icon::Raster(p),
+            problems: Vec::new(),
+        })
+        .ok_or_else(|| "image invalide".into())
+}
+
+/// Draws `icon` scaled to fit a `box_size` square centred on (`cx`, `cy`).
+fn draw_icon(pix: &mut Pixmap, icon: &Icon, cx: f32, cy: f32, box_size: f32) {
+    let (w, h) = match icon {
+        Icon::Svg(t) => (t.size().width(), t.size().height()),
+        Icon::Raster(p) => (p.width() as f32, p.height() as f32),
+    };
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let k = box_size / w.max(h);
+    let t = Transform::from_row(k, 0.0, 0.0, k, cx - w * k / 2.0, cy - h * k / 2.0);
+    match icon {
+        Icon::Svg(tree) => resvg::render(tree, t, &mut pix.as_mut()),
+        Icon::Raster(p) => pix.draw_pixmap(
+            0,
+            0,
+            p.as_ref(),
+            &PixmapPaint {
+                quality: tiny_skia::FilterQuality::Bicubic,
+                ..Default::default()
+            },
+            t,
+            None,
+        ),
+    }
+}
+
+/// A red triangle in the top-right corner: the key has a problem.
+fn draw_error_mark(pix: &mut Pixmap, s: f32) {
+    let mut pb = tiny_skia::PathBuilder::new();
+    pb.move_to(s * 0.62, 0.0);
+    pb.line_to(s, 0.0);
+    pb.line_to(s, s * 0.38);
+    pb.close();
+    if let Some(path) = pb.finish() {
+        let mut paint = tiny_skia::Paint::default();
+        paint.set_color_rgba8(220, 40, 40, 255);
+        pix.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn round_corners(pix: &mut Pixmap, radius: f32) {
+    let s = pix.width() as f32;
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{s}" height="{s}"><rect width="{s}" height="{s}" rx="{radius}"/></svg>"#
+    );
+    let Ok(tree) =
+        usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default())
+    else {
+        return;
+    };
+    let Some(mut shape) = Pixmap::new(pix.width(), pix.height()) else {
+        return;
+    };
+    resvg::render(&tree, Transform::identity(), &mut shape.as_mut());
+    pix.apply_mask(&Mask::from_pixmap(shape.as_ref(), MaskType::Alpha));
+}
+
+/// Scales the supersampled premultiplied pixmap down and returns straight RGBA.
+fn downscale(pix: Pixmap, size: u32) -> RgbaImage {
+    let (w, h) = (pix.width(), pix.height());
+    let big = RgbaImage::from_raw(w, h, pix.take()).expect("pixmap size");
+    let mut img = image::imageops::resize(&big, size, size, image::imageops::FilterType::Lanczos3);
+    for px in img.pixels_mut() {
+        let a = px[3] as u32;
+        if a == 0 {
+            px.0 = [0, 0, 0, 0];
+        } else if a < 255 {
+            for c in &mut px.0[..3] {
+                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    img
+}
+
+fn skia_color(c: Color) -> tiny_skia::Color {
+    tiny_skia::Color::from_rgba8(c.r, c.g, c.b, c.a)
+}
+
+fn hex(c: Color) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn expand_home(p: &str) -> PathBuf {
+    match (p.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => Path::new(&home).join(rest),
+        _ => PathBuf::from(p),
+    }
+}
+
+/// The icon theme of the desktop: KDE's setting, else Breeze.
+fn desktop_icon_theme() -> String {
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".config")));
+    let from_kde = config
+        .and_then(|c| std::fs::read_to_string(c.join("kdeglobals")).ok())
+        .and_then(|text| {
+            let mut in_icons = false;
+            for line in text.lines().map(str::trim) {
+                if line.starts_with('[') {
+                    in_icons = line == "[Icons]";
+                } else if in_icons && let Some(v) = line.strip_prefix("Theme=") {
+                    return Some(v.trim().to_owned());
+                }
+            }
+            None
+        });
+    from_kde.unwrap_or_else(|| "breeze".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn renderer() -> Renderer {
+        Renderer::new(RenderOptions::default())
+    }
+
+    #[test]
+    fn background_and_corners() {
+        let a = Appearance {
+            background: Some(Color::rgb(200, 0, 0)),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert_eq!(r.image.dimensions(), (96, 96));
+        assert!(r.warnings.is_empty());
+        assert_eq!(r.image.get_pixel(48, 48).0, [200, 0, 0, 255]);
+        assert_eq!(r.image.get_pixel(0, 0).0[3], 0, "corner is transparent");
+    }
+
+    #[test]
+    fn svg_icon_from_profile_dir_is_drawn() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("dot.svg"),
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#00ff00"/></svg>"##,
+        )
+        .unwrap();
+        let a = Appearance {
+            icon: Some("dot.svg".into()),
+            icon_scale: Some(0.5),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, tmp.path(), 96);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        assert_eq!(r.image.get_pixel(48, 48).0, [0, 255, 0, 255]);
+        assert_eq!(
+            r.image.get_pixel(15, 48).0,
+            [0, 0, 0, 255],
+            "outside the half-size icon"
+        );
+    }
+
+    /// A script can draw its key: the icon is SVG markup, here filling the key.
+    #[test]
+    fn svg_markup_is_an_icon() {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><rect width="50" height="100" fill="#0000ff"/></svg>"##;
+        let a = Appearance {
+            icon: Some(svg.into()),
+            icon_scale: Some(1.0),
+            ..Default::default()
+        };
+        let mut r = renderer();
+        let out = r.render(&a, Path::new("."), 96);
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        assert_eq!(out.image.get_pixel(10, 48).0, [0, 0, 255, 255]);
+        assert_eq!(out.image.get_pixel(80, 48).0, [0, 0, 0, 255]);
+        // Broken markup is reported like a missing icon.
+        let bad = Appearance {
+            icon: Some("<svg".into()),
+            ..Default::default()
+        };
+        assert!(!r.render(&bad, Path::new("."), 96).warnings.is_empty());
+        // The cache of markup stays bounded.
+        for i in 0..MAX_INLINE_ICONS * 2 {
+            let a = Appearance {
+                icon: Some(svg.replace("50", &i.to_string())),
+                ..Default::default()
+            };
+            r.render(&a, Path::new("."), 8);
+        }
+        assert!(r.inline.len() <= MAX_INLINE_ICONS);
+    }
+
+    /// A downloaded SVG (a site's icon in the cache) or one written by a script
+    /// cannot make the renderer read a local file; an SVG chosen locally can,
+    /// in the profile or in an icon library outside it, and embedded images
+    /// work everywhere.
+    #[test]
+    fn only_downloaded_svgs_lose_local_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        let library = tmp.path().join("bibliotheque");
+        for d in [&profile, &cache, &library] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let red = tmp.path().join("rouge.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .save(&red)
+            .unwrap();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{}"/></svg>"#,
+            red.display()
+        );
+        std::fs::write(profile.join("local.svg"), &svg).unwrap();
+        std::fs::write(library.join("perso.svg"), &svg).unwrap();
+        // A neighbouring image, named relatively, as icon libraries do.
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+            .save(library.join("voisin.png"))
+            .unwrap();
+        std::fs::write(
+            library.join("relatif.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="voisin.png"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(cache.join("site.svg"), &svg).unwrap();
+        let mut embedded = Vec::new();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 0, 255, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut embedded),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let b64 = base64(&embedded);
+        std::fs::write(
+            cache.join("embarque.svg"),
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{b64}"/></svg>"#
+            ),
+        )
+        .unwrap();
+
+        let centre = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            let mut r = renderer();
+            r.set_downloads_dir(Some(cache.clone()));
+            let r = r.render(&a, &profile, 96);
+            r.image.get_pixel(48, 48).0
+        };
+        assert_eq!(centre("local.svg".into()), [255, 0, 0, 255]);
+        let path = |p: PathBuf| p.display().to_string();
+        assert_eq!(centre(path(library.join("perso.svg"))), [255, 0, 0, 255]);
+        assert_eq!(centre(path(library.join("relatif.svg"))), [0, 255, 0, 255]);
+        assert_eq!(
+            centre("../bibliotheque/relatif.svg".into()),
+            [0, 255, 0, 255]
+        );
+        assert_eq!(
+            centre(cache.join("site.svg").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        assert_eq!(centre("../cache/site.svg".into()), [0, 0, 0, 255]);
+        assert_eq!(
+            centre(path(library.join("../cache/./site.svg"))),
+            [0, 0, 0, 255]
+        );
+        // Through a link to the cache too.
+        std::os::unix::fs::symlink(&cache, tmp.path().join("lien")).unwrap();
+        assert_eq!(centre("../lien/site.svg".into()), [0, 0, 0, 255]);
+        assert_eq!(centre(svg.clone()), [0, 0, 0, 255]);
+        assert_eq!(
+            centre(cache.join("embarque.svg").display().to_string()),
+            [0, 0, 255, 255]
+        );
+    }
+
+    /// An image that a local SVG refers to and that cannot be loaded is a
+    /// problem of each key showing the icon; the same reference in a
+    /// downloaded SVG or in markup is refused on purpose, which is none.
+    #[test]
+    fn images_missing_from_a_local_svg_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        std::fs::write(profile.join("trou.svg"), svg("voisin.png")).unwrap();
+        std::fs::write(profile.join("faux.svg"), svg("data:image/bmp;base64,AAAA")).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([0, 255, 0, 255]))
+            .save(profile.join("present.png"))
+            .unwrap();
+        std::fs::write(profile.join("plein.svg"), svg("present.png")).unwrap();
+        std::fs::write(cache.join("site.svg"), svg("voisin.png")).unwrap();
+        std::fs::write(cache.join("ailleurs.svg"), svg("/etc/hostname")).unwrap();
+
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        for _ in 0..2 {
+            // Every key with the icon has the problem, the icon loaded once.
+            let w = draw("trou.svg".into());
+            assert_eq!(w.len(), 1, "{w:?}");
+            assert!(
+                w[0].contains("trou.svg") && w[0].contains("« voisin.png »"),
+                "{w:?}"
+            );
+        }
+        let w = draw("faux.svg".into());
+        assert!(w.len() == 1 && w[0].contains("image/bmp"), "{w:?}");
+        assert_eq!(draw("plein.svg".into()), Vec::<String>::new());
+        let path = |p: PathBuf| p.display().to_string();
+        assert_eq!(draw(path(cache.join("site.svg"))), Vec::<String>::new());
+        assert_eq!(draw(path(cache.join("ailleurs.svg"))), Vec::<String>::new());
+        assert_eq!(draw(svg("voisin.png")), Vec::<String>::new());
+        assert_eq!(r.icons.len(), 5, "each file loaded once");
+    }
+
+    /// An image of a local SVG whose header reads but whose pixels do not
+    /// decode (a truncated file), referenced or embedded, is reported as one
+    /// that is missing: resvg would skip it when drawing.
+    #[test]
+    fn broken_images_of_a_local_svg_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let (w, h) = (16u32, 16u32);
+        let pixels = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x * 16) as u8, (y * 16) as u8, 90, 255])
+        });
+        let encoded = |format: image::ImageFormat| {
+            let mut out = Vec::new();
+            image::DynamicImage::ImageRgba8(pixels.clone())
+                .to_rgb8()
+                .write_to(&mut std::io::Cursor::new(&mut out), format)
+                .unwrap();
+            out
+        };
+        let mut gif_data = Vec::new();
+        {
+            let mut rgba = pixels.clone().into_raw();
+            let frame = gif::Frame::from_rgba(w as u16, h as u16, &mut rgba);
+            let mut e = gif::Encoder::new(&mut gif_data, w as u16, h as u16, &[]).unwrap();
+            e.write_frame(&frame).unwrap();
+        }
+        let mut webp_data = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp_data)
+            .encode(pixels.as_raw(), w, h, image_webp::ColorType::Rgba8)
+            .unwrap();
+        let images = [
+            ("png", encoded(image::ImageFormat::Png)),
+            ("jpg", encoded(image::ImageFormat::Jpeg)),
+            ("gif", gif_data),
+            ("webp", webp_data),
+        ];
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        let mut r = renderer();
+        let mut draw = |name: &str, svg: String| {
+            std::fs::write(dir.join(name), svg).unwrap();
+            let a = Appearance {
+                icon: Some(name.into()),
+                ..Default::default()
+            };
+            r.render(&a, dir, 48).resource_warnings
+        };
+        for (ext, data) in images {
+            let mime = if ext == "jpg" { "jpeg" } else { ext };
+            // Whole, the image is drawn without a word.
+            std::fs::write(dir.join(format!("bon.{ext}")), &data).unwrap();
+            let w = draw(&format!("bon-{ext}.svg"), svg(&format!("bon.{ext}")));
+            assert!(w.is_empty(), "{ext}: {w:?}");
+            let inline = format!("data:image/{mime};base64,{}", base64(&data));
+            let w = draw(&format!("bon-data-{ext}.svg"), svg(&inline));
+            assert!(w.is_empty(), "{ext}: {w:?}");
+            // Cut short: its header still reads.
+            let cut = &data[..data.len() * 2 / 3];
+            std::fs::write(dir.join(format!("coupe.{ext}")), cut).unwrap();
+            let w = draw(&format!("coupe-{ext}.svg"), svg(&format!("coupe.{ext}")));
+            assert!(
+                w.len() == 1 && w[0].contains(&format!("« coupe.{ext} »")),
+                "{ext}: {w:?}"
+            );
+            let inline = format!("data:image/{mime};base64,{}", base64(cut));
+            let w = draw(&format!("coupe-data-{ext}.svg"), svg(&inline));
+            assert!(
+                w.len() == 1 && w[0].contains(&format!("image/{mime}")),
+                "{ext}: {w:?}"
+            );
+        }
+    }
+
+    /// SVG markup (from a script, an appearance) with an embedded image that
+    /// does not decode reports it, logged once however often it is drawn; a
+    /// downloaded SVG with the same image draws without it and without a
+    /// word, as the user cannot fix it. Neither reads local files.
+    #[test]
+    fn broken_images_embedded_in_markup_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let svg = |data: &[u8]| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{}"/></svg>"#,
+                base64(data)
+            )
+        };
+        let (whole, cut) = (svg(&png), svg(&png[..png.len() * 2 / 3]));
+        std::fs::write(cache.join("site.svg"), &cut).unwrap();
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            (out.resource_warnings, out.image.get_pixel(24, 24).0)
+        };
+        assert_eq!(draw(whole.clone()), (Vec::new(), [0, 0, 255, 255]));
+        for _ in 0..2 {
+            let (w, centre) = draw(cut.clone());
+            assert!(w.len() == 1 && w[0].contains("image/png"), "{w:?}");
+            assert_eq!(centre, [0, 0, 0, 255], "drawn without the image");
+        }
+        let (w, centre) = draw(cache.join("site.svg").display().to_string());
+        assert_eq!((w, centre), (Vec::new(), [0, 0, 0, 255]));
+        assert_eq!(r.inline.len(), 2, "each markup loaded once");
+    }
+
+    /// An embedded image whose `data:` text does not decode (Base64 cut
+    /// short, a stray character, no comma) is dropped by usvg before any
+    /// resolver sees it: it is reported all the same, in markup, in a local
+    /// SVG and in an SVG embedded in either, but not in a downloaded SVG.
+    #[test]
+    fn undecodable_data_urls_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, cache) = (tmp.path().join("profil"), tmp.path().join("cache"));
+        for d in [&profile, &cache] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let text = base64(&png);
+        // One character past a whole group: no Base64 decoder accepts it.
+        let cut = &text[..text.len() / 4 * 4 - 3];
+        let svg = |href: &str| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{href}"/></svg>"#
+            )
+        };
+        let broken = [
+            format!("data:image/png;base64,{cut}"),
+            format!("data:image/png;base64,{}!", &text[..8]),
+            "data:image/png;base64".to_string(),
+        ];
+        let nested = format!(
+            "data:image/svg+xml;base64,{}",
+            base64(svg(&broken[0]).as_bytes())
+        );
+        let mut r = renderer();
+        r.set_downloads_dir(Some(cache.clone()));
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, &profile, 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        let whole = format!("data:image/png;base64,{text}");
+        assert_eq!(draw(svg(&whole)), Vec::<String>::new());
+        for (i, href) in broken.iter().chain([&nested]).enumerate() {
+            let w = draw(svg(href));
+            assert!(
+                w.len() == 1 && w[0].contains("image intégrée"),
+                "markup {i}: {w:?}"
+            );
+            let name = format!("icone-{i}.svg");
+            std::fs::write(profile.join(&name), svg(href)).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("image intégrée"),
+                "file {i}: {w:?}"
+            );
+            let site = cache.join(&name);
+            std::fs::write(&site, svg(href)).unwrap();
+            assert_eq!(draw(site.display().to_string()), Vec::<String>::new());
+        }
+        assert!(draw(svg(&broken[0]))[0].contains("image/png"));
+    }
+
+    /// usvg also draws an `<svg>` without the SVG namespace: its embedded
+    /// images whose `data:` text does not decode are reported as well, in an
+    /// `image`, a `feImage` or a nested `svg`, in markup, a local SVG and a
+    /// local SVGZ.
+    #[test]
+    fn undecodable_data_urls_without_a_namespace_are_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 255, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let text = base64(&png);
+        let cut = &text[..text.len() / 4 * 4 - 3];
+        let documents = |href: &str| {
+            [
+                format!(
+                    r#"<svg width="10" height="10"><image width="10" height="10" href="{href}"/></svg>"#
+                ),
+                format!(
+                    r#"<svg width="10" height="10"><filter id="f"><feImage href="{href}"/></filter><rect width="10" height="10" filter="url(#f)"/></svg>"#
+                ),
+                format!(
+                    r#"<svg width="10" height="10"><svg width="10" height="10"><image width="10" height="10" href="{href}"/></svg></svg>"#
+                ),
+            ]
+        };
+        let mut r = renderer();
+        let mut draw = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                ..Default::default()
+            };
+            let out = r.render(&a, tmp.path(), 48);
+            assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+            out.resource_warnings
+        };
+        for svg in documents(&format!("data:image/png;base64,{text}")) {
+            assert_eq!(draw(svg), Vec::<String>::new());
+        }
+        for (i, svg) in documents(&format!("data:image/png;base64,{cut}"))
+            .into_iter()
+            .enumerate()
+        {
+            let w = draw(svg.clone());
+            assert!(w.len() == 1 && w[0].contains("Base64"), "markup {i}: {w:?}");
+            let name = format!("icone-{i}.svg");
+            std::fs::write(tmp.path().join(&name), &svg).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("Base64"),
+                "file {i}: {w:?}"
+            );
+            let name = format!("icone-{i}.svgz");
+            std::fs::write(tmp.path().join(&name), gzip(svg.as_bytes())).unwrap();
+            let w = draw(name.clone());
+            assert!(
+                w.len() == 1 && w[0].contains(&name) && w[0].contains("Base64"),
+                "svgz {i}: {w:?}"
+            );
+        }
+    }
+
+    /// `data` in a gzip stream of stored (uncompressed) deflate blocks.
+    fn gzip(data: &[u8]) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+        let mut blocks = data.chunks(0xffff).peekable();
+        if blocks.peek().is_none() {
+            out.extend([1, 0, 0, 0xff, 0xff]);
+        }
+        while let Some(block) = blocks.next() {
+            let len = block.len() as u16;
+            out.push(u8::from(blocks.peek().is_none()));
+            out.extend(len.to_le_bytes());
+            out.extend((!len).to_le_bytes());
+            out.extend(block);
+        }
+        let mut crc = !0u32;
+        for b in data {
+            crc ^= *b as u32;
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    crc >> 1 ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        out.extend((!crc).to_le_bytes());
+        out.extend((data.len() as u32).to_le_bytes());
+        out
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in data.chunks(3) {
+            let n = chunk
+                .iter()
+                .enumerate()
+                .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+            for i in 0..4 {
+                if i <= chunk.len() {
+                    out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn missing_icon_is_reported_and_marked() {
+        let a = Appearance {
+            icon: Some("nope/missing.svg".into()),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert_eq!(r.warnings.len(), 1);
+        let px = r.image.get_pixel(88, 12).0;
+        assert!(px[0] > 150 && px[1] < 100, "red mark, got {px:?}");
+    }
+
+    #[test]
+    fn text_draws_something_white() {
+        let a = Appearance {
+            text: Some("Hello\nworld".into()),
+            text_position: Some(TextPosition::Center),
+            ..Default::default()
+        };
+        let r = renderer().render(&a, Path::new("."), 96);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+        let bright = r
+            .image
+            .pixels()
+            .filter(|p| p.0[0] > 200 && p.0[3] == 255)
+            .count();
+        assert!(
+            bright > 50,
+            "only {bright} bright pixels: are system fonts available?"
+        );
+    }
+}

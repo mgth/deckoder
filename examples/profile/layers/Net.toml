@@ -1,0 +1,20 @@
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+icon = "org.mozilla.Thunderbird"
+action = { type = "launch", program = "thunderbird", mode = "single" }
+
+[buttons."2,5"]
+icon = "firefox"
+text = "Perso"
+action = { type = "launch", program = "firefox", args = ["-P", "perso"] }
+
+[buttons."2,6"]
+icon = "internet-web-browser"
+text = "YouTube"
+action = { type = "open", target = "https://www.youtube.com/feed/subscriptions" }
+
+# Bouton d'un type défini en script (scripts/site.luau).
+[buttons."2,7"]
+script = "site"
+params = { url = "https://kde.org" }
