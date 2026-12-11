@@ -767,6 +767,16 @@ impl EditorApp {
         self.known.learn(&self.dir, &resolved);
         self.kept_mine.extend(by_save.iter().cloned());
         self.doc.force(layers, settings);
+        // What the save has to write, to name it if it fails.
+        let mut pending: Vec<PathBuf> = self
+            .doc
+            .pending_layers()
+            .iter()
+            .map(|n| Path::new(deckoder_model::LAYERS_DIR).join(format!("{n}.toml")))
+            .collect();
+        if self.doc.settings_pending() {
+            pending.push(PathBuf::from(deckoder_model::DECK_FILE));
+        }
         let saved = self.doc.save(&HashMap::new());
         self.after_write();
         match saved {
@@ -778,11 +788,14 @@ impl EditorApp {
             Err(e) => {
                 let why = e.to_string();
                 self.save_failed(e);
-                if by_save.is_empty() {
-                    failed.push((PathBuf::from(deckoder_model::LAYERS_DIR), why));
+                // The files the save had to write: those kept here, else
+                // the other pending ones (deck.toml…).
+                let named = if by_save.is_empty() {
+                    &pending
                 } else {
-                    failed.extend(by_save.iter().map(|p| (p.clone(), why.clone())));
-                }
+                    &by_save
+                };
+                failed.extend(named.iter().map(|p| (p.clone(), why.clone())));
             }
         }
         // Whatever else changed on disk, as usual; open scripts and the
@@ -849,6 +862,11 @@ impl EditorApp {
     }
 
     fn after_reload(&mut self) {
+        // Watched afresh: the directory may have been moved away and back,
+        // or replaced, since the watch was set.
+        let (tx, rx) = channel();
+        self._watcher = watch(&self.dir, tx);
+        self.fs_rx = rx;
         self.blocked = None;
         self.clear_conflicts();
         self.kept_mine.clear();
