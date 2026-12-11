@@ -131,6 +131,9 @@ fn choose(choice: Option<Language>) {
 mod tests {
     use super::*;
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// Clicking an entry reports it even when it is already selected, so
     /// that it is saved again over what another editor may have written.
     #[test]
