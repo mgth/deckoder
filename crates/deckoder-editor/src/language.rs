@@ -6,17 +6,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use deckoder_i18n::{LANGUAGES, Language, by_tag, set_language, system_language, tr};
+use deckoder_i18n::{LANGUAGES, Language, by_tag, config_home, set_language, system_language, tr};
 use egui::{ComboBox, Ui};
 
 /// Language imposed by the user (`None`: the system's).
 static CHOICE: Mutex<Option<Language>> = Mutex::new(None);
 
+/// Under an absolute configuration folder only: an empty or relative
+/// `XDG_CONFIG_HOME` would move the choice with the working directory.
 fn pref_file() -> Option<PathBuf> {
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(config.join("deckoder-editor").join("language"))
+    Some(config_home()?.join("deckoder-editor").join("language"))
 }
 
 fn apply(choice: Option<Language>) {

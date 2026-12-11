@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use deckoder_engine::{Engine, Grid, Network, favicon};
-use deckoder_i18n::tr;
+use deckoder_i18n::{Message, msg, tr};
 use deckoder_ipc::Request;
 use deckoder_model::{Button, Color, LayerOp, Pos, Profile};
 use deckoder_platform::RecordingPlatform;
@@ -86,7 +86,8 @@ enum CellAction {
 }
 
 struct Status {
-    text: String,
+    /// Kept untranslated: drawn in the language of the moment.
+    message: Message,
     error: bool,
 }
 
@@ -162,7 +163,7 @@ impl EditorApp {
             clipboard: None,
             dialog: None,
             status: Status {
-                text: String::new(),
+                message: Message::Text(String::new()),
                 error: false,
             },
             live,
@@ -178,21 +179,21 @@ impl EditorApp {
         };
         app.pick_edit_layer();
         if !app.dir.exists() {
-            app.info(tr!("status.new_profile", dir = app.dir.display()));
+            app.info(msg!("status.new_profile", dir = app.dir.display()));
         }
         app
     }
 
-    fn info(&mut self, text: impl Into<String>) {
+    fn info(&mut self, message: impl Into<Message>) {
         self.status = Status {
-            text: text.into(),
+            message: message.into(),
             error: false,
         };
     }
 
-    fn error(&mut self, text: impl Into<String>) {
+    fn error(&mut self, message: impl Into<Message>) {
         self.status = Status {
-            text: text.into(),
+            message: message.into(),
             error: true,
         };
     }
@@ -266,7 +267,7 @@ impl EditorApp {
         self.edit(&format!("convert {name}"), |p| {
             p.layers.insert(n, layer);
         });
-        self.info(tr!("status.layer_converted", name = name));
+        self.info(msg!("status.layer_converted", name = name));
     }
 
     fn edit(&mut self, key: &str, f: impl FnOnce(&mut Profile)) {
@@ -281,7 +282,7 @@ impl EditorApp {
             return;
         };
         if self.is_generated(&name) {
-            self.info(tr!("status.layer_generated", name = name));
+            self.info(msg!("status.layer_generated", name = name));
             return;
         }
         self.edit(key, |p| {
@@ -372,32 +373,33 @@ impl EditorApp {
         self.edit_layer = Some(new.to_owned());
         self.show_edit_layer();
         let list = |names: Vec<&String>| {
-            names
+            let quoted = names
                 .iter()
-                .map(|n| tr!("common.quoted", name = n))
-                .collect::<Vec<_>>()
-                .join(", ")
+                .map(|n| msg!("common.quoted", name = n))
+                .collect();
+            Message::join(quoted, ", ".into())
         };
         let mut notes = Vec::new();
         if !generated.is_empty() {
-            notes.push(tr!(
+            notes.push(msg!(
                 "status.rename_generated_refs",
                 layers = list(generated.iter().collect()),
                 old = old
             ));
         }
         if !defaults.is_empty() {
-            notes.push(tr!(
+            notes.push(msg!(
                 "status.rename_script_defaults",
                 scripts = list(defaults.into_iter().collect()),
                 old = old,
                 new = new
             ));
         }
+        let note = |notes| Message::join(notes, msg!("common.note_separator"));
         if !generated.is_empty() {
-            self.error(notes.join(tr!("common.note_separator")));
+            self.error(note(notes));
         } else if !notes.is_empty() {
-            self.info(notes.join(tr!("common.note_separator")));
+            self.info(note(notes));
         }
         Ok(())
     }
@@ -423,7 +425,7 @@ impl EditorApp {
                 }
                 self.info(msg);
             }
-            Err(e) => self.error(tr!("status.save_failed", error = e)),
+            Err(e) => self.error(msg!("status.save_failed", error = e)),
         }
     }
 
@@ -435,7 +437,7 @@ impl EditorApp {
                 self.blocked = None;
                 self.disk_changed = false;
                 self.pick_edit_layer();
-                self.info(tr!("status.reloaded"));
+                self.info(msg!("status.reloaded"));
             }
             Err(e) => self.error(e),
         }
@@ -483,7 +485,7 @@ impl EditorApp {
                 self.drag_from = None;
                 self.disk_changed = false;
                 self.pick_edit_layer();
-                self.info(tr!("status.profile_opened", dir = self.dir.display()));
+                self.info(msg!("status.profile_opened", dir = self.dir.display()));
             }
             Err(e) => self.error(e),
         }
@@ -511,7 +513,7 @@ impl EditorApp {
             self.engine.reload(p);
             self.blocked = None;
             self.pick_edit_layer();
-            self.info(tr!("status.reloaded_changed"));
+            self.info(msg!("status.reloaded_changed"));
         }
     }
 
@@ -603,18 +605,18 @@ impl EditorApp {
     /// the next free keys of the row, and those left without one are refused.
     fn drop_files(&mut self, files: Vec<PathBuf>, target: Option<Pos>) {
         let Some(mut pos) = target else {
-            self.error(tr!("status.drop_on_key"));
+            self.error(msg!("status.drop_on_key"));
             return;
         };
         let Some(layer) = self.edit_layer.clone() else {
-            self.error(tr!("status.no_layer"));
+            self.error(msg!("status.no_layer"));
             return;
         };
         if self.blocked.is_some() {
             return;
         }
         if self.is_generated(&layer) {
-            self.error(tr!("status.layer_generated", name = layer));
+            self.error(msg!("status.layer_generated", name = layer));
             return;
         }
         let mut placed = 0;
@@ -636,13 +638,17 @@ impl EditorApp {
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().appearance.icon = Some(icon);
                     });
-                    self.info(tr!("status.dropped_icon", pos = pos, file = file.display()));
+                    self.info(msg!(
+                        "status.dropped_icon",
+                        pos = pos,
+                        file = file.display()
+                    ));
                 }
                 Ok(Dropped::Script(name)) => {
                     self.edit_layer_mut("", |l| {
                         l.buttons.entry(pos).or_default().script = Some(name.clone());
                     });
-                    self.info(tr!("status.dropped_script", pos = pos, name = name));
+                    self.info(msg!("status.dropped_script", pos = pos, name = name));
                 }
                 Ok(Dropped::Button(b)) => {
                     let Some(p) = button_pos else {
@@ -654,7 +660,7 @@ impl EditorApp {
                     self.edit_layer_mut("", |l| {
                         l.buttons.insert(pos, *b);
                     });
-                    self.info(tr!(
+                    self.info(msg!(
                         "status.dropped_button",
                         pos = pos,
                         file = file.display()
@@ -664,7 +670,7 @@ impl EditorApp {
             }
         }
         if !refused.is_empty() {
-            self.error(tr!(
+            self.error(msg!(
                 "status.row_full",
                 row = pos.row + 1,
                 files = refused.join(", ")
@@ -688,7 +694,7 @@ impl EditorApp {
             CellAction::Copy(p) => {
                 self.clipboard = self.edited_button(p).cloned();
                 if self.clipboard.is_some() {
-                    self.info(tr!("status.key_copied", pos = p));
+                    self.info(msg!("status.key_copied", pos = p));
                 }
             }
             CellAction::Cut(p) => {
@@ -743,7 +749,7 @@ impl EditorApp {
             self.recorder.launched.lock().unwrap().clear();
             self.recorder.opened.lock().unwrap().clear();
             if self.live.send(&Request::Press { pos }) {
-                self.info(tr!("status.key_pressed_on_deck", pos = pos));
+                self.info(msg!("status.key_pressed_on_deck", pos = pos));
             }
             return;
         }
@@ -757,9 +763,9 @@ impl EditorApp {
             .collect();
         let opened: Vec<String> = self.recorder.opened.lock().unwrap().drain(..).collect();
         if let Some(p) = launched.first() {
-            self.info(tr!("status.would_launch", program = p));
+            self.info(msg!("status.would_launch", program = p));
         } else if let Some(t) = opened.first() {
-            self.info(tr!("status.would_open", target = t));
+            self.info(msg!("status.would_open", target = t));
         }
     }
 
@@ -781,7 +787,7 @@ impl EditorApp {
     /// uses the network.
     fn sync_network(&mut self) {
         self.engine.set_network(if self.live.is_connected() {
-            Network::ReadOnly(preview_offline().into())
+            Network::ReadOnly(PREVIEW_OFFLINE.into())
         } else {
             Network::Online
         });
@@ -908,7 +914,7 @@ impl EditorApp {
             } else {
                 ui.visuals().text_color()
             };
-            ui.label(RichText::new(&self.status.text).color(color));
+            ui.label(RichText::new(self.status.message.text()).color(color));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let live = self.live.state();
                 let text = match (live.connected, &live.device) {
@@ -1814,6 +1820,10 @@ impl EditorApp {
 
     fn blocked_ui(&mut self, ui: &mut Ui, message: String) {
         egui::CentralPanel::default_margins().show(ui, |ui| {
+            // The menu bar, with the language, is not drawn on this screen.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                language::selector(ui);
+            });
             ui.heading(tr!("blocked.title"));
             ui.label(tr!("blocked.dir", dir = self.dir.display()));
             ui.add_space(8.0);
@@ -1946,9 +1956,10 @@ impl EditorApp {
 }
 
 /// Why the preview's scripts get no answer while deckoderd is connected.
-fn preview_offline() -> &'static str {
-    tr!("status.preview_offline")
-}
+///
+/// Not translated: scripts read it in `r.error`, and the README documents it;
+/// the same profile must see the same value whatever the editor's language.
+const PREVIEW_OFFLINE: &str = "aperçu : seul le deck envoie cette requête";
 
 /// The engine of the preview, whose launches are only recorded. It starts
 /// offline: whether deckoderd runs the same keys is not known yet, and the
@@ -1963,7 +1974,7 @@ fn preview_engine(
         profile.clone(),
         grid,
         Box::new(recorder.clone()),
-        Network::ReadOnly(preview_offline().into()),
+        Network::ReadOnly(PREVIEW_OFFLINE.into()),
     );
     if let Some(dir) = favicon_dir {
         engine.enable_favicons(dir);
@@ -2129,7 +2140,7 @@ mod tests {
         let mut app = editor(profile.path(), &sockets);
         app.edit_layer = Some("Gen".into());
         app.drop_files(vec![image, script], Some(Pos::new(0, 0)));
-        assert!(app.status.error, "{}", app.status.text);
+        assert!(app.status.error, "{}", app.status.message.text());
         assert!(!profile.path().join("icons").exists());
         assert!(!profile.path().join("scripts/autre.luau").exists());
         assert!(!app.doc.is_dirty());
@@ -2168,11 +2179,15 @@ mod tests {
         app.rename_layer("Dev", "Outils").unwrap();
         let b = &app.doc.profile.layers["Main"].buttons[&Pos::new(0, 0)];
         assert_eq!(b.params["calque"].as_str(), Some("Outils"));
-        assert!(app.status.error, "{}", app.status.text);
+        assert!(app.status.error, "{}", app.status.message.text());
         // In the language of the tests, whichever it is.
         for name in ["Gen", "pve"] {
             let quoted = tr!("common.quoted", name = name);
-            assert!(app.status.text.contains(&quoted), "{}", app.status.text);
+            assert!(
+                app.status.message.text().contains(&quoted),
+                "{}",
+                app.status.message.text()
+            );
         }
         assert_eq!(app.edit_layer.as_deref(), Some("Outils"));
     }
@@ -2205,7 +2220,7 @@ mod tests {
         assert_eq!(program(5), "app1");
         assert_eq!(buttons[&Pos::new(0, 6)], Button::default());
         assert_eq!(program(7), "app2");
-        assert!(app.status.error && app.status.text.contains("app3"));
+        assert!(app.status.error && app.status.message.text().contains("app3"));
     }
 
     /// While deckoderd is connected, it alone sends the scripts' requests: the
@@ -2268,7 +2283,7 @@ mod tests {
         }
         assert_eq!(
             app.engine.appearance(pos).and_then(|a| a.text).as_deref(),
-            Some(format!("2 {}", preview_offline()).as_str())
+            Some(format!("2 {PREVIEW_OFFLINE}").as_str())
         );
         assert!(server.accept().is_err(), "nothing reached the server");
     }

@@ -8,3 +8,6 @@ license.workspace = true
 [dependencies]
 serde_json.workspace = true
 sys-locale.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

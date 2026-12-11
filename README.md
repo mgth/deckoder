@@ -86,15 +86,17 @@ accessible au seul utilisateur).
 
 ### Langue
 
-L'éditeur suit la langue du système (`LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
-`LANG`, puis les préférences du bureau), en anglais si aucune n'est traduite. La
-liste en haut à droite en impose une autre ; le choix est gardé dans
-`~/.config/deckoder-editor/language`, hors du dossier de profil. Les textes
-viennent de `crates/deckoder-i18n/locales/<langue>.json` (anglais et français
-pour l'instant) ; ajouter une langue, c'est un fichier de plus avec toutes les
-clés de `en.json`, et une ligne dans `LANGUAGES`. Les tests vérifient que chaque
-catalogue a les clés et les `{paramètres}` de l'anglais, et que toute clé citée
-par `tr!` existe.
+L'éditeur suit la langue du système : `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
+`LANG`, puis la langue choisie dans les réglages de KDE (`plasma-localerc`), puis
+les préférences du système ; en anglais si aucune n'est traduite. La liste en
+haut à droite (aussi sur l'écran d'erreur du profil) en impose une autre ; le
+choix est gardé dans `~/.config/deckoder-editor/language`, hors du dossier de
+profil. Les textes viennent de `crates/deckoder-i18n/locales/<langue>.json`
+(anglais et français pour l'instant). Ajouter une langue : un fichier avec toutes
+les clés de `en.json`, une entrée dans `LANGUAGES` et, au même rang, son
+`include_str!` dans `SOURCES`. Les tests vérifient que chaque catalogue a les clés
+et les `{paramètres}` de l'anglais, et que les clés citées par `tr!` et `msg!`
+sont exactement celles de `en.json`.
 
 ## Scripts
 

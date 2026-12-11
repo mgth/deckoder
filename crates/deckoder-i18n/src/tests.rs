@@ -50,7 +50,165 @@ fn catalogs_hold_only_strings() {
     }
 }
 
-/// Keys cited by `tr!("…")` in the workspace's code, comments left out.
+/// A token of Rust source, as far as finding macro calls needs.
+#[derive(Debug, PartialEq)]
+enum Tok {
+    Ident(String),
+    Punct(char),
+    Str(String),
+}
+
+/// Splits Rust source into tokens, comments (nested ones too) left out and
+/// literals kept whole: a `tr!("…")` inside a comment or a string is not a call.
+fn tokens(src: &str) -> Vec<Tok> {
+    let c: Vec<char> = src.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    // A string body from `i` (just after its opening quote) to the quote
+    // followed by `hashes` hash signs; escapes only in a non-raw string.
+    let string = |i: &mut usize, hashes: usize, raw: bool| {
+        let start = *i;
+        while *i < c.len() {
+            if !raw && c[*i] == '\\' {
+                *i += 2;
+                continue;
+            }
+            if c[*i] == '"' && (1..=hashes).all(|h| c.get(*i + h) == Some(&'#')) {
+                let body: String = c[start..*i].iter().collect();
+                *i += 1 + hashes;
+                return body;
+            }
+            *i += 1;
+        }
+        c[start..].iter().collect()
+    };
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if ch.is_whitespace() {
+            i += 1;
+        } else if ch == '/' && next == Some('/') {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+        } else if ch == '/' && next == Some('*') {
+            let mut depth = 0;
+            while i < c.len() {
+                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        } else if ch == '"' {
+            i += 1;
+            out.push(Tok::Str(string(&mut i, 0, false)));
+        } else if ch == '\'' {
+            // A character literal ('a', '\n', '"'), else a lifetime ('a).
+            if next == Some('\\') {
+                i += 2;
+                while i < c.len() && c[i] != '\'' {
+                    i += 1;
+                }
+                i += 1;
+            } else if c.get(i + 2) == Some(&'\'') {
+                i += 3;
+            } else {
+                out.push(Tok::Punct('\''));
+                i += 1;
+            }
+        } else if ch.is_alphanumeric() || ch == '_' {
+            let start = i;
+            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
+                i += 1;
+            }
+            let word: String = c[start..i].iter().collect();
+            let after = c.get(i).copied();
+            match (word.as_str(), after) {
+                ("r" | "br" | "cr", Some('"' | '#')) => {
+                    let mut hashes = 0;
+                    while c.get(i) == Some(&'#') {
+                        hashes += 1;
+                        i += 1;
+                    }
+                    if c.get(i) == Some(&'"') {
+                        i += 1;
+                        out.push(Tok::Str(string(&mut i, hashes, true)));
+                    } else {
+                        // `r#ident`: a raw identifier.
+                        out.push(Tok::Ident(word));
+                    }
+                }
+                ("b" | "c", Some('"')) => {
+                    i += 1;
+                    out.push(Tok::Str(string(&mut i, 0, false)));
+                }
+                ("b", Some('\'')) => {
+                    i += 1;
+                    while i < c.len() && c[i] != '\'' {
+                        i += if c[i] == '\\' { 2 } else { 1 };
+                    }
+                    i += 1;
+                }
+                _ => out.push(Tok::Ident(word)),
+            }
+        } else {
+            out.push(Tok::Punct(ch));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Keys of the `tr!` and `msg!` calls of `src`, whatever their delimiters.
+fn keys_in(src: &str) -> Vec<String> {
+    let t = tokens(src);
+    t.windows(4)
+        .filter_map(|w| match w {
+            [
+                Tok::Ident(name),
+                Tok::Punct('!'),
+                Tok::Punct('(' | '[' | '{'),
+                Tok::Str(key),
+            ] if name == "tr" || name == "msg" => Some(key.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn keys_are_found_in_calls_only() {
+    let src = r##"
+        use deckoder_i18n::{msg, tr};
+        // tr!("line.comment")
+        /* tr!("block.comment") /* nested */ tr!("still.comment") */
+        let s = "tr!(\"in.string\")";
+        let r = r#"tr!("in.raw")"#;
+        let q = '"'; let e = '\''; fn f<'a>(x: &'a str) {}
+        include_str!("not.a.key");
+        tr!("paren");
+        tr! { "brace" };
+        tr!["bracket"];
+        msg!(
+            "message",
+            n = 1
+        );
+        deckoder_i18n::tr!("path");
+    "##;
+    assert_eq!(
+        keys_in(src),
+        ["paren", "brace", "bracket", "message", "path"]
+    );
+}
+
+/// Keys cited by `tr!` and `msg!` in the workspace's code.
 fn used_keys() -> BTreeSet<String> {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut keys = BTreeSet::new();
@@ -65,23 +223,7 @@ fn used_keys() -> BTreeSet<String> {
             } else if p.extension().is_some_and(|e| e == "rs")
                 && !p.starts_with(crates.join("deckoder-i18n"))
             {
-                let text: String = std::fs::read_to_string(&p)
-                    .unwrap()
-                    .lines()
-                    .filter(|l| !l.trim_start().starts_with("//"))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                // rustfmt may put the key on the line after `tr!(`. Not the
-                // end of another macro's name (`include_str!(`).
-                for (i, _) in text.match_indices("tr!(") {
-                    let before = text[..i].chars().next_back();
-                    if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                        continue;
-                    }
-                    if let Some(rest) = text[i + 4..].trim_start().strip_prefix('"') {
-                        keys.insert(rest[..rest.find('"').unwrap()].to_owned());
-                    }
-                }
+                keys.extend(keys_in(&std::fs::read_to_string(&p).unwrap()));
             }
         }
     }
@@ -142,4 +284,77 @@ fn missing_key_reads_as_itself() {
 fn fill_named_parameters() {
     assert_eq!(fill("{a} × {b} px", &[("a", &3), ("b", &"4")]), "3 × 4 px");
     assert_eq!(fill("{a} {a}", &[("a", &1)]), "1 1");
+}
+
+#[test]
+fn fill_copies_values_as_they_are() {
+    let name: &dyn std::fmt::Display = &"Touches {count}";
+    assert_eq!(
+        fill(
+            "layers/{name}.luau: {count}",
+            &[("name", name), ("count", &3)]
+        ),
+        "layers/Touches {count}.luau: 3"
+    );
+    assert_eq!(fill("{unknown} { lone", &[]), "{unknown} { lone");
+}
+
+fn index(tag: &str) -> usize {
+    LANGUAGES.iter().position(|l| l.tag == tag).unwrap()
+}
+
+#[test]
+fn message_is_translated_when_shown() {
+    let m = msg!("status.key_copied", pos = "1,1");
+    assert_eq!(m.text_at(index("en")), "Key 1,1 copied");
+    assert_eq!(m.text_at(index("fr")), "Touche 1,1 copiée");
+    // Arguments that are messages follow the language too.
+    let names = Message::join(vec![msg!("common.quoted", name = "Gen")], ", ".into());
+    let m = msg!("status.rename_generated_refs", layers = names, old = "Dev");
+    assert_eq!(
+        m.text_at(index("en")),
+        "generated layers “Gen” still name “Dev”: edit their script"
+    );
+    assert_eq!(
+        m.text_at(index("fr")),
+        "les calques générés « Gen » désignent encore « Dev » : modifiez leur script"
+    );
+    let notes = Message::join(vec![m.clone(), m], msg!("common.note_separator"));
+    assert!(notes.text_at(index("fr")).contains("script ; les"));
+    // A value is not read again for parameters.
+    let m = msg!("layers.generated_tip", name = "Touches {name}");
+    assert_eq!(
+        m.text_at(index("en")),
+        "Keys produced by layers/Touches {name}.luau"
+    );
+    assert_eq!(Message::from("as is").text_at(index("fr")), "as is");
+}
+
+#[test]
+fn desktop_language_from_plasma_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(desktop_languages(dir.path()).is_empty());
+    std::fs::write(
+        dir.path().join("plasma-localerc"),
+        "[Formats]\nLANG=en_US.UTF-8\n\n[Translations]\nLANGUAGE=fr:en_US\n",
+    )
+    .unwrap();
+    assert_eq!(desktop_languages(dir.path()), ["fr", "en_US"]);
+    // LANG=C.UTF-8 and nothing else in the environment: KDE's choice wins.
+    let candidates = ["C.UTF-8".to_owned()]
+        .into_iter()
+        .chain(desktop_languages(dir.path()));
+    assert_eq!(first_supported(candidates).tag, "fr");
+}
+
+#[test]
+fn config_home_must_be_absolute() {
+    let os = |s: &str| Some(std::ffi::OsString::from(s));
+    let home = |s: &str| Some(std::path::PathBuf::from(s));
+    assert_eq!(config_home_from(os("/x"), os("/h")), home("/x"));
+    assert_eq!(config_home_from(os(""), os("/h")), home("/h/.config"));
+    assert_eq!(config_home_from(os("rel"), os("/h")), home("/h/.config"));
+    assert_eq!(config_home_from(None, os("/h")), home("/h/.config"));
+    assert_eq!(config_home_from(None, os("rel")), None);
+    assert_eq!(config_home_from(None, None), None);
 }

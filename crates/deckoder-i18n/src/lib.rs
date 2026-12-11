@@ -3,19 +3,26 @@
 //! build time, English as the fallback for a missing entry.
 //!
 //! ```ignore
-//! ui.button(tr!("menu.save"));
-//! self.info(tr!("status.key_copied", pos = p));   // "Key {pos} copied"
+//! ui.button(tr!("menu.save"));                     // text of this frame
+//! self.info(msg!("status.key_copied", pos = p));   // kept, shown later
 //! ```
+//!
+//! `tr!` translates now; `msg!` keeps the key and its arguments in a
+//! [`Message`], translated each time it is shown, for a text that outlives the
+//! frame (the status bar) and must follow a change of language.
 //!
 //! The language is process-wide (one interface per process) and changes on the
 //! fly: egui redraws every frame. Tests check that every catalogue has the
 //! keys and `{placeholders}` of English, so the fallback never hides a gap.
 //!
-//! Adding a language: `locales/<tag>.json` with every key of `en.json`, and
-//! one entry in [`LANGUAGES`] and `SOURCES`.
+//! Adding a language: `locales/<tag>.json` with every key of `en.json`, one
+//! entry in [`LANGUAGES`] and, at the same index, its `include_str!` in
+//! `SOURCES`.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fmt::Display;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -94,22 +101,65 @@ pub fn by_tag(tag: &str) -> Option<Language> {
 /// The environment's language, mapped onto a catalogue; English if none fits.
 ///
 /// The POSIX variables come first, so a shell can still force a language:
-/// `LANGUAGE` (GNU's list of preferences, `fr:en`, which KDE sets), then
-/// `LC_ALL`, `LC_MESSAGES` and `LANG`. The system's preferred languages follow,
-/// for a desktop that sets none of them.
+/// `LANGUAGE` (GNU's list of preferences, `fr:en`), then `LC_ALL`,
+/// `LC_MESSAGES` and `LANG`. Then the desktop's choice, which a session may
+/// not export: KDE's `plasma-localerc`. The system's preferred languages last.
 pub fn system_language() -> Language {
     let env = |key| std::env::var(key).ok();
     let preferences = env("LANGUAGE")
         .into_iter()
-        .flat_map(|list| list.split(':').map(str::to_owned).collect::<Vec<_>>());
+        .flat_map(|list| split_list(&list));
     let variables = ["LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
         .filter_map(env);
+    let desktop = config_home()
+        .map(|dir| desktop_languages(&dir))
+        .unwrap_or_default();
     first_supported(
         preferences
             .chain(variables)
+            .chain(desktop)
             .chain(sys_locale::get_locales()),
     )
+}
+
+/// `$XDG_CONFIG_HOME`, else `$HOME/.config`. A relative or empty value is
+/// ignored: it would name a different folder for each working directory.
+pub fn config_home() -> Option<PathBuf> {
+    config_home_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+fn config_home_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    let absolute = |v: OsString| Some(PathBuf::from(v)).filter(|p| p.is_absolute());
+    xdg.and_then(absolute)
+        .or_else(|| home.and_then(absolute).map(|h| h.join(".config")))
+}
+
+fn split_list(list: &str) -> Vec<String> {
+    list.split(':').map(str::to_owned).collect()
+}
+
+/// The languages KDE's settings choose (`[Translations] LANGUAGE=fr:en_US` in
+/// `plasma-localerc`), in order of preference; none if the file is absent.
+fn desktop_languages(config_home: &Path) -> Vec<String> {
+    let Ok(text) = std::fs::read_to_string(config_home.join("plasma-localerc")) else {
+        return Vec::new();
+    };
+    let mut section = "";
+    for line in text.lines().map(str::trim) {
+        if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = name;
+        } else if section == "Translations"
+            && let Some((key, value)) = line.split_once('=')
+            && key.trim() == "LANGUAGE"
+        {
+            return split_list(value.trim());
+        }
+    }
+    Vec::new()
 }
 
 /// The first of `candidates` that [`resolve`]s, else English. Apart from the
@@ -139,8 +189,13 @@ pub fn resolve(tag: &str) -> Option<Language> {
 
 /// Text of `key` in the current language, else in English, else the key.
 pub fn tr(key: &'static str) -> &'static str {
+    tr_at(CURRENT.load(Ordering::Relaxed), key)
+}
+
+/// [`tr`] in the language of index `lang` in [`LANGUAGES`].
+fn tr_at(lang: usize, key: &'static str) -> &'static str {
     let cats = catalogs();
-    cats[CURRENT.load(Ordering::Relaxed)]
+    cats[lang]
         .get(key)
         .or_else(|| cats[0].get(key))
         .copied()
@@ -149,11 +204,118 @@ pub fn tr(key: &'static str) -> &'static str {
 
 /// Replaces the named parameters `{name}` of `template`.
 pub fn fill(template: &str, args: &[(&str, &dyn Display)]) -> String {
-    let mut out = template.to_owned();
-    for (name, value) in args {
-        out = out.replace(&format!("{{{name}}}"), &value.to_string());
+    fill_with(template, |name| {
+        args.iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, v)| v.to_string())
+    })
+}
+
+/// One pass over `template`: an inserted value is copied as it is, never read
+/// again for parameters (a layer named `Keys {count}` stays so). A `{name}`
+/// without a value, or a lone brace, is kept.
+fn fill_with(template: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find('{') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        match after.find(['{', '}']) {
+            Some(end) if after.as_bytes()[end] == b'}' => {
+                match value(&after[..end]) {
+                    Some(v) => out.push_str(&v),
+                    None => out.push_str(&rest[start..start + end + 2]),
+                }
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push('{');
+                rest = after;
+            }
+        }
     }
+    out.push_str(rest);
     out
+}
+
+/// A text kept as a catalogue key and its arguments, translated each time it
+/// is shown: a status message follows a change of language. Built by
+/// [`msg!`], or from a plain string for a text that comes from elsewhere (an
+/// error of the system or of the profile), shown as it is.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Message {
+    Text(String),
+    Key {
+        key: &'static str,
+        args: Vec<(&'static str, Message)>,
+    },
+    /// `items`, separated by `separator`.
+    Join {
+        items: Vec<Message>,
+        separator: Box<Message>,
+    },
+}
+
+impl Message {
+    /// `items` separated by `separator`, both translated when shown.
+    pub fn join(items: Vec<Message>, separator: Message) -> Self {
+        Self::Join {
+            items,
+            separator: Box::new(separator),
+        }
+    }
+
+    /// The text in the current language.
+    pub fn text(&self) -> String {
+        self.text_at(CURRENT.load(Ordering::Relaxed))
+    }
+
+    /// The text in the language of index `lang` in [`LANGUAGES`].
+    fn text_at(&self, lang: usize) -> String {
+        match self {
+            Self::Text(t) => t.clone(),
+            Self::Key { key, args } => fill_with(tr_at(lang, key), |name| {
+                args.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, m)| m.text_at(lang))
+            }),
+            Self::Join { items, separator } => items
+                .iter()
+                .map(|m| m.text_at(lang))
+                .collect::<Vec<_>>()
+                .join(&separator.text_at(lang)),
+        }
+    }
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<&str> for Message {
+    fn from(text: &str) -> Self {
+        Self::Text(text.to_owned())
+    }
+}
+
+/// An argument of [`msg!`]: a [`Message`], translated with the text around
+/// it, or anything displayable, kept as it reads.
+pub trait ToArg {
+    fn to_arg(&self) -> Message;
+}
+
+impl ToArg for Message {
+    fn to_arg(&self) -> Message {
+        self.clone()
+    }
+}
+
+impl<T: Display + ?Sized> ToArg for T {
+    fn to_arg(&self) -> Message {
+        Message::Text(self.to_string())
+    }
 }
 
 /// `tr!("key")` → `&'static str`; `tr!("key", n = 3, name = x)` → `String`.
@@ -171,6 +333,23 @@ macro_rules! tr {
             &[$((stringify!($name), &$value as &dyn ::std::fmt::Display)),+],
         )
     };
+}
+
+/// `msg!("key", n = 3)`: like [`tr!`], but a [`Message`] translated when
+/// shown rather than now. An argument may itself be a `Message`.
+#[macro_export]
+macro_rules! msg {
+    ($key:literal) => {
+        $crate::Message::Key { key: $key, args: ::std::vec::Vec::new() }
+    };
+    ($key:literal, $($name:ident = $value:expr),+ $(,)?) => {{
+        #[allow(unused_imports)]
+        use $crate::ToArg as _;
+        $crate::Message::Key {
+            key: $key,
+            args: ::std::vec![$((stringify!($name), (&$value).to_arg())),+],
+        }
+    }};
 }
 
 #[cfg(test)]
