@@ -1473,6 +1473,9 @@ mod tests {
         }
     }
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// Runs one frame of `f` with `events`.
     fn frame(ctx: &egui::Context, events: Vec<egui::Event>, f: &mut dyn FnMut(&mut Ui)) {
         let input = egui::RawInput {
@@ -1487,6 +1490,9 @@ mod tests {
         out.textures_delta.clear();
     }
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// Clicks the centre of the first widget of the last frame that `pick`
     /// accepts, if any.
     fn click(
@@ -1513,6 +1519,9 @@ mod tests {
         true
     }
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// An optional layer can be unset from its list, an optional number
     /// without default from its button.
     #[test]
@@ -1547,6 +1556,9 @@ mod tests {
         assert_eq!(params["cible"].as_str(), Some("Main"));
     }
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// A boolean or a number set over its declared default can be reset to it.
     #[test]
     fn overridden_defaults_can_be_reset() {

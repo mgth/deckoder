@@ -928,6 +928,9 @@ pub fn settings_editor(ui: &mut Ui, s: &mut DeckSettings) {
 mod tests {
     use super::*;
 
+    // egui records widget labels, which these tests click by, only with
+    // debug assertions (`Style::debug` does not exist without them).
+    #[cfg(debug_assertions)]
     /// A right click on a field opens the menu, and Coller asks the platform to
     /// paste into that field, as Ctrl+V does.
     #[test]
