@@ -837,8 +837,10 @@ fn pve_shows_the_state_of_a_node() {
 fn pve_direct_address_gives_host_and_port() {
     let lua = mlua::Lua::new();
     let src = include_str!("../../../examples/profile/scripts/pve.luau");
-    let f = &src[src.find("local function hote_port").unwrap()..];
-    let f = &f[..f.find("\nend\n").unwrap() + 5];
+    // From the first helper it uses to the end of hote_port.
+    let f = &src[src.find("local function ipv4_valide").unwrap()..];
+    let end = f.find("local function hote_port").unwrap();
+    let f = &f[..end + f[end..].find("\nend\n").unwrap() + 5];
     let hote_port: mlua::Function = lua.load(format!("{f}\nreturn hote_port")).eval().unwrap();
     let parts = |a: &str| -> (Option<String>, Option<u16>) { hote_port.call(a).unwrap() };
     let some = |h: &str, p: u16| (Some(h.to_owned()), Some(p));
@@ -856,6 +858,19 @@ fn pve_direct_address_gives_host_and_port() {
         parts("https://pbs.home.local:8007/x"),
         some("pbs.home.local", 8007)
     );
+    assert_eq!(
+        parts("https://pbs.home.local./"),
+        some("pbs.home.local.", 443)
+    );
+    assert_eq!(parts("https://[::1]"), some("::1", 443));
+    assert_eq!(
+        parts("https://[1:2:3:4:5:6:7:8]:1"),
+        some("1:2:3:4:5:6:7:8", 1)
+    );
+    assert_eq!(
+        parts("https://[::ffff:192.168.4.125]:8007"),
+        some("::ffff:192.168.4.125", 8007)
+    );
     for bad in [
         "pbs:8007",
         "ftp://pbs",
@@ -869,6 +884,19 @@ fn pve_direct_address_gives_host_and_port() {
         "https://[pbs]:8007",
         "https://[fd00::7]8007",
         "https://pbs\\x",
+        "https://[abc]:8007",
+        "https://[fd00:::7]",
+        "https://[fd00::7::1]",
+        "https://[1:2:3:4:5:6:7:8:9]",
+        "https://[1:2:3:4:5:6:7]",
+        "https://[12345::1]",
+        "https://[::ffff:1.2.3.999]",
+        "https://[fd00::7]:",
+        "https://192.168.4.999",
+        "https://1.2.3",
+        "https://pbs..local",
+        "https://-pbs",
+        "https://pbs-.local",
     ] {
         assert_eq!(parts(bad), (None, None), "{bad}");
     }

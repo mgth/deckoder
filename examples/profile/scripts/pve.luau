@@ -142,6 +142,73 @@ local function lire(p, r)
     return lire_cluster(p, noeuds)
 end
 
+-- Une adresse IPv4 : quatre nombres de 0 à 255.
+local function ipv4_valide(s)
+    local octets = { string.match(s, "^(%d+)%.(%d+)%.(%d+)%.(%d+)$") }
+    if #octets ~= 4 then
+        return false
+    end
+    for _, o in octets do
+        if #o > 3 or tonumber(o) > 255 then
+            return false
+        end
+    end
+    return true
+end
+
+-- Le nombre de groupes de 1 à 4 chiffres hexadécimaux séparés par « : »,
+-- 0 pour rien, `nil` si un groupe est vide ou mal formé.
+local function groupes_ipv6(partie)
+    if partie == "" then
+        return 0
+    end
+    local n = 0
+    for g in string.gmatch(partie .. ":", "([^:]*):") do
+        if not string.match(g, "^%x%x?%x?%x?$") then
+            return nil
+        end
+        n += 1
+    end
+    return n
+end
+
+-- Une adresse IPv6 : huit groupes, ou moins avec un seul « :: » ; les deux
+-- derniers peuvent s'écrire en IPv4 (::ffff:192.168.4.125).
+local function ipv6_valide(s)
+    local v4 = string.match(s, ":([%d%.]+)$")
+    if v4 and string.find(v4, ".", 1, true) then
+        if not ipv4_valide(v4) then
+            return false
+        end
+        s = string.sub(s, 1, #s - #v4) .. "0:0"
+    end
+    local debut = string.find(s, "::", 1, true)
+    if not debut then
+        return groupes_ipv6(s) == 8
+    end
+    if string.find(s, "::", debut + 1, true) then
+        return false
+    end
+    local avant, apres = groupes_ipv6(string.sub(s, 1, debut - 1)), groupes_ipv6(string.sub(s, debut + 2))
+    return avant ~= nil and apres ~= nil and avant + apres <= 7
+end
+
+-- Un nom d'hôte : des étiquettes de 1 à 63 lettres, chiffres ou tirets, sans
+-- tiret au bord, séparées par des points (un point final est permis) ; 253
+-- octets au plus. Des chiffres seuls seraient une IPv4.
+local function nom_valide(s)
+    s = string.match(s, "^(.-)%.?$")
+    if s == "" or #s > 253 or string.match(s, "^[%d%.]+$") then
+        return false
+    end
+    for e in string.gmatch(s .. ".", "([^.]*)%.") do
+        if #e > 63 or not string.match(e, "^%w[%w%-]*$") or string.match(e, "%-$") then
+            return false
+        end
+    end
+    return true
+end
+
 -- L'hôte et le port d'une adresse http ou https : https://192.168.4.125:8007,
 -- https://[fd00::7]:8007, ou le port par défaut du schéma (80 en http, 443 en
 -- https). `nil` si elle est mal formée.
@@ -156,22 +223,19 @@ local function hote_port(adresse)
     end
     -- Sans l'utilisateur éventuel (moi@pbs).
     autorite = string.match(autorite, "^[^@]*@(.*)$") or autorite
-    local hote, port = string.match(autorite, "^%[([%x:%.]+)%]:?(%d*)$")
+    local hote, suite = string.match(autorite, "^%[([^%]]*)%](.*)$")
     if hote then
-        -- Le port d'une adresse IPv6 suit le crochet, séparé par « : ».
-        if port ~= "" and not string.match(autorite, "%]:%d+$") then
+        if not ipv6_valide(hote) then
             return nil
         end
     else
-        hote, port = string.match(autorite, "^([%w%.%-]+):?(%d*)$")
-        if hote and port == "" and string.sub(autorite, -1) == ":" then
-            port = nil
+        hote, suite = string.match(autorite, "^([^:]*)(.*)$")
+        if not (ipv4_valide(hote) or nom_valide(hote)) then
+            return nil
         end
     end
-    if not hote or not port or #hote > 253 then
-        return nil
-    end
-    local n = if port == "" then (if schema == "http" then 80 else 443) else tonumber(port)
+    -- Rien, ou « : » suivi du port.
+    local n = if suite == "" then (if schema == "http" then 80 else 443) else tonumber(string.match(suite, "^:(%d+)$"))
     if not n or n < 1 or n > 65535 then
         return nil
     end
