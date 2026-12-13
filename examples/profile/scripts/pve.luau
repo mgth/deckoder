@@ -9,6 +9,12 @@
 -- nœuds du cluster sont en ligne. Un appui ouvre l'interface web, sur la VM
 -- s'il y en a une, ou affiche le calque `calque` s'il est choisi.
 --
+-- Avec une adresse directe (`direct`, l'interface du service de la VM), un
+-- voyant rouge est vérifié auprès de la VM elle-même : si le port de cette
+-- adresse accepte la connexion, la touche passe au vert, « sans PVE ». C'est
+-- utile quand le nœud qui l'héberge ne répond plus mais qu'elle tourne. Un
+-- appui ouvre alors cette adresse plutôt que l'interface de Proxmox.
+--
 -- Sans nœud ni VM, la touche est un voyant de santé du cluster : vert si tous
 -- les nœuds sont en ligne et toutes les VM de `vms` démarrées, rouge sinon.
 --
@@ -134,6 +140,44 @@ local function lire(p, r)
     return lire_cluster(p, noeuds)
 end
 
+-- L'hôte et le port d'une adresse : https://192.168.4.125:8007, ou le port
+-- par défaut du schéma (80 en http, 443 sinon). `nil` si elle est mal formée.
+local function hote_port(adresse)
+    local schema, autorite = string.match(adresse, "^(%a+)://([^/?#]+)")
+    if not autorite then
+        return nil
+    end
+    autorite = string.match(autorite, "@(.*)$") or autorite
+    local hote, port = string.match(autorite, "^%[(.+)%]:?(%d*)$")
+    if not hote then
+        hote, port = string.match(autorite, "^([^:]+):?(%d*)$")
+    end
+    if not hote then
+        return nil
+    end
+    local n = if port == "" then (if string.lower(schema) == "http" then 80 else 443) else tonumber(port)
+    if n < 1 or n > 65535 then
+        return nil
+    end
+    return hote, n
+end
+
+-- Proxmox ne voit pas la VM tourner : on demande à la VM elle-même. Il suffit
+-- que le port de son adresse directe accepte la connexion ; sinon le voyant
+-- de Proxmox (`etat`) reste.
+local function verifier_direct(key, etat)
+    local hote, port = hote_port(key.params.direct)
+    if not hote then
+        key.state.attente = false
+        key.state.etat = { voyant = ORANGE, message = "adresse ?" }
+        return
+    end
+    net.tcp(hote, port, "", function(key, r)
+        key.state.attente = false
+        key.state.etat = if r.error then etat else { voyant = VERT, message = { "en ligne", "sans PVE" } }
+    end)
+end
+
 local function xml(s)
     return (string.gsub(s, '[&<>"]', { ["&"] = "&amp;", ["<"] = "&lt;", [">"] = "&gt;", ['"'] = "&quot;" }))
 end
@@ -225,6 +269,12 @@ return {
                 help = "Numéro (103) ou nom (TrueNAS) d'une VM ou d'un conteneur ; demande un jeton",
             },
             {
+                name = "direct",
+                kind = "text?",
+                label = "Adresse directe",
+                help = "Interface du service de la VM (https://192.168.4.125:8007) : vérifiée quand Proxmox ne la voit pas tourner, ouverte à l'appui",
+            },
+            {
                 name = "jeton",
                 kind = "secret?",
                 label = "Jeton d'API",
@@ -277,10 +327,11 @@ return {
             tostring(p.noeud),
             tostring(p.vm),
             tostring(p.vms),
+            tostring(p.direct),
             jeton,
         }, "\n")
         if s.pour ~= pour then
-            s.etat, s.pour = nil, pour
+            s.etat, s.nom, s.pour = nil, nil, pour
         end
     end,
 
@@ -300,14 +351,21 @@ return {
                 options = { headers = { Authorization = "PVEAPIToken=" .. p.jeton } }
             end
             net.http(url, options, function(key, r)
-                key.state.attente = false
-                key.state.etat = lire(key.params, r)
+                local etat = lire(key.params, r)
+                -- Le nom de la VM reste au titre quand Proxmox ne répond plus.
+                key.state.nom = etat.nom or key.state.nom
+                if etat.voyant == ROUGE and key.params.direct then
+                    verifier_direct(key, etat)
+                else
+                    key.state.attente = false
+                    key.state.etat = etat
+                end
             end)
             s.demande, s.attente = deck.now(), true
         end
         local etat = s.etat or {}
         local titre = p.titre
-            or (if p.vm then etat.nom or tostring(p.vm) else p.noeud)
+            or (if p.vm then etat.nom or s.nom or tostring(p.vm) else p.noeud)
             or string.match(hote, "^%a+://([^/:]+)")
             or hote
         key.icon = dessin(titre, etat)
@@ -318,6 +376,10 @@ return {
     press = function(key)
         if key.params.calque then
             deck.toggle(key.params.calque)
+            return
+        end
+        if key.params.direct then
+            deck.open(key.params.direct)
             return
         end
         local hote = string.gsub(key.params.hote, "/+$", "")

@@ -211,8 +211,10 @@ Exemples dans `examples/profile/scripts` : `horloge`, `chrono` et `compteur`
 `meteo` (réseau, ci-dessous), `pve` (état d'un serveur Proxmox VE, ou d'une
 de ses VM ou conteneurs par numéro ou nom : voyant vert ou rouge, et, avec un
 jeton d'API en lecture seule, CPU et mémoire en barres ; sans nœud ni VM, santé
-du cluster : nœuds en ligne et VM de `vms` démarrées ; un appui peut aussi
-afficher un calque (`calque`) ; en pause quand la touche
+du cluster : nœuds en ligne et VM de `vms` démarrées ; avec une adresse
+directe (`direct`, l'interface du service de la VM), un voyant rouge est
+vérifié auprès de la VM elle-même, et un appui ouvre cette adresse ; un appui
+peut aussi afficher un calque (`calque`) ; en pause quand la touche
 est cachée).
 
 ### Réseau
