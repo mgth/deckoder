@@ -863,6 +863,7 @@ fn pve_direct_address_gives_host_and_port() {
         some("pbs.home.local.", 443)
     );
     assert_eq!(parts("https://[::1]"), some("::1", 443));
+    assert_eq!(parts("http://10.0.0.0"), some("10.0.0.0", 80));
     assert_eq!(
         parts("https://[1:2:3:4:5:6:7:8]:1"),
         some("1:2:3:4:5:6:7:8", 1)
@@ -893,6 +894,9 @@ fn pve_direct_address_gives_host_and_port() {
         "https://[::ffff:1.2.3.999]",
         "https://[fd00::7]:",
         "https://192.168.4.999",
+        "https://192.168.4.08",
+        "https://010.0.0.1",
+        "https://[::ffff:192.168.4.08]",
         "https://1.2.3",
         "https://pbs..local",
         "https://-pbs",

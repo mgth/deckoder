@@ -142,14 +142,15 @@ local function lire(p, r)
     return lire_cluster(p, noeuds)
 end
 
--- Une adresse IPv4 : quatre nombres de 0 à 255.
+-- Une adresse IPv4 : quatre nombres de 0 à 255, sans zéro en tête (010
+-- pourrait être lu en octal, et un navigateur refuse 08).
 local function ipv4_valide(s)
     local octets = { string.match(s, "^(%d+)%.(%d+)%.(%d+)%.(%d+)$") }
     if #octets ~= 4 then
         return false
     end
     for _, o in octets do
-        if #o > 3 or tonumber(o) > 255 then
+        if #o > 3 or tonumber(o) > 255 or string.match(o, "^0%d") then
             return false
         end
     end
