@@ -440,7 +440,13 @@ return {
                 -- Le nom de la VM reste au titre quand Proxmox ne répond plus.
                 key.state.nom = etat.nom or key.state.nom
                 if etat.voyant == ROUGE and key.params.vm and key.params.direct then
-                    verifier_direct(key, etat)
+                    if key.hidden and (key.params.intervalle_cache or 0) <= 0 then
+                        -- Cachée entre-temps, en pause : rien ne part. Elle
+                        -- redemande dès qu'elle réapparaît.
+                        key.state.demande = nil
+                    else
+                        verifier_direct(key, etat)
+                    end
                 else
                     key.state.etat = etat
                 end

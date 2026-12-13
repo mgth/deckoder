@@ -1469,6 +1469,34 @@ fn pve_hidden_pace_holds_from_the_start() {
     }
 }
 
+/// A Proxmox VM key hidden while Proxmox answers red, with no hidden pace,
+/// does not check the VM directly while hidden: it asks again at once when it
+/// shows again.
+#[test]
+fn pve_hidden_key_waits_to_check_directly() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    let mut b = binding("pve");
+    b.params.insert("hote".into(), "https://pve2:8006".into());
+    b.params.insert("vm".into(), "129".into());
+    b.params
+        .insert("direct".into(), "https://192.168.4.125:8007".into());
+    h.sync(&[b], &|_| Ok(src.into()), &[]);
+    let before = h.next_request;
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 1, "asks Proxmox");
+    // Hidden before the (red) answer comes in.
+    h.set_shown(HashSet::new(), Instant::now());
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 1, "no direct check while hidden");
+    h.set_shown(HashSet::from([at]), Instant::now());
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 2, "asks Proxmox again at once");
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
+}
+
 /// A press called off gets `cancel`, not `release`: nothing it would have
 /// done happens, and what `cancel` asks is ignored.
 #[test]
