@@ -404,16 +404,20 @@ return {
         -- rien de secret, et le secret lui-même n'est jamais gardé ici.
         s.attente, s.demande = nil, nil
         local jeton = if p.jeton then string.match(p.jeton, "^([^=]*)=") or "?" else "-"
-        local pour = table.concat({
+        local vue = table.concat({
             p.hote,
             tostring(p.noeud),
             tostring(p.vm),
             tostring(p.vms),
-            tostring(p.direct),
             jeton,
         }, "\n")
+        local pour = vue .. "\n" .. tostring(p.direct)
         if s.pour ~= pour then
-            s.etat, s.nom, s.pour = nil, nil, pour
+            s.etat, s.pour = nil, pour
+        end
+        -- Le nom de la VM ne dépend pas de l'adresse directe.
+        if s.vue ~= vue then
+            s.nom, s.vue = nil, vue
         end
     end,
 

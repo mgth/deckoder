@@ -2043,19 +2043,19 @@ fn pve_forgets_the_answer_of_another_token() {
 }
 
 /// A Proxmox VM key keeps the VM's name as its title when Proxmox stops
-/// answering, and forgets it with other parameters.
+/// answering, also with another direct address, and forgets it for another
+/// VM.
 #[test]
 fn pve_keeps_the_vm_name_when_proxmox_does_not_answer() {
     let src = include_str!("../../../examples/profile/scripts/pve.luau");
     let at = ("Main".to_owned(), Pos::new(0, 0));
     let mut h = ScriptHost::new();
     h.set_network(Network::Offline("essai".into()));
-    let binding_for = |vm: &str| {
+    let binding_for = |vm: &str, direct: &str| {
         let mut b = binding("pve");
         b.params.insert("hote".into(), "https://pve2:8006".into());
         b.params.insert("vm".into(), vm.into());
-        b.params
-            .insert("direct".into(), "https://192.168.4.125:8007".into());
+        b.params.insert("direct".into(), direct.into());
         b
     };
     let icon = |h: &mut ScriptHost| {
@@ -2074,7 +2074,11 @@ fn pve_keeps_the_vm_name_when_proxmox_does_not_answer() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    h.sync(&[binding_for("129")], &|_| Ok(src.into()), &[]);
+    h.sync(
+        &[binding_for("129", "https://192.168.4.125:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
     let state: Table = h.instances[&at].key.raw_get("state").unwrap();
     // What an earlier answer of Proxmox left.
     state.raw_set("nom", "backups").unwrap();
@@ -2084,7 +2088,18 @@ fn pve_keeps_the_vm_name_when_proxmox_does_not_answer() {
         assert!(svg.contains(part), "« {part} » absent de {svg}");
     }
     assert!(h.errors().is_empty(), "{:?}", h.errors());
-    h.sync(&[binding_for("130")], &|_| Ok(src.into()), &[]);
+    // Another direct address: the same VM, still its name.
+    h.sync(
+        &[binding_for("129", "https://192.168.4.126:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
+    assert!(icon(&mut h).contains(">backups<"));
+    h.sync(
+        &[binding_for("130", "https://192.168.4.126:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
     assert!(icon(&mut h).contains(">130<"));
 }
 

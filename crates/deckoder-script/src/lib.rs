@@ -138,7 +138,8 @@ struct NetBudget {
 impl Shared {
     /// Takes a request from the budget: `Ok(None)` if it may start, `Ok(Some(why))`
     /// if it is answered with a refusal.
-    /// `safe`: an HTTP GET or HEAD, which a read-only network still sends.
+    /// `safe`: an HTTP GET or HEAD, or a bare connection (`net.connect`), which
+    /// a read-only network still sends.
     fn reserve_request(&self, safe: bool) -> mlua::Result<Option<String>> {
         let mut b = self.net_budget.borrow_mut();
         if let (false, Some(why)) = (safe, b.read_only.clone()) {

@@ -33,7 +33,8 @@ const RELOAD_DELAY: Duration = Duration::from_millis(250);
 const POLL: Duration = Duration::from_millis(50);
 /// The answer of the scripts' requests in `check` and `snapshot`.
 const SIMULATION: &str = "simulation hors ligne : aucune requête n'est envoyée";
-const SIMULATION_READS: &str = "simulation : seules les lectures (GET, HEAD) sont envoyées";
+const SIMULATION_READS: &str =
+    "simulation : seules les lectures (GET, HEAD, net.connect) sont envoyées";
 
 #[derive(Parser)]
 #[command(version, about = "Pilote un Stream Deck à partir d'un profil Deckoder")]
@@ -262,8 +263,8 @@ fn snapshot(
 ) -> Result<()> {
     let profile = load(&dir)?;
     // A simulation: from their `init` on, its scripts only send safe reads
-    // (GET, HEAD), so that the image shows live data while nothing that acts
-    // goes out next to the deck's own requests.
+    // (GET, HEAD, bare connections), so that the image shows live data while
+    // nothing that acts goes out next to the deck's own requests.
     let platform = Box::new(RecordingPlatform::default());
     let mut engine = Engine::with_network(
         profile,
