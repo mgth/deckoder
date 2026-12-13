@@ -9,11 +9,13 @@
 -- nœuds du cluster sont en ligne. Un appui ouvre l'interface web, sur la VM
 -- s'il y en a une, ou affiche le calque `calque` s'il est choisi.
 --
--- Avec une adresse directe (`direct`, l'interface du service de la VM), un
--- voyant rouge est vérifié auprès de la VM elle-même : si le port de cette
--- adresse accepte la connexion, la touche passe au vert, « sans PVE ». C'est
--- utile quand le nœud qui l'héberge ne répond plus mais qu'elle tourne. Un
--- appui ouvre alors cette adresse plutôt que l'interface de Proxmox.
+-- Une touche de VM peut avoir une adresse directe (`direct`, l'interface du
+-- service de la VM) : un voyant rouge est alors vérifié auprès de la VM
+-- elle-même, et si le port de cette adresse accepte la connexion, la touche
+-- passe au vert, « sans PVE ». C'est utile quand le nœud qui l'héberge ne
+-- répond plus mais qu'elle tourne. Un appui ouvre alors cette adresse plutôt
+-- que l'interface de Proxmox. Les voyants d'un nœud ou du cluster n'en
+-- tiennent pas compte.
 --
 -- Sans nœud ni VM, la touche est un voyant de santé du cluster : vert si tous
 -- les nœuds sont en ligne et toutes les VM de `vms` démarrées, rouge sinon.
@@ -50,7 +52,7 @@ local function lire_vm(qui, ressources)
     elseif v.status == "running" then
         etat.voyant = VERT
         etat.cpu = v.cpu or 0
-        etat.ram = if v.maxmem and v.maxmem > 0 then v.mem / v.maxmem else 0
+        etat.ram = if v.maxmem and v.maxmem > 0 then (v.mem or 0) / v.maxmem else 0
     elseif v.status == "stopped" then
         etat.voyant, etat.message = ROUGE, "arrêtée"
     else
@@ -131,7 +133,7 @@ local function lire(p, r)
                 if n.status ~= "online" then
                     return { voyant = ROUGE, message = "hors ligne" }
                 end
-                local ram = if n.maxmem and n.maxmem > 0 then n.mem / n.maxmem else 0
+                local ram = if n.maxmem and n.maxmem > 0 then (n.mem or 0) / n.maxmem else 0
                 return { voyant = VERT, cpu = n.cpu or 0, ram = ram }
             end
         end
@@ -140,23 +142,37 @@ local function lire(p, r)
     return lire_cluster(p, noeuds)
 end
 
--- L'hôte et le port d'une adresse : https://192.168.4.125:8007, ou le port
--- par défaut du schéma (80 en http, 443 sinon). `nil` si elle est mal formée.
+-- L'hôte et le port d'une adresse http ou https : https://192.168.4.125:8007,
+-- https://[fd00::7]:8007, ou le port par défaut du schéma (80 en http, 443 en
+-- https). `nil` si elle est mal formée.
 local function hote_port(adresse)
-    local schema, autorite = string.match(adresse, "^(%a+)://([^/?#]+)")
-    if not autorite then
+    local schema, autorite, reste = string.match(adresse, "^(%a+)://([^/?#]*)(.*)$")
+    schema = schema and string.lower(schema)
+    if schema ~= "http" and schema ~= "https" then
         return nil
     end
-    autorite = string.match(autorite, "@(.*)$") or autorite
-    local hote, port = string.match(autorite, "^%[(.+)%]:?(%d*)$")
-    if not hote then
-        hote, port = string.match(autorite, "^([^:]+):?(%d*)$")
-    end
-    if not hote then
+    if reste ~= "" and not string.match(reste, "^[/?#]") then
         return nil
     end
-    local n = if port == "" then (if string.lower(schema) == "http" then 80 else 443) else tonumber(port)
-    if n < 1 or n > 65535 then
+    -- Sans l'utilisateur éventuel (moi@pbs).
+    autorite = string.match(autorite, "^[^@]*@(.*)$") or autorite
+    local hote, port = string.match(autorite, "^%[([%x:%.]+)%]:?(%d*)$")
+    if hote then
+        -- Le port d'une adresse IPv6 suit le crochet, séparé par « : ».
+        if port ~= "" and not string.match(autorite, "%]:%d+$") then
+            return nil
+        end
+    else
+        hote, port = string.match(autorite, "^([%w%.%-]+):?(%d*)$")
+        if hote and port == "" and string.sub(autorite, -1) == ":" then
+            port = nil
+        end
+    end
+    if not hote or not port or #hote > 253 then
+        return nil
+    end
+    local n = if port == "" then (if schema == "http" then 80 else 443) else tonumber(port)
+    if not n or n < 1 or n > 65535 then
         return nil
     end
     return hote, n
@@ -168,14 +184,15 @@ end
 local function verifier_direct(key, etat)
     local hote, port = hote_port(key.params.direct)
     if not hote then
-        key.state.attente = false
         key.state.etat = { voyant = ORANGE, message = "adresse ?" }
         return
     end
-    net.tcp(hote, port, "", function(key, r)
+    net.connect(hote, port, function(key, r)
         key.state.attente = false
         key.state.etat = if r.error then etat else { voyant = VERT, message = { "en ligne", "sans PVE" } }
     end)
+    -- La vérification est partie : on attend sa réponse avant de redemander.
+    key.state.attente = true
 end
 
 local function xml(s)
@@ -272,7 +289,7 @@ return {
                 name = "direct",
                 kind = "text?",
                 label = "Adresse directe",
-                help = "Interface du service de la VM (https://192.168.4.125:8007) : vérifiée quand Proxmox ne la voit pas tourner, ouverte à l'appui",
+                help = "Avec une VM : interface de son service (https://192.168.4.125:8007), vérifiée quand Proxmox ne la voit pas tourner, ouverte à l'appui",
             },
             {
                 name = "jeton",
@@ -351,13 +368,15 @@ return {
                 options = { headers = { Authorization = "PVEAPIToken=" .. p.jeton } }
             end
             net.http(url, options, function(key, r)
+                -- Libérée d'abord : une erreur plus bas ne bloque pas les
+                -- demandes suivantes.
+                key.state.attente = false
                 local etat = lire(key.params, r)
                 -- Le nom de la VM reste au titre quand Proxmox ne répond plus.
                 key.state.nom = etat.nom or key.state.nom
-                if etat.voyant == ROUGE and key.params.direct then
+                if etat.voyant == ROUGE and key.params.vm and key.params.direct then
                     verifier_direct(key, etat)
                 else
-                    key.state.attente = false
                     key.state.etat = etat
                 end
             end)
@@ -378,7 +397,7 @@ return {
             deck.toggle(key.params.calque)
             return
         end
-        if key.params.direct then
+        if key.params.vm and key.params.direct then
             deck.open(key.params.direct)
             return
         end

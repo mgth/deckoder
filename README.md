@@ -235,19 +235,23 @@ net.http(url, { method = "POST", headers = { ["Content-Type"] = "application/jso
                 body = net.json_encode({ on = true }), timeout = 5 }, function(key, r) … end)
 
 net.tcp("localhost", 12345, "commande\n", function(key, r) print(r.data, r.error) end)
+
+net.connect("192.168.4.125", 8007, function(key, r) key.state.joignable = not r.error end)
 ```
 
 Une réponse HTTP donne `status` (0 sans réponse), `body`, `headers` (noms en
 minuscules) et `error` ; une réponse TCP donne `data` et `error`. `net.tcp`
 envoie les données, ferme son côté de la connexion et lit jusqu'à ce que le
-serveur ferme (5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
+serveur ferme (5 s au plus). `net.connect` se connecte seulement, puis ferme
+sans rien envoyer ni lire : `error` est `nil` si le port a pris la connexion
+(5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
 tout, 1 Mio par réponse, 30 s par requête (10 s par défaut), 8 Kio par
 adresse, 64 en-têtes et 32 Kio d'en-têtes. `json_decode` donne `nil` pour
 `null`.
 
 Une requête qui modifie quelque chose n'est envoyée que par un seul moteur :
 quand `deckoderd` est connecté, l'aperçu de l'éditeur n'envoie plus que les
-lectures (`GET`, `HEAD`), pour que ses touches restent à jour ; les autres
+lectures (`GET`, `HEAD`, `net.connect`), pour que ses touches restent à jour ; les autres
 requêtes (`POST`, `PUT`, `DELETE`, `PATCH`, `net.tcp`) reçoivent l'erreur
 « aperçu : seul le deck envoie cette requête ». Une commande déclenchée par un
 `GET` part donc deux fois : préférez `POST` pour ce qui agit.

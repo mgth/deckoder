@@ -52,8 +52,9 @@ pub enum Network {
     Online,
     /// Nothing is sent: each request is answered with this error.
     Offline(String),
-    /// Only safe requests (HTTP GET and HEAD, RFC 9110 §9.2.1) are sent; the
-    /// others, and TCP, are answered with this error. For a preview whose
+    /// Only safe requests (HTTP GET and HEAD, RFC 9110 §9.2.1, and bare TCP
+    /// connections) are sent; the others, and TCP exchanges, are answered
+    /// with this error. For a preview whose
     /// deck sends the same requests: the display stays live, while a command
     /// is never sent twice.
     ReadOnly(String),
@@ -74,6 +75,8 @@ pub(crate) enum Job {
         port: u16,
         data: Vec<u8>,
     },
+    /// Only connects, then closes: sends nothing, reads nothing.
+    Connect { host: String, port: u16 },
 }
 
 /// The answer handed to the callback.
@@ -97,7 +100,7 @@ impl Outcome {
     pub(crate) fn failed(job: &Job, error: String) -> Self {
         match job {
             Job::Http { .. } => Self::http_failed(error),
-            Job::Tcp { .. } => Self::tcp_failed(error),
+            Job::Tcp { .. } | Job::Connect { .. } => Self::tcp_failed(error),
         }
     }
 
@@ -181,6 +184,7 @@ fn run(job: &Job) -> Outcome {
             timeout,
         } => http(url, method, headers, body.as_deref(), *timeout),
         Job::Tcp { host, port, data } => tcp(host, *port, data, TCP_TIMEOUT),
+        Job::Connect { host, port } => connect(host, *port, TCP_TIMEOUT),
     }
 }
 
@@ -394,37 +398,48 @@ fn timed_out() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::TimedOut, "délai dépassé")
 }
 
+/// The time left before `deadline`, or a timeout error once it has passed.
+fn left(deadline: Instant) -> std::io::Result<Duration> {
+    let d = deadline.saturating_duration_since(Instant::now());
+    if d.is_zero() { Err(timed_out()) } else { Ok(d) }
+}
+
+/// A connection to the first address of `host` that takes it, before
+/// `deadline`.
+fn open(host: &str, port: u16, deadline: Instant) -> std::io::Result<TcpStream> {
+    let mut last = None;
+    for a in resolve(host, port, deadline)? {
+        match TcpStream::connect_timeout(&a, left(deadline)?) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "adresse introuvable")
+    }))
+}
+
+/// Only connects, within `timeout`, and closes at once: whether something
+/// listens there, whatever it does with a connection afterwards.
+fn connect(host: &str, port: u16, timeout: Duration) -> Outcome {
+    let error = open(host, port, Instant::now() + timeout)
+        .err()
+        .map(|e| format!("{host}:{port} : {e}"));
+    Outcome::Tcp {
+        data: Vec::new(),
+        error,
+    }
+}
+
 /// Connects, sends `data`, closes the sending side and reads until the server
 /// closes or [`MAX_BODY`], all within `timeout`. What came before the delay is
 /// still an answer, with an error.
 fn tcp(host: &str, port: u16, data: &[u8], timeout: Duration) -> Outcome {
     let deadline = Instant::now() + timeout;
-    let left = || {
-        let d = deadline.saturating_duration_since(Instant::now());
-        if d.is_zero() { Err(timed_out()) } else { Ok(d) }
-    };
+    let left = || left(deadline);
     let mut out = Vec::new();
     let result = (|| -> std::io::Result<()> {
-        let addrs = resolve(host, port, deadline)?;
-        let mut last = None;
-        let mut stream = None;
-        for a in addrs {
-            match TcpStream::connect_timeout(&a, left()?) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        let mut stream = match stream {
-            Some(s) => s,
-            None => {
-                return Err(last.unwrap_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::NotFound, "adresse introuvable")
-                }));
-            }
-        };
+        let mut stream = open(host, port, deadline)?;
         let mut sent = 0;
         while sent < data.len() {
             stream.set_write_timeout(Some(left()?))?;
@@ -815,6 +830,39 @@ mod tests {
         assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
         assert!(!data.is_empty() && data.iter().all(|b| *b == b'x'));
         assert!(error.is_some_and(|e| e.contains("délai")));
+    }
+
+    /// A bare connection succeeds as soon as the server takes it, even one
+    /// that then never answers nor closes, and fails where nothing listens.
+    #[test]
+    fn connect_only_takes_the_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            // Held open, silent, until the test ends.
+            let _ = rx.recv();
+            drop(s);
+        });
+        let t0 = Instant::now();
+        let out = connect("127.0.0.1", port, Duration::from_secs(5));
+        assert_eq!(
+            out,
+            Outcome::Tcp {
+                data: Vec::new(),
+                error: None
+            }
+        );
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        let _ = tx.send(());
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        let Outcome::Tcp { error, .. } = connect("127.0.0.1", port, Duration::from_secs(5)) else {
+            panic!()
+        };
+        assert!(error.is_some_and(|e| e.starts_with(&format!("127.0.0.1:{port} : "))));
     }
 
     /// Needs the Internet: Cloudflare's trace page reports the TLS version and the

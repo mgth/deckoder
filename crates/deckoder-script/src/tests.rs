@@ -665,7 +665,8 @@ fn fake_pve() -> u16 {
                         {"vmid":103,"type":"qemu","name":"TrueNAS","status":"running","cpu":0.05,"mem":1,"maxmem":4},
                         {"vmid":101,"type":"lxc","name":"projects","status":"stopped"},
                         {"vmid":120,"type":"lxc","name":"ia","status":"stopped"},
-                        {"vmid":140,"type":"qemu","name":"ia","status":"running"}
+                        {"vmid":140,"type":"qemu","name":"ia","status":"running"},
+                        {"vmid":150,"type":"qemu","name":"sansmem","status":"running","maxmem":4}
                     ]}"#
                     .to_owned(),
                 ),
@@ -815,6 +816,20 @@ fn pve_shows_the_state_of_a_node() {
         &show(&[token, ("vm", "projects"), ("direct", "pas une adresse")]),
         &[ORANGE, ">adresse ?<"],
     );
+    // Only VM keys look at it: a node or the cluster keeps its own red.
+    has(
+        &show(&[token, ("noeud", "pve2"), ("direct", &open)]),
+        &[RED, ">hors ligne<"],
+    );
+    has(
+        &show(&[token, ("vms", "projects"), ("direct", &open)]),
+        &[RED, ">0/1 VM<"],
+    );
+    // A running VM without its memory in use.
+    has(
+        &show(&[token, ("vm", "150")]),
+        &[">sansmem<", GREEN, ">0 %<"],
+    );
 }
 
 /// The parts of a direct address the Proxmox key connects to.
@@ -837,12 +852,23 @@ fn pve_direct_address_gives_host_and_port() {
     assert_eq!(parts("https://moi@pbs:8007/"), some("pbs", 8007));
     assert_eq!(parts("https://[fd00::7]:8007/"), some("fd00::7", 8007));
     assert_eq!(parts("https://[fd00::7]"), some("fd00::7", 443));
+    assert_eq!(
+        parts("https://pbs.home.local:8007/x"),
+        some("pbs.home.local", 8007)
+    );
     for bad in [
         "pbs:8007",
+        "ftp://pbs",
         "https://",
+        "https://pbs:",
         "https://pbs:0",
         "https://pbs:70000",
+        "https://pbs:8007x",
         "https://::1",
+        "https://bad host",
+        "https://[pbs]:8007",
+        "https://[fd00::7]8007",
+        "https://pbs\\x",
     ] {
         assert_eq!(parts(bad), (None, None), "{bad}");
     }
@@ -1006,6 +1032,7 @@ fn pve_press_opens_the_interface_or_a_layer() {
             b.params.insert("calque".into(), c.into());
         }
         if let Some(d) = direct {
+            b.params.insert("vm".into(), "129".into());
             b.params.insert("direct".into(), d.into());
         }
         h.sync(&[b], &|_| Ok(src.into()), &[]);
@@ -1018,6 +1045,21 @@ fn pve_press_opens_the_interface_or_a_layer() {
         matches!(&press_with(None, Some(pbs))[..], [Action::Open { target, .. }] if target == pbs),
         "{:?}",
         press_with(None, Some(pbs))
+    );
+    // Only a VM key opens it.
+    let node = {
+        let mut h = ScriptHost::new();
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), "https://pve1:8006/".into());
+        b.params.insert("noeud".into(), "pve1".into());
+        b.params.insert("direct".into(), pbs.into());
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        h.press("Main", Pos::new(0, 0), &["Main".into()]);
+        h.take_effects()
+    };
+    assert!(
+        matches!(&node[..], [Action::Open { target, .. }] if target == "https://pve1:8006"),
+        "{node:?}"
     );
     assert!(matches!(
         &press_with(Some("Helpdesk"), Some(pbs))[..],
@@ -1597,8 +1639,9 @@ fn request_metadata_is_bounded() {
     assert_eq!(h.waiting.len(), 1);
 }
 
-/// A read-only network still sends safe reads (GET, HEAD) and answers the
-/// rest itself: what a preview needs while the deck sends the commands.
+/// A read-only network still sends safe reads (GET, HEAD, bare connections)
+/// and answers the rest itself: what a preview needs while the deck sends the
+/// commands.
 #[test]
 fn read_only_hosts_send_only_reads() {
     let port = fake_pve();
@@ -1613,9 +1656,11 @@ fn read_only_hosts_send_only_reads() {
             end,
             press = function(key)
                 net.tcp("127.0.0.1", {port}, "x", function(key, r) key.state.tcp = r.error or "envoyé" end)
+                net.connect("127.0.0.1", {port}, function(key, r) key.state.connect = r.error or "connecté" end)
             end,
             tick = function(key)
                 key.text = tostring(key.state.get) .. "|" .. tostring(key.state.post) .. "|" .. tostring(key.state.tcp)
+                    .. "|" .. tostring(key.state.connect)
             end,
         }}"#
     );
@@ -1628,7 +1673,7 @@ fn read_only_hosts_send_only_reads() {
         h.tick(Instant::now(), &[]);
         let t = text(&h).unwrap_or_else(|| "nil".into());
         if !t.contains("nil") {
-            assert_eq!(t, "200|lecture seule|lecture seule");
+            assert_eq!(t, "200|lecture seule|lecture seule|connecté");
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(5), "{t}");
