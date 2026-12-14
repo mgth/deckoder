@@ -113,9 +113,11 @@ choix est gardé dans `~/.config/deckoder-editor/language`, hors du dossier de
 profil. Les textes viennent de `crates/deckoder-i18n/locales/<langue>.json`
 (anglais et français pour l'instant). Ajouter une langue : un fichier avec toutes
 les clés de `en.json`, une entrée dans `LANGUAGES` et, au même rang, son
-`include_str!` dans `SOURCES`. Les tests vérifient que chaque catalogue a les clés
-et les `{paramètres}` de l'anglais, et que les clés citées par `tr!` et `msg!`
-sont exactement celles de `en.json`.
+`include_str!` dans `SOURCES`. `mgth-i18n` charge les catalogues, cherche les textes
+et remplace les `{paramètres}` en préservant les accolades présentes dans les
+valeurs. Les tests vérifient que chaque catalogue a les clés et les `{paramètres}`
+de l'anglais, et que les clés citées par `tr!` et `msg!` sont exactement celles de
+`en.json`.
 
 ## Scripts
 
