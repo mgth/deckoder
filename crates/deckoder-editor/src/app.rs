@@ -1207,7 +1207,8 @@ impl EditorApp {
 
     /// Only one engine sends requests that change something. While deckoderd
     /// is connected, it runs the same keys for real (presses included): the
-    /// preview still sends safe reads (HTTP GET and HEAD), so that its keys
+    /// preview still sends safe reads (HTTP GET and HEAD, bare TCP
+    /// connections), so that its keys
     /// show live data, but any other request, whatever asks it (`init`,
     /// `tick`, a press, a callback), is answered with a failure instead of
     /// going out a second time. Without it, the preview is the only one and

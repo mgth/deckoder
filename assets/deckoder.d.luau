@@ -106,6 +106,9 @@ declare net: {
 		& ((url: string, options: HttpRequest?, callback: (key: Key, response: HttpResponse) -> ()) -> ()),
 	--- Se connecte, envoie `data`, lit la réponse jusqu'à la fermeture.
 	tcp: (host: string, port: number, data: string, callback: (key: Key, response: TcpResponse) -> ()) -> (),
+	--- Se connecte seulement, puis ferme : `error` est nil si le port a pris
+	--- la connexion. Rien n'est envoyé ni lu (`data` est vide).
+	connect: (host: string, port: number, callback: (key: Key, response: TcpResponse) -> ()) -> (),
 	--- Décode du JSON en table Luau, encode une table en JSON.
 	json_decode: (text: string) -> any,
 	json_encode: (value: any) -> string,

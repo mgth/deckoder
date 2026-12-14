@@ -138,7 +138,8 @@ struct NetBudget {
 impl Shared {
     /// Takes a request from the budget: `Ok(None)` if it may start, `Ok(Some(why))`
     /// if it is answered with a refusal.
-    /// `safe`: an HTTP GET or HEAD, which a read-only network still sends.
+    /// `safe`: an HTTP GET or HEAD, or a bare connection (`net.connect`), which
+    /// a read-only network still sends.
     fn reserve_request(&self, safe: bool) -> mlua::Result<Option<String>> {
         let mut b = self.net_budget.borrow_mut();
         if let (false, Some(why)) = (safe, b.read_only.clone()) {
@@ -1269,27 +1270,46 @@ fn install_net(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
             },
         )?,
     )?;
+    let check_host = move |host: &LuaString| -> mlua::Result<String> {
+        let size = host.as_bytes().len();
+        if size > net::MAX_HOST {
+            return Err(bad(format!(
+                "nom d'hôte trop long : {size} octets, {} au plus",
+                net::MAX_HOST
+            )));
+        }
+        Ok((*host.to_str()?).to_owned())
+    };
     let s = shared.clone();
     net_t.raw_set(
         "tcp",
         lua.create_function(
             move |_, (host, port, data, callback): (LuaString, u16, LuaString, Function)| {
-                let size = host.as_bytes().len();
-                if size > net::MAX_HOST {
-                    return Err(bad(format!(
-                        "nom d'hôte trop long : {size} octets, {} au plus",
-                        net::MAX_HOST
-                    )));
-                }
-                let host = host.to_str()?;
+                let host = check_host(&host)?;
                 check_sent(&data)?;
                 let asked = match s.reserve_request(false)? {
                     Some(why) => Asked::Refuse(net::Outcome::tcp_failed(why)),
                     None => Asked::Start(net::Job::Tcp {
-                        host: (*host).to_owned(),
+                        host,
                         port,
                         data: data.as_bytes().to_vec(),
                     }),
+                };
+                s.requests.borrow_mut().push((asked, callback));
+                Ok(())
+            },
+        )?,
+    )?;
+    // A bare connection sends nothing: it is safe, like an HTTP GET.
+    let s = shared.clone();
+    net_t.raw_set(
+        "connect",
+        lua.create_function(
+            move |_, (host, port, callback): (LuaString, u16, Function)| {
+                let host = check_host(&host)?;
+                let asked = match s.reserve_request(true)? {
+                    Some(why) => Asked::Refuse(net::Outcome::tcp_failed(why)),
+                    None => Asked::Start(net::Job::Connect { host, port }),
                 };
                 s.requests.borrow_mut().push((asked, callback));
                 Ok(())

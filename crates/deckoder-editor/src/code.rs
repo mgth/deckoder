@@ -537,6 +537,8 @@ deck.window() → class, title…
 net.http(url, opts?, fn(key, r))
   r.status r.body r.headers r.error
 net.tcp(hôte, port, txt, fn(key, r))
+net.connect(hôte, port, fn(key, r))
+  r.error  (nil = OK)
 net.json_decode(txt)  json_encode(t)
 print(…)          écrit dans la console
 os.date("*t")  string.format  math…"#;

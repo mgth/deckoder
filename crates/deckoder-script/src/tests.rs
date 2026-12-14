@@ -665,7 +665,8 @@ fn fake_pve() -> u16 {
                         {"vmid":103,"type":"qemu","name":"TrueNAS","status":"running","cpu":0.05,"mem":1,"maxmem":4},
                         {"vmid":101,"type":"lxc","name":"projects","status":"stopped"},
                         {"vmid":120,"type":"lxc","name":"ia","status":"stopped"},
-                        {"vmid":140,"type":"qemu","name":"ia","status":"running"}
+                        {"vmid":140,"type":"qemu","name":"ia","status":"running"},
+                        {"vmid":150,"type":"qemu","name":"sansmem","status":"running","maxmem":4}
                     ]}"#
                     .to_owned(),
                 ),
@@ -782,6 +783,127 @@ fn pve_shows_the_state_of_a_node() {
     has(&show(&[token, ("vm", "140")]), &[">ia<", GREEN]);
     has(&show(&[token, ("vm", "999")]), &[ORANGE, ">VM inconnue<"]);
     has(&show(&[("vm", "103")]), &[ORANGE, ">jeton requis<"]);
+    // A red light is checked with the VM itself, at its direct address: a
+    // port that takes the connection turns it green, one that does not keeps
+    // the red of Proxmox. A green light asks nothing more.
+    let closed = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        format!("http://127.0.0.1:{}", l.local_addr().unwrap().port())
+    };
+    let open = format!("http://127.0.0.1:{port}/ui");
+    has(
+        &show(&[token, ("vm", "projects"), ("direct", &open)]),
+        &[">projects<", GREEN, ">en ligne<", ">sans PVE<"],
+    );
+    has(
+        &show(&[token, ("vm", "projects"), ("direct", &closed)]),
+        &[RED, ">arrêtée<"],
+    );
+    has(
+        &show(&[token, ("vm", "103"), ("direct", &closed)]),
+        &[GREEN, ">5 %<"],
+    );
+    // The node that hosts it does not answer, the VM does.
+    has(
+        &show(&[("hote", &closed), token, ("vm", "129"), ("direct", &open)]),
+        &[">129<", GREEN, ">sans PVE<"],
+    );
+    has(
+        &show(&[("hote", &closed), token, ("vm", "129"), ("direct", &closed)]),
+        &[RED, ">injoignable<"],
+    );
+    has(
+        &show(&[token, ("vm", "projects"), ("direct", "pas une adresse")]),
+        &[ORANGE, ">adresse ?<"],
+    );
+    // Only VM keys look at it: a node or the cluster keeps its own red.
+    has(
+        &show(&[token, ("noeud", "pve2"), ("direct", &open)]),
+        &[RED, ">hors ligne<"],
+    );
+    has(
+        &show(&[token, ("vms", "projects"), ("direct", &open)]),
+        &[RED, ">0/1 VM<"],
+    );
+    // A running VM without its memory in use.
+    has(
+        &show(&[token, ("vm", "150")]),
+        &[">sansmem<", GREEN, ">0 %<"],
+    );
+}
+
+/// The parts of a direct address the Proxmox key connects to.
+#[test]
+fn pve_direct_address_gives_host_and_port() {
+    let lua = mlua::Lua::new();
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    // From the first helper it uses to the end of hote_port.
+    let f = &src[src.find("local function ipv4_valide").unwrap()..];
+    let end = f.find("local function hote_port").unwrap();
+    let f = &f[..end + f[end..].find("\nend\n").unwrap() + 5];
+    let hote_port: mlua::Function = lua.load(format!("{f}\nreturn hote_port")).eval().unwrap();
+    let parts = |a: &str| -> (Option<String>, Option<u16>) { hote_port.call(a).unwrap() };
+    let some = |h: &str, p: u16| (Some(h.to_owned()), Some(p));
+    assert_eq!(
+        parts("https://192.168.4.125:8007"),
+        some("192.168.4.125", 8007)
+    );
+    assert_eq!(parts("https://pbs/#pbsDashboard"), some("pbs", 443));
+    assert_eq!(parts("HTTP://pbs:80?x"), some("pbs", 80));
+    assert_eq!(parts("http://pbs"), some("pbs", 80));
+    assert_eq!(parts("https://moi@pbs:8007/"), some("pbs", 8007));
+    assert_eq!(parts("https://[fd00::7]:8007/"), some("fd00::7", 8007));
+    assert_eq!(parts("https://[fd00::7]"), some("fd00::7", 443));
+    assert_eq!(
+        parts("https://pbs.home.local:8007/x"),
+        some("pbs.home.local", 8007)
+    );
+    assert_eq!(
+        parts("https://pbs.home.local./"),
+        some("pbs.home.local.", 443)
+    );
+    assert_eq!(parts("https://[::1]"), some("::1", 443));
+    assert_eq!(parts("http://10.0.0.0"), some("10.0.0.0", 80));
+    assert_eq!(
+        parts("https://[1:2:3:4:5:6:7:8]:1"),
+        some("1:2:3:4:5:6:7:8", 1)
+    );
+    assert_eq!(
+        parts("https://[::ffff:192.168.4.125]:8007"),
+        some("::ffff:192.168.4.125", 8007)
+    );
+    for bad in [
+        "pbs:8007",
+        "ftp://pbs",
+        "https://",
+        "https://pbs:",
+        "https://pbs:0",
+        "https://pbs:70000",
+        "https://pbs:8007x",
+        "https://::1",
+        "https://bad host",
+        "https://[pbs]:8007",
+        "https://[fd00::7]8007",
+        "https://pbs\\x",
+        "https://[abc]:8007",
+        "https://[fd00:::7]",
+        "https://[fd00::7::1]",
+        "https://[1:2:3:4:5:6:7:8:9]",
+        "https://[1:2:3:4:5:6:7]",
+        "https://[12345::1]",
+        "https://[::ffff:1.2.3.999]",
+        "https://[fd00::7]:",
+        "https://192.168.4.999",
+        "https://192.168.4.08",
+        "https://010.0.0.1",
+        "https://[::ffff:192.168.4.08]",
+        "https://1.2.3",
+        "https://pbs..local",
+        "https://-pbs",
+        "https://pbs-.local",
+    ] {
+        assert_eq!(parts(bad), (None, None), "{bad}");
+    }
 }
 
 /// Hidden keys tick at `every_hidden`, or not at all with `false`, and tick at
@@ -929,21 +1051,52 @@ fn secret_params_hold_names() {
     assert_eq!(reads.get(), 4);
 }
 
-/// A Proxmox key opens the web interface, or toggles a layer when `calque` is set.
+/// A Proxmox key opens the web interface, or the VM's own one when it has a
+/// direct address, or toggles a layer when `calque` is set.
 #[test]
 fn pve_press_opens_the_interface_or_a_layer() {
     let src = include_str!("../../../examples/profile/scripts/pve.luau");
-    let press = |calque: Option<&str>| {
+    let press_with = |calque: Option<&str>, direct: Option<&str>| {
         let mut h = ScriptHost::new();
         let mut b = binding("pve");
         b.params.insert("hote".into(), "https://pve1:8006/".into());
         if let Some(c) = calque {
             b.params.insert("calque".into(), c.into());
         }
+        if let Some(d) = direct {
+            b.params.insert("vm".into(), "129".into());
+            b.params.insert("direct".into(), d.into());
+        }
         h.sync(&[b], &|_| Ok(src.into()), &[]);
         h.press("Main", Pos::new(0, 0), &["Main".into()]);
         h.take_effects()
     };
+    let press = |calque| press_with(calque, None);
+    let pbs = "https://192.168.4.125:8007/#pbsDashboard";
+    assert!(
+        matches!(&press_with(None, Some(pbs))[..], [Action::Open { target, .. }] if target == pbs),
+        "{:?}",
+        press_with(None, Some(pbs))
+    );
+    // Only a VM key opens it.
+    let node = {
+        let mut h = ScriptHost::new();
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), "https://pve1:8006/".into());
+        b.params.insert("noeud".into(), "pve1".into());
+        b.params.insert("direct".into(), pbs.into());
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        h.press("Main", Pos::new(0, 0), &["Main".into()]);
+        h.take_effects()
+    };
+    assert!(
+        matches!(&node[..], [Action::Open { target, .. }] if target == "https://pve1:8006"),
+        "{node:?}"
+    );
+    assert!(matches!(
+        &press_with(Some("Helpdesk"), Some(pbs))[..],
+        [Action::Layer { .. }]
+    ));
     assert!(
         matches!(&press(None)[..], [Action::Open { target, .. }] if target == "https://pve1:8006"),
         "{:?}",
@@ -1316,6 +1469,34 @@ fn pve_hidden_pace_holds_from_the_start() {
     }
 }
 
+/// A Proxmox VM key hidden while Proxmox answers red, with no hidden pace,
+/// does not check the VM directly while hidden: it asks again at once when it
+/// shows again.
+#[test]
+fn pve_hidden_key_waits_to_check_directly() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    let mut b = binding("pve");
+    b.params.insert("hote".into(), "https://pve2:8006".into());
+    b.params.insert("vm".into(), "129".into());
+    b.params
+        .insert("direct".into(), "https://192.168.4.125:8007".into());
+    h.sync(&[b], &|_| Ok(src.into()), &[]);
+    let before = h.next_request;
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 1, "asks Proxmox");
+    // Hidden before the (red) answer comes in.
+    h.set_shown(HashSet::new(), Instant::now());
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 1, "no direct check while hidden");
+    h.set_shown(HashSet::from([at]), Instant::now());
+    h.tick(Instant::now(), &[]);
+    assert_eq!(h.next_request, before + 2, "asks Proxmox again at once");
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
+}
+
 /// A press called off gets `cancel`, not `release`: nothing it would have
 /// done happens, and what `cancel` asks is ignored.
 #[test]
@@ -1518,8 +1699,9 @@ fn request_metadata_is_bounded() {
     assert_eq!(h.waiting.len(), 1);
 }
 
-/// A read-only network still sends safe reads (GET, HEAD) and answers the
-/// rest itself: what a preview needs while the deck sends the commands.
+/// A read-only network still sends safe reads (GET, HEAD, bare connections)
+/// and answers the rest itself: what a preview needs while the deck sends the
+/// commands.
 #[test]
 fn read_only_hosts_send_only_reads() {
     let port = fake_pve();
@@ -1534,9 +1716,11 @@ fn read_only_hosts_send_only_reads() {
             end,
             press = function(key)
                 net.tcp("127.0.0.1", {port}, "x", function(key, r) key.state.tcp = r.error or "envoyé" end)
+                net.connect("127.0.0.1", {port}, function(key, r) key.state.connect = r.error or "connecté" end)
             end,
             tick = function(key)
                 key.text = tostring(key.state.get) .. "|" .. tostring(key.state.post) .. "|" .. tostring(key.state.tcp)
+                    .. "|" .. tostring(key.state.connect)
             end,
         }}"#
     );
@@ -1549,7 +1733,7 @@ fn read_only_hosts_send_only_reads() {
         h.tick(Instant::now(), &[]);
         let t = text(&h).unwrap_or_else(|| "nil".into());
         if !t.contains("nil") {
-            assert_eq!(t, "200|lecture seule|lecture seule");
+            assert_eq!(t, "200|lecture seule|lecture seule|connecté");
             break;
         }
         assert!(t0.elapsed() < Duration::from_secs(5), "{t}");
@@ -1856,6 +2040,67 @@ fn pve_forgets_the_answer_of_another_token() {
     h.sync(&[binding_for("pve-b")], &|_| Ok(src.into()), &[]);
     assert_eq!(opened(&mut h), "https://pve1:8006");
     assert!(h.errors().is_empty(), "{:?}", h.errors());
+}
+
+/// A Proxmox VM key keeps the VM's name as its title when Proxmox stops
+/// answering, also with another direct address, and forgets it for another
+/// VM.
+#[test]
+fn pve_keeps_the_vm_name_when_proxmox_does_not_answer() {
+    let src = include_str!("../../../examples/profile/scripts/pve.luau");
+    let at = ("Main".to_owned(), Pos::new(0, 0));
+    let mut h = ScriptHost::new();
+    h.set_network(Network::Offline("essai".into()));
+    let binding_for = |vm: &str, direct: &str| {
+        let mut b = binding("pve");
+        b.params.insert("hote".into(), "https://pve2:8006".into());
+        b.params.insert("vm".into(), vm.into());
+        b.params.insert("direct".into(), direct.into());
+        b
+    };
+    let icon = |h: &mut ScriptHost| {
+        let t0 = Instant::now();
+        loop {
+            h.tick(Instant::now(), &[]);
+            let svg = h
+                .overlay("Main", Pos::new(0, 0))
+                .unwrap()
+                .icon
+                .clone()
+                .unwrap();
+            if !svg.contains("#6b6b6b") || t0.elapsed() > Duration::from_secs(5) {
+                return svg;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    h.sync(
+        &[binding_for("129", "https://192.168.4.125:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
+    let state: Table = h.instances[&at].key.raw_get("state").unwrap();
+    // What an earlier answer of Proxmox left.
+    state.raw_set("nom", "backups").unwrap();
+    // Neither Proxmox nor the VM answers here: red, under the VM's name.
+    let svg = icon(&mut h);
+    for part in [">backups<", "#e5484d", ">injoignable<"] {
+        assert!(svg.contains(part), "« {part} » absent de {svg}");
+    }
+    assert!(h.errors().is_empty(), "{:?}", h.errors());
+    // Another direct address: the same VM, still its name.
+    h.sync(
+        &[binding_for("129", "https://192.168.4.126:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
+    assert!(icon(&mut h).contains(">backups<"));
+    h.sync(
+        &[binding_for("130", "https://192.168.4.126:8007")],
+        &|_| Ok(src.into()),
+        &[],
+    );
+    assert!(icon(&mut h).contains(">130<"));
 }
 
 /// The weather key asks again after a reload dropped the answer it waited
