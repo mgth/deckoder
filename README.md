@@ -508,3 +508,9 @@ instance.
   LittleBigMouse et Meteroscope (de, es, it, pl, pt-BR, ja, ko, zh-CN).
 - Vérifier les définitions `.d.luau` avec luau-lsp lui-même (elles sont
   confrontées à l'API réelle par les tests, pas encore à l'analyseur).
+
+## Licence
+
+Deckoder et ses crates sont distribués sous la [licence publique générale GNU](LICENSE),
+version 3 ou, à votre choix, toute version ultérieure publiée par la Free Software
+Foundation (`GPL-3.0-or-later`).
