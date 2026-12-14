@@ -784,7 +784,7 @@ dependencies = [
 name = "deckoder-i18n"
 version = "0.1.0"
 dependencies = [
- "serde_json",
+ "mgth-i18n",
  "sys-locale",
  "tempfile",
 ]
@@ -2069,6 +2069,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mgth-i18n"
+version = "0.1.0"
+source = "git+https://github.com/mgth/mgth-toolbox.git?rev=d6fb36d530b312c23e5d5179ca61268b2c222450#d6fb36d530b312c23e5d5179ca61268b2c222450"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sys-locale",
 ]
 
 [[package]]

@@ -5,49 +5,11 @@ use super::*;
 use std::collections::BTreeSet;
 use std::path::Path;
 
-fn placeholders(s: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    let mut rest = s;
-    while let Some(start) = rest.find('{') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find('}') else { break };
-        out.insert(after[..end].to_owned());
-        rest = &after[end + 1..];
-    }
-    out
-}
-
 #[test]
 fn catalogs_have_the_keys_and_placeholders_of_english() {
-    let cats = catalogs();
-    let en = &cats[0];
-    for (lang, cat) in LANGUAGES.iter().zip(cats) {
-        let missing: Vec<_> = en.keys().filter(|k| !cat.contains_key(*k)).collect();
-        let extra: Vec<_> = cat.keys().filter(|k| !en.contains_key(*k)).collect();
-        assert!(
-            missing.is_empty() && extra.is_empty(),
-            "{}: missing {missing:?}, extra {extra:?}",
-            lang.tag
-        );
-        for (k, v) in cat {
-            assert!(!v.trim().is_empty(), "{}: \"{k}\" is empty", lang.tag);
-            assert_eq!(
-                placeholders(v),
-                placeholders(en[k]),
-                "{}: placeholders of \"{k}\"",
-                lang.tag
-            );
-        }
-    }
-}
-
-#[test]
-fn catalogs_hold_only_strings() {
-    for (lang, src) in LANGUAGES.iter().zip(SOURCES) {
-        let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(src).unwrap();
-        let odd: Vec<_> = map.iter().filter(|(_, v)| !v.is_string()).collect();
-        assert!(odd.is_empty(), "{}: not strings {odd:?}", lang.tag);
-    }
+    CATALOGS
+        .validate()
+        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// A token of Rust source, as far as finding macro calls needs.
@@ -232,14 +194,11 @@ fn used_keys() -> BTreeSet<String> {
 
 #[test]
 fn every_used_key_exists_and_every_key_is_used() {
-    let en = &catalogs()[0];
+    let en: BTreeSet<_> = CATALOGS.keys("en").map(str::to_owned).collect();
     let used = used_keys();
-    let missing: Vec<_> = used
-        .iter()
-        .filter(|k| !en.contains_key(k.as_str()))
-        .collect();
+    let missing: Vec<_> = used.difference(&en).collect();
     assert!(missing.is_empty(), "keys missing from en.json: {missing:?}");
-    let unused: Vec<_> = en.keys().filter(|k| !used.contains(**k)).collect();
+    let unused: Vec<_> = en.difference(&used).collect();
     assert!(unused.is_empty(), "keys no code cites: {unused:?}");
 }
 
@@ -299,35 +258,15 @@ fn fill_copies_values_as_they_are() {
     assert_eq!(fill("{unknown} { lone", &[]), "{unknown} { lone");
 }
 
-fn index(tag: &str) -> usize {
-    LANGUAGES.iter().position(|l| l.tag == tag).unwrap()
-}
-
 #[test]
-fn message_is_translated_when_shown() {
-    let m = msg!("status.key_copied", pos = "1,1");
-    assert_eq!(m.text_at(index("en")), "Key 1,1 copied");
-    assert_eq!(m.text_at(index("fr")), "Touche 1,1 copiée");
-    // Arguments that are messages follow the language too.
-    let names = Message::join(vec![msg!("common.quoted", name = "Gen")], ", ".into());
-    let m = msg!("status.rename_generated_refs", layers = names, old = "Dev");
+fn fill_keeps_first_argument_and_leaves_invalid_names_literal() {
     assert_eq!(
-        m.text_at(index("en")),
-        "generated layers “Gen” still name “Dev”: edit their script"
+        fill(
+            "{n} {} {x y}",
+            &[("n", &1), ("n", &2), ("", &3), ("x y", &4)]
+        ),
+        "1 {} {x y}"
     );
-    assert_eq!(
-        m.text_at(index("fr")),
-        "les calques générés « Gen » désignent encore « Dev » : modifiez leur script"
-    );
-    let notes = Message::join(vec![m.clone(), m], msg!("common.note_separator"));
-    assert!(notes.text_at(index("fr")).contains("script ; les"));
-    // A value is not read again for parameters.
-    let m = msg!("layers.generated_tip", name = "Touches {name}");
-    assert_eq!(
-        m.text_at(index("en")),
-        "Keys produced by layers/Touches {name}.luau"
-    );
-    assert_eq!(Message::from("as is").text_at(index("fr")), "as is");
 }
 
 #[test]

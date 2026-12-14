@@ -19,11 +19,12 @@
 //! entry in [`LANGUAGES`] and, at the same index, its `include_str!` in
 //! `SOURCES`.
 
+use mgth_i18n::Catalogs;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::fmt::Display;
+use std::fmt::{Display, from_fn};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A language on offer: its BCP 47 tag and its name written in itself, the way
@@ -53,31 +54,10 @@ const SOURCES: [&str; LANGUAGES.len()] = [
     include_str!("../locales/fr.json"),
 ];
 
-type Catalog = HashMap<&'static str, &'static str>;
-
-fn catalogs() -> &'static [Catalog] {
-    static PARSED: OnceLock<Vec<Catalog>> = OnceLock::new();
-    PARSED.get_or_init(|| {
-        SOURCES
-            .iter()
-            .zip(LANGUAGES)
-            .map(|(src, lang)| {
-                let map: serde_json::Map<String, serde_json::Value> = serde_json::from_str(src)
-                    .unwrap_or_else(|e| panic!("catalogue {}.json: {e}", lang.tag));
-                map.into_iter()
-                    .filter_map(|(k, v)| {
-                        let v = v.as_str()?.to_owned();
-                        // Parsed once, kept for the life of the process.
-                        Some((
-                            &*Box::leak(k.into_boxed_str()),
-                            &*Box::leak(v.into_boxed_str()),
-                        ))
-                    })
-                    .collect()
-            })
-            .collect()
-    })
-}
+static CATALOGS: LazyLock<Catalogs> = LazyLock::new(|| {
+    let sources: [_; LANGUAGES.len()] = std::array::from_fn(|i| (LANGUAGES[i].tag, SOURCES[i]));
+    Catalogs::from_json(LANGUAGES[0].tag, &sources).expect("invalid translation catalogs")
+});
 
 /// Index in [`LANGUAGES`] of the language `tr` reads.
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
@@ -292,48 +272,25 @@ pub fn tr(key: &'static str) -> &'static str {
 
 /// [`tr`] in the language of index `lang` in [`LANGUAGES`].
 fn tr_at(lang: usize, key: &'static str) -> &'static str {
-    let cats = catalogs();
-    cats[lang]
-        .get(key)
-        .or_else(|| cats[0].get(key))
-        .copied()
-        .unwrap_or(key)
+    CATALOGS.tr(LANGUAGES[lang].tag, key)
 }
 
-/// Replaces the named parameters `{name}` of `template`.
+/// Replaces the named parameters `{name}` of `template`, with the first
+/// argument winning when a name is repeated. Inserted values, unknown
+/// parameters and unmatched braces stay literal. Names are case-sensitive,
+/// nonempty and contain no whitespace or braces.
 pub fn fill(template: &str, args: &[(&str, &dyn Display)]) -> String {
-    fill_with(template, |name| {
-        args.iter()
-            .find(|(n, _)| *n == name)
-            .map(|(_, v)| v.to_string())
-    })
-}
-
-/// One pass over `template`: an inserted value is copied as it is, never read
-/// again for parameters (a layer named `Keys {count}` stays so). A `{name}`
-/// without a value, or a lone brace, is kept.
-fn fill_with(template: &str, mut value: impl FnMut(&str) -> Option<String>) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find(['{', '}']) {
-            Some(end) if after.as_bytes()[end] == b'}' => {
-                match value(&after[..end]) {
-                    Some(v) => out.push_str(&v),
-                    None => out.push_str(&rest[start..start + end + 2]),
-                }
-                rest = &after[end + 1..];
-            }
-            _ => {
-                out.push('{');
-                rest = after;
-            }
-        }
+    let has_duplicates = args
+        .iter()
+        .enumerate()
+        .any(|(i, (name, _))| args[..i].iter().any(|(earlier, _)| earlier == name));
+    if has_duplicates {
+        // The shared formatter uses the last matching argument.
+        let reversed: Vec<_> = args.iter().rev().copied().collect();
+        mgth_i18n::fill(template, &reversed)
+    } else {
+        mgth_i18n::fill(template, args)
     }
-    out.push_str(rest);
-    out
 }
 
 /// A text kept as a catalogue key and its arguments, translated each time it
@@ -372,11 +329,22 @@ impl Message {
     fn text_at(&self, lang: usize) -> String {
         match self {
             Self::Text(t) => t.clone(),
-            Self::Key { key, args } => fill_with(tr_at(lang, key), |name| {
-                args.iter()
-                    .find(|(n, _)| *n == name)
-                    .map(|(_, m)| m.text_at(lang))
-            }),
+            Self::Key { key, args } => {
+                // Reverse the arguments so the first still wins for duplicates.
+                // Each nested message is rendered only if a parameter uses it.
+                let values: Vec<_> = args
+                    .iter()
+                    .rev()
+                    .map(|(name, message)| {
+                        (*name, from_fn(move |f| f.write_str(&message.text_at(lang))))
+                    })
+                    .collect();
+                let args: Vec<_> = values
+                    .iter()
+                    .map(|(name, value)| (*name, value as &dyn Display))
+                    .collect();
+                mgth_i18n::fill(tr_at(lang, key), &args)
+            }
             Self::Join { items, separator } => items
                 .iter()
                 .map(|m| m.text_at(lang))
