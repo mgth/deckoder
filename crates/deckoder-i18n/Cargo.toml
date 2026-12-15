@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "d6fb36d530b312c23e5d5179ca61268b2c222450" }
+mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "1547da1c2665dd8957be49cba4afceee027e5078" }
 sys-locale.workspace = true
 
 [dev-dependencies]
