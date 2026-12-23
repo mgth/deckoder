@@ -1,5 +1,5 @@
 //! Desktop notions shared by the model, the engine and the platform: audio
-//! devices, volume changes, windows.
+//! devices, volume changes, windows, sleep inhibitors.
 
 use std::fmt;
 use std::str::FromStr;
@@ -125,6 +125,16 @@ impl WindowInfo {
             n == p || n.rsplit('.').next() == Some(p.as_str())
         })
     }
+}
+
+/// A program that keeps the computer from going to sleep (suspend), in the
+/// order the desktop reports them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SleepInhibitor {
+    /// The program's name, e.g. `firefox`.
+    pub app: String,
+    /// Why it blocks, as the program says it: « Lecture vidéo en cours ».
+    pub reason: String,
 }
 
 #[cfg(test)]

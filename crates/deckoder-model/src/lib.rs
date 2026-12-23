@@ -25,4 +25,4 @@ pub use profile::{
 };
 pub use save::{layer_to_toml, new_file_permissions, settings_to_toml, write_atomic};
 pub use stack::{Cell, LayerStack};
-pub use system::{AudioDevice, ParseVolumeError, VolumeChange, WindowInfo};
+pub use system::{AudioDevice, ParseVolumeError, SleepInhibitor, VolumeChange, WindowInfo};

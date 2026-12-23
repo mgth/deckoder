@@ -287,6 +287,100 @@ fn desktop_api_queues_actions_and_reads_state() {
     assert!(h.error("Main", Pos::new(0, 0)).unwrap().contains("fort"));
 }
 
+/// The example sleep key: grey while unknown, green when sleep is allowed,
+/// red with the first blocking program otherwise.
+#[test]
+fn sleep_key_shows_the_first_inhibitor() {
+    use std::cell::RefCell;
+    let state: Rc<RefCell<Option<Vec<SleepInhibitor>>>> = Rc::default();
+    let mut h = ScriptHost::new();
+    let s = state.clone();
+    h.set_sleep_query(Box::new(move || s.borrow().clone()));
+    let src = include_str!("../../../examples/profile/scripts/veille.luau");
+    h.sync(&[binding("veille")], &|_| Ok(src.into()), &[]);
+    let mut show = |list: Option<Vec<SleepInhibitor>>| {
+        *state.borrow_mut() = list;
+        let now = Instant::now();
+        h.tick_all_soon(now);
+        h.tick(now, &[]);
+        assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+        h.overlay("Main", Pos::new(0, 0))
+            .unwrap()
+            .icon
+            .clone()
+            .unwrap()
+    };
+    let has = |svg: &str, parts: &[&str]| {
+        for p in parts {
+            assert!(svg.contains(p), "« {p} » absent de {svg}");
+        }
+    };
+    let app = |name: &str| SleepInhibitor {
+        app: name.into(),
+        reason: "Lecture".into(),
+    };
+    has(&show(None), &[">Veille<", "#6b6b6b", ">?<"]);
+    has(&show(Some(vec![])), &["#2fbf5b", ">autorisée<"]);
+    has(
+        &show(Some(vec![app("firefox")])),
+        &["#e5484d", ">firefox<", ">bloque<"],
+    );
+    let svg = show(Some(vec![
+        app("claude-desktop"),
+        app("firefox"),
+        app("mpv"),
+    ]));
+    // A long name goes on two lines, cut after its dash.
+    has(&svg, &[">claude-<", ">desktop<", ">+ 2 autres<"]);
+    assert!(!svg.contains("firefox"), "only the first one: {svg}");
+    // Each other program counts once.
+    let svg = show(Some(vec![app("vlc"), app("firefox"), app("firefox")]));
+    has(&svg, &[">vlc<", ">+ 1 autre<"]);
+    has(&show(Some(vec![app("vlc"), app("vlc")])), &[">bloque<"]);
+    // A long name is shortened rather than overflowing the key.
+    let svg = show(Some(vec![app("un-programme-au-nom-vraiment-très-long")]));
+    assert!(svg.contains("…<"), "{svg}");
+}
+
+/// A long title shrinks, then is cut, rather than going under the light.
+#[test]
+fn sleep_key_title_stops_before_the_light() {
+    let title = |t: &str| {
+        let mut h = ScriptHost::new();
+        let src = include_str!("../../../examples/profile/scripts/veille.luau");
+        let mut b = binding("veille");
+        b.params
+            .insert("titre".into(), toml::Value::String(t.into()));
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        let now = Instant::now();
+        h.tick_all_soon(now);
+        h.tick(now, &[]);
+        assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+        let svg = h.overlay("Main", Pos::new(0, 0)).unwrap().icon.clone();
+        let svg = svg.unwrap();
+        // The title is the first text of the key.
+        let (_, rest) = svg.split_once("font-size=\"").unwrap();
+        let (size, rest) = rest.split_once('"').unwrap();
+        let (_, rest) = rest.split_once('>').unwrap();
+        let (text, _) = rest.split_once('<').unwrap();
+        (size.parse::<f64>().unwrap(), text.to_owned())
+    };
+    assert_eq!(title("Veille"), (18.0, "Veille".into()));
+    let (size, text) = title("Mise en veille");
+    assert_eq!(text, "Mise en veille");
+    assert!(size < 10.0, "{size}");
+    // Capitals are wider: 82 units at size 18 in Noto Sans, for 72 available.
+    let (size, text) = title("SOMMEIL");
+    assert_eq!(text, "SOMMEIL");
+    assert!(size < 15.0, "{size}");
+    let (size, text) = title("Mise en veille de l'ordinateur à l'étage");
+    assert_eq!(size, 9.0);
+    assert!(text.starts_with("Mise en") && text.ends_with('…'), "{text}");
+    // Cut between characters, not inside one.
+    let (_, text) = title(&"É".repeat(20));
+    assert_eq!(text, "ÉÉÉÉÉÉ…");
+}
+
 const SITE: &str = r#"
 return {
     button = {

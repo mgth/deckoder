@@ -76,7 +76,7 @@ fn follow(conn: Connection, iter: MessageIterator, tx: Sender<bool>, send: bool)
     let signalled = Arc::new(AtomicBool::new(false));
     let locked = match get_active(&conn) {
         Ok(active) => active,
-        Err(e) if no_locker(&e) => {
+        Err(e) if no_service(&e) => {
             tracing::info!("pas de verrouillage d'écran sur le bus de session ({e})");
             false
         }
@@ -93,7 +93,7 @@ fn follow(conn: Connection, iter: MessageIterator, tx: Sender<bool>, send: bool)
                         }
                         let state = match get_active(&conn) {
                             Ok(active) => active,
-                            Err(e) if no_locker(&e) => false,
+                            Err(e) if no_service(&e) => false,
                             Err(_) => continue,
                         };
                         if !signalled.load(Ordering::SeqCst) {
@@ -137,8 +137,8 @@ fn get_active(conn: &Connection) -> zbus::Result<bool> {
         .and_then(|r| r.body().deserialize())
 }
 
-/// Whether the error says that no screen locker is on the bus.
-fn no_locker(e: &zbus::Error) -> bool {
+/// Whether the error says that the service called is not on the bus.
+pub(crate) fn no_service(e: &zbus::Error) -> bool {
     const NAMES: [&str; 2] = [
         "org.freedesktop.DBus.Error.ServiceUnknown",
         "org.freedesktop.DBus.Error.NameHasNoOwner",

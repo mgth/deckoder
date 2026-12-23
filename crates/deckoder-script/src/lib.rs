@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 use deckoder_model::{
     Action, Appearance, AudioDevice, Color, LaunchMode, LayerOp, Pos, SCRIPT_EXT, SCRIPTS_DIR,
-    TextPosition, VolumeChange, WindowInfo,
+    SleepInhibitor, TextPosition, VolumeChange, WindowInfo,
 };
 use mlua::{Function, Lua, LuaSerdeExt, LuaString, Table, Value, VmState};
 
@@ -110,6 +110,7 @@ struct Shared {
     /// The window that has the focus.
     window: RefCell<Option<WindowInfo>>,
     volume: RefCell<Option<VolumeQuery>>,
+    sleep: RefCell<Option<SleepQuery>>,
     /// Network requests asked for during the current call, with their callback.
     requests: RefCell<Vec<(Asked, Function)>>,
     /// What the current call may still ask of the network.
@@ -186,6 +187,10 @@ struct Waiting {
 pub type SecretReader = Box<dyn Fn(&str) -> Result<Option<String>, String>>;
 
 pub type VolumeQuery = Box<dyn Fn(AudioDevice) -> Option<(f32, bool)>>;
+
+/// Reads what keeps the computer from going to sleep, for
+/// `deck.sleep_inhibitors`: `None` while unknown.
+pub type SleepQuery = Box<dyn Fn() -> Option<Vec<SleepInhibitor>>>;
 
 struct Module {
     source: String,
@@ -782,6 +787,11 @@ impl ScriptHost {
     /// How `deck.volume()` reads the volume.
     pub fn set_volume_query(&self, q: VolumeQuery) {
         *self.shared.volume.borrow_mut() = Some(q);
+    }
+
+    /// How `deck.sleep_inhibitors()` reads what keeps the computer awake.
+    pub fn set_sleep_query(&self, q: SleepQuery) {
+        *self.shared.sleep.borrow_mut() = Some(q);
     }
 
     /// When the next tick is due.
@@ -1486,6 +1496,24 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
                 Some((level, muted)) => (Some(level), Some(muted)),
                 None => (None, None),
             })
+        })?,
+    )?;
+    let s = shared.clone();
+    deck.raw_set(
+        "sleep_inhibitors",
+        lua.create_function(move |lua, ()| {
+            let q = s.sleep.borrow();
+            let Some(list) = q.as_ref().and_then(|q| q()) else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            for i in list {
+                let e = lua.create_table()?;
+                e.raw_set("app", i.app)?;
+                e.raw_set("reason", i.reason)?;
+                t.raw_push(e)?;
+            }
+            Ok(Value::Table(t))
         })?,
     )?;
     let s = shared.clone();
