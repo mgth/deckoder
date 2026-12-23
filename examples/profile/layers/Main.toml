@@ -55,3 +55,8 @@ action = { type = "launch", program = "libreoffice", args = ["--writer"] }
 [buttons."3,8"]
 icon = "libreoffice-calc"
 action = { type = "launch", program = "libreoffice", args = ["--calc"] }
+
+# Voyant de mise en veille (scripts/veille.luau) : vert si elle est autorisée,
+# rouge avec le nom du premier programme qui la bloque.
+[buttons."2,6"]
+script = "veille"

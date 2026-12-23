@@ -287,6 +287,61 @@ fn desktop_api_queues_actions_and_reads_state() {
     assert!(h.error("Main", Pos::new(0, 0)).unwrap().contains("fort"));
 }
 
+/// The example sleep key: grey while unknown, green when sleep is allowed,
+/// red with the first blocking program otherwise.
+#[test]
+fn sleep_key_shows_the_first_inhibitor() {
+    use std::cell::RefCell;
+    let state: Rc<RefCell<Option<Vec<SleepInhibitor>>>> = Rc::default();
+    let mut h = ScriptHost::new();
+    let s = state.clone();
+    h.set_sleep_query(Box::new(move || s.borrow().clone()));
+    let src = include_str!("../../../examples/profile/scripts/veille.luau");
+    h.sync(&[binding("veille")], &|_| Ok(src.into()), &[]);
+    let mut show = |list: Option<Vec<SleepInhibitor>>| {
+        *state.borrow_mut() = list;
+        let now = Instant::now();
+        h.tick_all_soon(now);
+        h.tick(now, &[]);
+        assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+        h.overlay("Main", Pos::new(0, 0))
+            .unwrap()
+            .icon
+            .clone()
+            .unwrap()
+    };
+    let has = |svg: &str, parts: &[&str]| {
+        for p in parts {
+            assert!(svg.contains(p), "« {p} » absent de {svg}");
+        }
+    };
+    let app = |name: &str| SleepInhibitor {
+        app: name.into(),
+        reason: "Lecture".into(),
+    };
+    has(&show(None), &[">Veille<", "#6b6b6b", ">?<"]);
+    has(&show(Some(vec![])), &["#2fbf5b", ">autorisée<"]);
+    has(
+        &show(Some(vec![app("firefox")])),
+        &["#e5484d", ">firefox<", ">bloque<"],
+    );
+    let svg = show(Some(vec![
+        app("claude-desktop"),
+        app("firefox"),
+        app("mpv"),
+    ]));
+    // A long name goes on two lines, cut after its dash.
+    has(&svg, &[">claude-<", ">desktop<", ">+ 2 autres<"]);
+    assert!(!svg.contains("firefox"), "only the first one: {svg}");
+    // Each other program counts once.
+    let svg = show(Some(vec![app("vlc"), app("firefox"), app("firefox")]));
+    has(&svg, &[">vlc<", ">+ 1 autre<"]);
+    has(&show(Some(vec![app("vlc"), app("vlc")])), &[">bloque<"]);
+    // A long name is shortened rather than overflowing the key.
+    let svg = show(Some(vec![app("un-programme-au-nom-vraiment-très-long")]));
+    assert!(svg.contains("…<"), "{svg}");
+}
+
 const SITE: &str = r#"
 return {
     button = {

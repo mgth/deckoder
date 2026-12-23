@@ -1,9 +1,11 @@
 //! Services the engine needs from the operating system: programs, windows
-//! (KWin), keystrokes (uinput), audio (PipeWire) and the session lock.
+//! (KWin), keystrokes (uinput), audio (PipeWire), the session lock and sleep
+//! inhibitors.
 
 pub mod audio;
 pub mod keys;
 pub mod kwin;
+pub mod power;
 pub mod secrets;
 pub mod session;
 
@@ -12,7 +14,7 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deckoder_model::{AudioDevice, LaunchMode, VolumeChange};
+use deckoder_model::{AudioDevice, LaunchMode, SleepInhibitor, VolumeChange};
 
 pub use audio::Volume;
 pub use keys::Layout;
@@ -57,6 +59,11 @@ pub trait Platform: Send {
     fn secret(&self, name: &str) -> Result<Option<String>, String> {
         secrets::get(name)
     }
+    /// The programs that keep the computer from going to sleep, the first one
+    /// first; `None` while unknown. Reading changes nothing.
+    fn sleep_inhibitors(&self) -> Option<Vec<SleepInhibitor>> {
+        power::inhibitors()
+    }
 }
 
 impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
@@ -80,6 +87,9 @@ impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
     }
     fn secret(&self, name: &str) -> Result<Option<String>, String> {
         (**self).secret(name)
+    }
+    fn sleep_inhibitors(&self) -> Option<Vec<SleepInhibitor>> {
+        (**self).sleep_inhibitors()
     }
 }
 

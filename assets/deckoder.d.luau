@@ -50,6 +50,13 @@ declare extern type Window with
 	pid: number
 end
 
+declare extern type SleepInhibitor with
+	--- Nom du programme : « firefox ».
+	app: string
+	--- Raison donnée par le programme : « Lecture vidéo en cours ».
+	reason: string
+end
+
 declare deck: {
 	show: (layer: string) -> (),
 	hide: (layer: string) -> (),
@@ -74,6 +81,9 @@ declare deck: {
 	set_volume: (change: string, device: AudioDevice?) -> (),
 	--- La fenêtre active, ou nil.
 	window: () -> Window?,
+	--- Ce qui empêche la mise en veille, le premier d'abord : vide si elle est
+	--- autorisée, nil tant que l'état est inconnu.
+	sleep_inhibitors: () -> { SleepInhibitor }?,
 }
 
 type HttpRequest = {

@@ -197,6 +197,7 @@ s'en sert pour son voyant et ses barres.
 | `deck.volume(dev?)` | niveau (1.0 = 100 %) et coupure de `"output"` (défaut) ou `"input"` |
 | `deck.set_volume("+5%", dev?)` | change le volume, comme l'action `volume` |
 | `deck.window()` | fenêtre active : `class`, `desktop_file`, `title`, `pid`, ou `nil` |
+| `deck.sleep_inhibitors()` | programmes qui empêchent la mise en veille, le premier d'abord (`app`, `reason`) : vide si elle est autorisée, `nil` si l'état est inconnu |
 | `deck.now()` | secondes écoulées, à virgule |
 
 La bibliothèque standard de Luau est disponible (`string`, `math`, `table`,
@@ -217,7 +218,15 @@ du cluster : nœuds en ligne et VM de `vms` démarrées ; avec une adresse
 directe (`direct`, l'interface du service de la VM), un voyant rouge est
 vérifié auprès de la VM elle-même, et un appui ouvre cette adresse ; un appui
 peut aussi afficher un calque (`calque`) ; en pause quand la touche
-est cachée).
+est cachée), `veille` (voyant vert si la mise en veille est autorisée, rouge
+avec le nom du premier programme qui la bloque).
+
+`deck.sleep_inhibitors()` réunit les blocages de la gestion de l'énergie de
+KDE (lecture vidéo ou audio, présentation…) qui empêchent la mise en veille, et
+les verrous `block` de systemd-logind sur `sleep` ou `idle`
+(`systemd-inhibit --what=sleep`) ; les verrous `delay`, qui ne font que
+retarder la veille, ne comptent pas. Le démon interroge le bus toutes les deux
+secondes tant qu'une touche lit cet état.
 
 ### Réseau
 

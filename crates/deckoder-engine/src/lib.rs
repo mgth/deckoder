@@ -185,6 +185,8 @@ impl Engine {
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let p = platform.clone();
+        scripts.set_sleep_query(Box::new(move || p.sleep_inhibitors()));
+        let p = platform.clone();
         scripts.set_secret_reader(Box::new(move |name| p.secret(name)));
         if let Some(stop) = &stop {
             scripts.set_stop(stop.clone());
