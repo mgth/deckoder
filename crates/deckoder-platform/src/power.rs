@@ -320,11 +320,9 @@ fn merge(kde: Vec<SleepInhibitor>, logind: Vec<SleepInhibitor>) -> Vec<SleepInhi
     all
 }
 
-/// A program path becomes its file name: `/usr/lib/claude-desktop/claude-desktop`
-/// → `claude-desktop`.
+/// A program and its reason, as a source reports them.
 fn inhibitor(app: &str, reason: &str) -> SleepInhibitor {
-    let app = app.trim();
-    let name = app.rsplit('/').find(|s| !s.is_empty()).unwrap_or(app);
+    let name = program_name(app.trim());
     SleepInhibitor {
         app: if name.is_empty() {
             "?".into()
@@ -333,6 +331,25 @@ fn inhibitor(app: &str, reason: &str) -> SleepInhibitor {
         },
         reason: reason.trim().to_owned(),
     }
+}
+
+/// The name to show for what a source calls the program. The path of an
+/// executable becomes its file name: `/usr/lib/claude-desktop/claude-desktop`
+/// → `claude-desktop`. Without `--who`, `systemd-inhibit` gives its whole
+/// command line: only the executable, its first word, is a path to shorten,
+/// never the arguments. Anything else is kept as it is: `rsync -a home/ /mnt/`,
+/// « Lecture audio/vidéo ».
+fn program_name(app: &str) -> &str {
+    if !["/", "./", "../"].iter().any(|p| app.starts_with(p)) {
+        return app;
+    }
+    // The path itself may have spaces: `/opt/My App/app`.
+    let path = if std::path::Path::new(app).is_file() {
+        app
+    } else {
+        app.split_whitespace().next().unwrap_or(app)
+    };
+    path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
 }
 
 #[cfg(test)]
@@ -423,6 +440,33 @@ mod tests {
         assert_eq!(got, vec![a, b, inhibitor("x", "")]);
         assert_eq!(inhibitor("", "").app, "?");
         assert_eq!(inhibitor("/usr/bin/mpv/", "").app, "mpv");
+    }
+
+    /// The arguments of a command line are not the program, whatever paths and
+    /// addresses they hold.
+    #[test]
+    fn command_lines_and_labels_keep_the_program() {
+        for (given, shown) in [
+            ("rsync -a home/ /mnt/backup/", "rsync -a home/ /mnt/backup/"),
+            ("/usr/bin/rsync -a home/ /mnt/backup/", "rsync"),
+            ("./sauver.sh /mnt/backup", "sauver.sh"),
+            (
+                "curl https://example.org/a/b",
+                "curl https://example.org/a/b",
+            ),
+            ("Lecture audio/vidéo", "Lecture audio/vidéo"),
+            ("firefox", "firefox"),
+        ] {
+            assert_eq!(inhibitor(given, "").app, shown, "{given}");
+        }
+        // An executable whose path has spaces, without arguments.
+        let dir = std::env::temp_dir().join(format!("deckoder veille {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("mon app");
+        std::fs::write(&exe, "").unwrap();
+        let got = inhibitor(exe.to_str().unwrap(), "").app;
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got, "mon app");
     }
 
     /// A source that fails never makes sleep look allowed, but does not hide
