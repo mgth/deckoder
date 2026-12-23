@@ -369,9 +369,16 @@ fn sleep_key_title_stops_before_the_light() {
     let (size, text) = title("Mise en veille");
     assert_eq!(text, "Mise en veille");
     assert!(size < 10.0, "{size}");
+    // Capitals are wider: 82 units at size 18 in Noto Sans, for 72 available.
+    let (size, text) = title("SOMMEIL");
+    assert_eq!(text, "SOMMEIL");
+    assert!(size < 15.0, "{size}");
     let (size, text) = title("Mise en veille de l'ordinateur à l'étage");
-    assert_eq!((size, text.chars().count()), (9.0, 14));
-    assert!(text.ends_with('…'), "{text}");
+    assert_eq!(size, 9.0);
+    assert!(text.starts_with("Mise en") && text.ends_with('…'), "{text}");
+    // Cut between characters, not inside one.
+    let (_, text) = title(&"É".repeat(20));
+    assert_eq!(text, "ÉÉÉÉÉÉ…");
 }
 
 const SITE: &str = r#"

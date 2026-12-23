@@ -75,13 +75,43 @@ local function autres(n)
     return "+ " .. n .. (if n > 1 then " autres" else " autre")
 end
 
+-- Largeur d'un caractère, en fraction de la taille du texte : majorée, pour
+-- Noto Sans comme pour DejaVu Sans.
+local function largeur(code)
+    if code >= 0x2E80 then
+        return 1.4 -- idéogrammes, émojis
+    elseif code >= 0x80 then
+        return if code >= 0xE0 and code <= 0xFF and code ~= 0xE6 then 0.65 else 1.05
+    end
+    local c = string.char(code)
+    if string.find("ijlI.,:;' ", c, 1, true) then
+        return 0.36
+    elseif string.find("MWm@%", c, 1, true) then
+        return 1
+    elseif string.find(c, "[%uw+=<>~#&^]") then
+        return 0.84
+    end
+    return 0.65
+end
+
 -- Le titre, qui rapetisse puis est coupé pour s'arrêter avant le voyant.
 local function titre_ajuste(titre)
-    local n = utf8.len(titre) or #titre
-    local taille = math.clamp(72 / (0.55 * math.max(n, 1)), 9, 18)
-    local max = math.floor(72 / (0.55 * taille) + 0.01)
-    if n > max then
-        titre = string.sub(titre, 1, (utf8.offset(titre, max) or max) - 1) .. "…"
+    local place = 72
+    local total = 0
+    for _, code in utf8.codes(titre) do
+        total += largeur(code)
+    end
+    local taille = math.clamp(place / math.max(total, 1), 9, 18)
+    if total * taille > place + 0.01 then
+        local reste, fin = place / taille - largeur(0x2026), 0
+        for i, code in utf8.codes(titre) do
+            reste -= largeur(code)
+            if reste < 0 then
+                break
+            end
+            fin = i + #utf8.char(code) - 1
+        end
+        titre = string.sub(titre, 1, fin) .. "…"
     end
     return texte(8, 27, taille, "#ffffff", titre)
 end
