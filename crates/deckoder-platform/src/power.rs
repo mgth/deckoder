@@ -336,21 +336,28 @@ fn inhibitor(app: &str, reason: &str) -> SleepInhibitor {
 /// The name to show for what a source calls the program. The path of an
 /// executable becomes its file name: `/usr/lib/claude-desktop/claude-desktop`
 /// → `claude-desktop`. Without `--who`, `systemd-inhibit` gives its whole
-/// command line: only the executable, its first word, is a path to shorten,
-/// never the arguments. Anything else is kept as it is: `rsync -a home/ /mnt/`,
-/// « Lecture audio/vidéo ».
+/// command line, unquoted: the path then ends at the first space that leaves
+/// the name of a file, and the arguments go. When that cannot be told (a path
+/// relative to a directory unknown here, a file not seen from here), and for
+/// anything that is not a path, the text is kept as it is.
 fn program_name(app: &str) -> &str {
-    if !["/", "./", "../"].iter().any(|p| app.starts_with(p)) {
+    let absolute = app.starts_with('/');
+    if !absolute && !app.starts_with("./") && !app.starts_with("../") {
         return app;
     }
-    // The path itself may have spaces, `/opt/My App/app --hidden`: it ends at
-    // the first space that leaves the name of a file, else at the first one.
-    let path = app
-        .match_indices(' ')
-        .map(|(i, _)| &app[..i])
-        .chain([app])
-        .find(|p| std::path::Path::new(p).is_file())
-        .unwrap_or_else(|| app.split_whitespace().next().unwrap_or(app));
+    let path = if !app.contains(' ') {
+        app
+    } else {
+        let file = app
+            .match_indices(' ')
+            .map(|(i, _)| &app[..i])
+            .chain([app])
+            .find(|p| absolute && std::path::Path::new(p).is_file());
+        match file {
+            Some(p) => p,
+            None => return app,
+        }
+    };
     path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
 }
 
@@ -450,8 +457,20 @@ mod tests {
     fn command_lines_and_labels_keep_the_program() {
         for (given, shown) in [
             ("rsync -a home/ /mnt/backup/", "rsync -a home/ /mnt/backup/"),
-            ("/usr/bin/rsync -a home/ /mnt/backup/", "rsync"),
-            ("./sauver.sh /mnt/backup", "sauver.sh"),
+            ("/bin/sh -c true /mnt/backup/", "sh"),
+            ("./sauver.sh", "sauver.sh"),
+            // The program of a sandbox: not a file here.
+            ("/absent/bin/lecteur", "lecteur"),
+            // Where the path ends cannot be told.
+            (
+                "./My Tools/sauver /mnt/backup/",
+                "./My Tools/sauver /mnt/backup/",
+            ),
+            ("../My Tools/sauver", "../My Tools/sauver"),
+            (
+                "/absent/My Tools/sauver /mnt/backup/",
+                "/absent/My Tools/sauver /mnt/backup/",
+            ),
             (
                 "curl https://example.org/a/b",
                 "curl https://example.org/a/b",
