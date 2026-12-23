@@ -17,14 +17,16 @@ use deckoder_model::SleepInhibitor;
 use zbus::blocking::Connection;
 use zbus::zvariant::OwnedValue;
 
+use crate::session::no_service;
+
 /// How often the bus is asked while the state is read.
 const POLL: Duration = Duration::from_secs(2);
 /// Nobody read the state for this long: the thread stops asking.
 const IDLE: Duration = Duration::from_secs(30);
 /// Longest wait for one answer of the bus.
 const TIMEOUT: Duration = Duration::from_secs(2);
-/// The first reader waits this long at most for the first answer, so that a
-/// key does not show « unknown » for a whole [`POLL`].
+/// The reader that starts the thread or wakes it up waits this long at most for
+/// its answer, so that a key does not show « unknown » until its next reading.
 const FIRST_WAIT: Duration = Duration::from_millis(150);
 
 const POWERDEVIL: &str = "org.kde.Solid.PowerManagement";
@@ -42,66 +44,121 @@ type PolicyInhibition = (String, String, String, String, u32);
 /// logind's `ListInhibitors`: `(what, who, why, mode, uid, pid)`.
 type LogindInhibitor = (String, String, String, String, u32, u32);
 
-#[derive(Default)]
+/// The last answer of the bus, shared by the readers and the thread that asks.
 struct Watch {
+    state: Mutex<State>,
+    /// Told when an answer comes, and when a reader wakes the thread up.
+    changed: Condvar,
+    poll: Duration,
+    idle: Duration,
+    first_wait: Duration,
+}
+
+struct State {
     /// The thread runs.
     started: bool,
+    /// Nobody reads any more: the thread sleeps until a reader clears this.
+    resting: bool,
+    /// The thread has asked since it started or woke up.
+    answered: bool,
     last_read: Option<Instant>,
     /// The last answer; `None` while unknown.
     value: Option<Vec<SleepInhibitor>>,
 }
 
-static WATCH: Mutex<Watch> = Mutex::new(Watch {
-    started: false,
-    last_read: None,
-    value: None,
-});
-/// Told when an answer comes.
-static ANSWERED: Condvar = Condvar::new();
+static WATCH: Watch = Watch::new(POLL, IDLE, FIRST_WAIT);
 
 /// The programs that keep the computer awake now, the first one first: empty
 /// when sleep is allowed, `None` while unknown (no answer yet, no power
-/// management on the bus).
+/// management on the bus, or a service that fails while the others report
+/// nothing).
 pub fn inhibitors() -> Option<Vec<SleepInhibitor>> {
-    let mut w = WATCH.lock().unwrap();
-    w.last_read = Some(Instant::now());
-    if !w.started {
-        let spawned = std::thread::Builder::new()
-            .name("veille".into())
-            .spawn(follow);
-        match spawned {
-            Ok(_) => {
-                w.started = true;
-                w = ANSWERED
-                    .wait_timeout_while(w, FIRST_WAIT, |w| w.value.is_none())
-                    .unwrap()
-                    .0;
-            }
-            Err(e) => tracing::error!("veille : {e}"),
-        }
-    }
-    w.value.clone()
+    WATCH.read(|| {
+        let mut buses = Buses::default();
+        move || buses.ask()
+    })
 }
 
-/// Asks the bus while the state is read, and keeps the answer for [`inhibitors`].
-fn follow() {
-    let mut buses = Buses::default();
-    loop {
-        let wanted = WATCH
-            .lock()
-            .unwrap()
-            .last_read
-            .is_some_and(|t| t.elapsed() < IDLE);
-        if wanted {
-            let value = buses.ask();
-            WATCH.lock().unwrap().value = value;
-            ANSWERED.notify_all();
-        } else {
-            // Stale once nobody follows it: the next reader waits for a fresh one.
-            WATCH.lock().unwrap().value = None;
+impl Watch {
+    const fn new(poll: Duration, idle: Duration, first_wait: Duration) -> Self {
+        Self {
+            state: Mutex::new(State {
+                started: false,
+                resting: false,
+                answered: false,
+                last_read: None,
+                value: None,
+            }),
+            changed: Condvar::new(),
+            poll,
+            idle,
+            first_wait,
         }
-        std::thread::sleep(POLL);
     }
+
+    /// The last answer. Starts the thread, which asks with what `source` makes,
+    /// or wakes it up, and then waits a moment for a fresh answer.
+    fn read<A>(&'static self, source: impl FnOnce() -> A) -> Option<Vec<SleepInhibitor>>
+    where
+        A: FnMut() -> Option<Vec<SleepInhibitor>> + Send + 'static,
+    {
+        let mut s = self.state.lock().unwrap();
+        s.last_read = Some(Instant::now());
+        if !s.started {
+            let ask = source();
+            let spawned = std::thread::Builder::new()
+                .name("veille".into())
+                .spawn(move || self.follow(ask));
+            if let Err(e) = spawned {
+                tracing::error!("veille : {e}");
+                return None;
+            }
+            s.started = true;
+        } else if s.resting {
+            s.resting = false;
+            self.changed.notify_all();
+        } else {
+            return s.value.clone();
+        }
+        let (s, _) = self
+            .changed
+            .wait_timeout_while(s, self.first_wait, |s| !s.answered)
+            .unwrap();
+        s.value.clone()
+    }
+
+    /// Asks while the state is read, and keeps the answer for [`Self::read`].
+    fn follow(&self, mut ask: impl FnMut() -> Option<Vec<SleepInhibitor>>) {
+        loop {
+            let mut s = self.state.lock().unwrap();
+            if s.last_read.is_none_or(|t| t.elapsed() >= self.idle) {
+                // Stale once nobody follows it: the next reader waits for a
+                // fresh one.
+                s.value = None;
+                s.answered = false;
+                s.resting = true;
+                s = self.changed.wait_while(s, |s| s.resting).unwrap();
+            }
+            drop(s);
+            let value = ask();
+            let mut s = self.state.lock().unwrap();
+            s.value = value;
+            s.answered = true;
+            drop(s);
+            self.changed.notify_all();
+            std::thread::sleep(self.poll);
+        }
+    }
+}
+
+/// What one source says.
+#[derive(Debug)]
+enum Answer {
+    /// Its service is not on this desktop: it blocks nothing.
+    Absent,
+    /// It should have answered: what it blocks is unknown.
+    Failed,
+    Blocks(Vec<SleepInhibitor>),
 }
 
 /// Connections to the session and system buses, made again after a failure.
@@ -112,15 +169,33 @@ struct Buses {
 }
 
 impl Buses {
-    /// Both sources together; `None` if neither answers.
+    /// Both sources together.
     fn ask(&mut self) -> Option<Vec<SleepInhibitor>> {
-        let kde = ask_with(&mut self.session, Bus::Session, powerdevil);
-        let logind = ask_with(&mut self.system, Bus::System, logind);
-        if kde.is_none() && logind.is_none() {
-            return None;
-        }
-        Some(merge(kde.unwrap_or_default(), logind.unwrap_or_default()))
+        combine(
+            ask_with(&mut self.session, Bus::Session, powerdevil),
+            ask_with(&mut self.system, Bus::System, logind),
+        )
     }
+}
+
+/// What both sources say together. A program that blocks is always reported,
+/// but sleep counts as allowed only if no source failed and one answered.
+fn combine(kde: Answer, logind: Answer) -> Option<Vec<SleepInhibitor>> {
+    let mut failed = false;
+    let mut answered = false;
+    let mut list = |a| match a {
+        Answer::Absent => Vec::new(),
+        Answer::Failed => {
+            failed = true;
+            Vec::new()
+        }
+        Answer::Blocks(l) => {
+            answered = true;
+            l
+        }
+    };
+    let all = merge(list(kde), list(logind));
+    (!all.is_empty() || (answered && !failed)).then_some(all)
 }
 
 #[derive(Clone, Copy)]
@@ -143,24 +218,25 @@ fn ask_with(
     conn: &mut Option<Connection>,
     bus: Bus,
     query: fn(&Connection) -> zbus::Result<Vec<SleepInhibitor>>,
-) -> Option<Vec<SleepInhibitor>> {
+) -> Answer {
     if conn.is_none() {
         match connect(bus) {
             Ok(c) => *conn = Some(c),
             Err(e) => {
                 tracing::debug!("veille : bus injoignable ({e})");
-                return None;
+                return Answer::Failed;
             }
         }
     }
     match query(conn.as_ref().expect("connected above")) {
-        Ok(v) => Some(v),
+        Ok(v) => Answer::Blocks(v),
+        Err(e) if no_service(&e) => Answer::Absent,
         Err(e) => {
             tracing::debug!("veille : {e}");
             if matches!(e, zbus::Error::InputOutput(_)) {
                 *conn = None;
             }
-            None
+            Answer::Failed
         }
     }
 }
@@ -347,6 +423,52 @@ mod tests {
         assert_eq!(got, vec![a, b, inhibitor("x", "")]);
         assert_eq!(inhibitor("", "").app, "?");
         assert_eq!(inhibitor("/usr/bin/mpv/", "").app, "mpv");
+    }
+
+    /// A source that fails never makes sleep look allowed, but does not hide
+    /// what the other one blocks.
+    #[test]
+    fn failed_source_is_not_an_empty_one() {
+        use Answer::{Absent, Blocks, Failed};
+        let mpv = || vec![inhibitor("mpv", "Vidéo")];
+        assert_eq!(combine(Failed, Blocks(vec![])), None);
+        assert_eq!(combine(Blocks(vec![]), Failed), None);
+        assert_eq!(combine(Failed, Absent), None);
+        assert_eq!(combine(Absent, Absent), None);
+        assert_eq!(combine(Failed, Blocks(mpv())), Some(mpv()));
+        assert_eq!(combine(Blocks(mpv()), Failed), Some(mpv()));
+        assert_eq!(combine(Absent, Blocks(vec![])), Some(vec![]));
+        assert_eq!(combine(Blocks(vec![]), Absent), Some(vec![]));
+        assert_eq!(combine(Blocks(vec![]), Blocks(vec![])), Some(vec![]));
+    }
+
+    /// Readings further apart than the idle delay wake the thread up, and get
+    /// a fresh answer each time.
+    #[test]
+    fn rare_readings_get_a_fresh_answer() {
+        let ms = Duration::from_millis;
+        // A long first wait: a loaded machine must not fail the test.
+        let watch: &'static Watch =
+            Box::leak(Box::new(Watch::new(ms(5), ms(20), Duration::from_secs(10))));
+        let mut last = 0;
+        for _ in 0..3 {
+            let got = watch.read(|| {
+                let mut n = 0;
+                move || {
+                    n += 1;
+                    Some(vec![inhibitor("mpv", &n.to_string())])
+                }
+            });
+            let n: u32 = got.expect("an answer")[0].reason.parse().unwrap();
+            assert!(n > last, "answer {n} after {last}");
+            last = n;
+            // Until the thread rests.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !watch.state.lock().unwrap().resting {
+                assert!(Instant::now() < deadline, "the thread never rests");
+                std::thread::sleep(ms(5));
+            }
+        }
     }
 
     /// Asks the real desktop: `cargo test -p deckoder-platform -- --ignored power`.

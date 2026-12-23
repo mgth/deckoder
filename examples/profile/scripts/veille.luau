@@ -75,10 +75,21 @@ local function autres(n)
     return "+ " .. n .. (if n > 1 then " autres" else " autre")
 end
 
+-- Le titre, qui rapetisse puis est coupé pour s'arrêter avant le voyant.
+local function titre_ajuste(titre)
+    local n = utf8.len(titre) or #titre
+    local taille = math.clamp(72 / (0.55 * math.max(n, 1)), 9, 18)
+    local max = math.floor(72 / (0.55 * taille) + 0.01)
+    if n > max then
+        titre = string.sub(titre, 1, (utf8.offset(titre, max) or max) - 1) .. "…"
+    end
+    return texte(8, 27, taille, "#ffffff", titre)
+end
+
 local function dessin(titre, voyant, lignes)
     local svg = {
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">',
-        texte(8, 27, 18, "#ffffff", titre),
+        titre_ajuste(titre),
         string.format(
             '<circle cx="88" cy="19" r="7" fill="%s" stroke="#000000" stroke-opacity="0.35" stroke-width="2"/>'
                 .. '<circle cx="85.5" cy="16.5" r="2.4" fill="#ffffff" fill-opacity="0.45"/>',

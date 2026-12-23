@@ -342,6 +342,38 @@ fn sleep_key_shows_the_first_inhibitor() {
     assert!(svg.contains("…<"), "{svg}");
 }
 
+/// A long title shrinks, then is cut, rather than going under the light.
+#[test]
+fn sleep_key_title_stops_before_the_light() {
+    let title = |t: &str| {
+        let mut h = ScriptHost::new();
+        let src = include_str!("../../../examples/profile/scripts/veille.luau");
+        let mut b = binding("veille");
+        b.params
+            .insert("titre".into(), toml::Value::String(t.into()));
+        h.sync(&[b], &|_| Ok(src.into()), &[]);
+        let now = Instant::now();
+        h.tick_all_soon(now);
+        h.tick(now, &[]);
+        assert_eq!(h.error("Main", Pos::new(0, 0)), None);
+        let svg = h.overlay("Main", Pos::new(0, 0)).unwrap().icon.clone();
+        let svg = svg.unwrap();
+        // The title is the first text of the key.
+        let (_, rest) = svg.split_once("font-size=\"").unwrap();
+        let (size, rest) = rest.split_once('"').unwrap();
+        let (_, rest) = rest.split_once('>').unwrap();
+        let (text, _) = rest.split_once('<').unwrap();
+        (size.parse::<f64>().unwrap(), text.to_owned())
+    };
+    assert_eq!(title("Veille"), (18.0, "Veille".into()));
+    let (size, text) = title("Mise en veille");
+    assert_eq!(text, "Mise en veille");
+    assert!(size < 10.0, "{size}");
+    let (size, text) = title("Mise en veille de l'ordinateur à l'étage");
+    assert_eq!((size, text.chars().count()), (9.0, 14));
+    assert!(text.ends_with('…'), "{text}");
+}
+
 const SITE: &str = r#"
 return {
     button = {
