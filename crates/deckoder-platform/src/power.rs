@@ -343,12 +343,14 @@ fn program_name(app: &str) -> &str {
     if !["/", "./", "../"].iter().any(|p| app.starts_with(p)) {
         return app;
     }
-    // The path itself may have spaces: `/opt/My App/app`.
-    let path = if std::path::Path::new(app).is_file() {
-        app
-    } else {
-        app.split_whitespace().next().unwrap_or(app)
-    };
+    // The path itself may have spaces, `/opt/My App/app --hidden`: it ends at
+    // the first space that leaves the name of a file, else at the first one.
+    let path = app
+        .match_indices(' ')
+        .map(|(i, _)| &app[..i])
+        .chain([app])
+        .find(|p| std::path::Path::new(p).is_file())
+        .unwrap_or_else(|| app.split_whitespace().next().unwrap_or(app));
     path.rsplit('/').find(|s| !s.is_empty()).unwrap_or(path)
 }
 
@@ -459,14 +461,18 @@ mod tests {
         ] {
             assert_eq!(inhibitor(given, "").app, shown, "{given}");
         }
-        // An executable whose path has spaces, without arguments.
-        let dir = std::env::temp_dir().join(format!("deckoder veille {}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("mon app");
-        std::fs::write(&exe, "").unwrap();
-        let got = inhibitor(exe.to_str().unwrap(), "").app;
-        std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(got, "mon app");
+        // An executable whose path has spaces, with and without arguments.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("My Tools");
+        std::fs::create_dir(&dir).unwrap();
+        for name in ["sauver", "mon app"] {
+            let exe = dir.join(name);
+            std::fs::write(&exe, "").unwrap();
+            let exe = exe.to_str().unwrap();
+            assert_eq!(inhibitor(exe, "").app, name);
+            let line = format!("{exe} -v /mnt/backup/ {exe}");
+            assert_eq!(inhibitor(&line, "").app, name);
+        }
     }
 
     /// A source that fails never makes sleep look allowed, but does not hide
