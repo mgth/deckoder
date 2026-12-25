@@ -797,11 +797,24 @@ impl Engine {
     /// then): those it hid, directly or through a group, are no more the
     /// focus rules' to show again. One that was waiting hidden already, behind
     /// a narrower layer of its group, still waits, and shows at once if the
-    /// user just hid that narrower layer.
+    /// user just hid that narrower layer; unless the user just showed another
+    /// layer of that group: their choice wins.
     fn user_changed_stack(&mut self, before: &[String]) {
-        let stack = &self.stack;
-        self.focus_shown
-            .retain(|n| stack.is_visible(n) || !before.contains(n));
+        let shown_now: Vec<String> = self
+            .stack
+            .visible()
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .collect();
+        let wanted: Vec<String> = self.focus_shown.iter().cloned().collect();
+        for n in wanted {
+            let visible = self.stack.is_visible(&n);
+            let hidden_by_user = !visible && before.contains(&n);
+            let replaced = !visible && shown_now.iter().any(|s| self.shares_group(&n, s));
+            if hidden_by_user || replaced {
+                self.focus_shown.remove(&n);
+            }
+        }
         self.apply_focus_rules();
     }
 
@@ -1864,12 +1877,14 @@ mod tests {
     #[test]
     fn layers_hidden_by_their_group_come_back() {
         let mut p = profile();
-        p.settings
-            .groups
-            .insert("cao".into(), vec!["CAO".into(), "Esquisse".into()]);
+        p.settings.groups.insert(
+            "cao".into(),
+            vec!["CAO".into(), "Esquisse".into(), "Dev".into()],
+        );
         for (name, focus, context) in [
             ("CAO", vec!["freecad".to_string()], ""),
             ("Esquisse", vec![], "edit = true"),
+            ("Contraintes", vec![], ""),
         ] {
             p.layers.insert(
                 name.into(),
@@ -1901,9 +1916,10 @@ mod tests {
             selection = ["Edge"]"#,
         ));
         assert_eq!(shown(&e), (false, true), "still editing");
-        // Another layer opened and closed during the edit: CAO still waits.
-        e.layer_op(LayerOp::Show, "Dev");
-        e.layer_op(LayerOp::Hide, "Dev");
+        // A layer of no group opened and closed during the edit: CAO still
+        // waits.
+        e.layer_op(LayerOp::Show, "Contraintes");
+        e.layer_op(LayerOp::Hide, "Contraintes");
         e.set_focused_app(freecad(""));
         assert_eq!(shown(&e), (true, false), "CAO back after the edit");
         // The user closes the sketch layer during an edit: CAO at once.
@@ -1916,6 +1932,23 @@ mod tests {
         ));
         assert_eq!(shown(&e), (true, false), "the sketch layer stays closed");
         e.set_focused_app(freecad(""));
+        // During an edit the user shows Dev, of the same group: Dev stays,
+        // through the edit and after it.
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        assert_eq!(shown(&e), (false, true));
+        e.layer_op(LayerOp::Show, "Dev");
+        assert!(e.stack().is_visible("Dev"), "the user's choice");
+        assert_eq!(shown(&e), (false, false));
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        e.set_focused_app(freecad(""));
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(shown(&e), (false, false));
+        e.layer_op(LayerOp::Hide, "Dev");
+        e.set_focus(None, None);
+        e.set_focus(fc.clone(), freecad(""));
         // Hidden by the user: stays hidden through edits.
         e.layer_op(LayerOp::Hide, "CAO");
         e.set_focused_app(freecad(r#"edit = "Sketch""#));
