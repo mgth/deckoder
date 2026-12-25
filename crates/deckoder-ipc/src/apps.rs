@@ -53,8 +53,12 @@ pub enum FromApp {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
     },
-    /// What the user is doing now, in full: replaces the previous context.
-    Context { context: AppContext },
+    /// What the user is doing now, in full: replaces the previous context. A
+    /// `null` entry, or list item, counts as absent (Python's `None`).
+    Context {
+        #[serde(deserialize_with = "context_without_nulls")]
+        context: AppContext,
+    },
     /// The commands worth showing now, in full.
     Commands { commands: Vec<WireCommand> },
     /// An image commands refer to by `id`.
@@ -70,14 +74,18 @@ pub enum FromApp {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireCommand {
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub label: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub tooltip: String,
     /// Id of an image sent with [`FromApp::Icon`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
-    #[serde(default = "yes")]
+    #[serde(default = "yes", deserialize_with = "null_as_yes")]
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
@@ -85,6 +93,40 @@ pub struct WireCommand {
 
 fn yes() -> bool {
     true
+}
+
+// A plugin in Python writes `None` for « nothing »: `null` means absent, as if
+// the field were left out, rather than refusing the whole message.
+
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn null_as_yes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+}
+
+fn context_without_nulls<'de, D: serde::Deserializer<'de>>(d: D) -> Result<AppContext, D::Error> {
+    fn strip(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.retain(|_, v| !v.is_null());
+                map.values_mut().for_each(strip);
+            }
+            serde_json::Value::Array(items) => {
+                items.retain(|v| !v.is_null());
+                items.iter_mut().for_each(strip);
+            }
+            _ => {}
+        }
+    }
+    let mut v = serde_json::Value::deserialize(d)?;
+    strip(&mut v);
+    serde_json::from_value(v).map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -367,6 +409,39 @@ mod tests {
             panic!()
         };
         assert_eq!(context["dof"], deckoder_model::ContextValue::Int(3));
+        // `None` from Python: absent, the rest of the message kept.
+        let m: FromApp = serde_json::from_str(
+            r#"{"type":"context","context":{"workbench":"PartDesign","edit":null,"selection":["Edge",null]}}"#,
+        )
+        .unwrap();
+        let FromApp::Context { context } = m else {
+            panic!()
+        };
+        assert!(!context.contains_key("edit"));
+        assert_eq!(
+            context["selection"],
+            deckoder_model::ContextValue::List(vec![deckoder_model::ContextValue::Text(
+                "Edge".into()
+            )])
+        );
+        let m: FromApp = serde_json::from_str(
+            r#"{"type":"commands","commands":[{"id":"X","label":null,"tooltip":null,"icon":null,"enabled":null,"checked":null}]}"#,
+        )
+        .unwrap();
+        let FromApp::Commands { commands } = m else {
+            panic!()
+        };
+        assert_eq!(
+            commands,
+            [WireCommand {
+                id: "X".into(),
+                label: String::new(),
+                tooltip: String::new(),
+                icon: None,
+                enabled: true,
+                checked: None,
+            }]
+        );
         let m: FromApp = serde_json::from_str(
             r#"{"type":"commands","commands":[{"id":"Std_New","label":"Nouveau"},{"id":"X","enabled":false,"checked":true}]}"#,
         )

@@ -122,6 +122,10 @@ ou des listes de ceux-ci.
 {"type":"context","context":{"workbench":"SketcherWorkbench","edit":"Sketch001","selection":["Edge"]}}
 ```
 
+Une valeur `null` (le `None` de Python), dans le contexte comme dans les champs
+d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écrire
+`edit`.
+
 ### Du démon au greffon
 
 | `type` | Champs | |
