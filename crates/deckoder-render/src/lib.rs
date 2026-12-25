@@ -536,7 +536,15 @@ fn svg_tree(
     // usvg reads only the header of a raster image; one whose pixels cannot
     // be decoded is dropped here, as resvg would skip it (with a log line at
     // each frame).
+    let untrusted = matches!(resources, Resources::Downloaded);
     resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
+        // In an SVG the user did not choose, an embedded raster image is held
+        // to the same size as a raster icon: resvg would decode it whole at
+        // each frame.
+        let too_big = |(w, h): (u32, u32)| w > MAX_UNTRUSTED_SIDE || h > MAX_UNTRUSTED_SIDE;
+        if untrusted && raster_dimensions(&data).is_some_and(too_big) {
+            return None;
+        }
         let image = by_data(mime, data.clone(), opt, r).filter(decodes);
         match &image {
             None => failed(format!("image intégrée ({mime}) illisible")),
@@ -1177,6 +1185,18 @@ mod tests {
         assert_eq!(centre("grand.png".into()), [255, 0, 0, 255]);
         assert_eq!(
             centre(icons.join("grand.png").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        // The same image embedded in an SVG.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            base64(&png)
+        );
+        std::fs::write(profile.join("grand.svg"), &svg).unwrap();
+        std::fs::write(icons.join("grand.svg"), &svg).unwrap();
+        assert_eq!(centre("grand.svg".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand.svg").display().to_string()),
             [0, 0, 0, 255]
         );
     }
