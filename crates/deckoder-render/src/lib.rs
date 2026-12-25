@@ -1117,10 +1117,8 @@ mod tests {
         }
     }
 
-    /// SVG markup (from a script, an appearance) with an embedded image that
-    /// does not decode reports it, logged once however often it is drawn; a
-    /// downloaded SVG with the same image draws without it and without a
-    /// word, as the user cannot fix it. Neither reads local files.
+    /// An SVG a plugin sent reads no local file, neither an image nor a named
+    /// pipe that would block the render; the same SVG in the profile does.
     #[test]
     fn plugin_icons_read_no_local_file() {
         use std::sync::mpsc::channel;
@@ -1179,6 +1177,10 @@ mod tests {
         assert_eq!(pipe, [0, 0, 0, 255]);
     }
 
+    /// SVG markup (from a script, an appearance) with an embedded image that
+    /// does not decode reports it, logged once however often it is drawn; a
+    /// downloaded SVG with the same image draws without it and without a
+    /// word, as the user cannot fix it. Neither reads local files.
     #[test]
     fn broken_images_embedded_in_markup_are_reported() {
         let tmp = tempfile::tempdir().unwrap();
