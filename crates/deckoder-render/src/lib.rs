@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
 use image::RgbaImage;
@@ -25,6 +26,9 @@ const LINE_HEIGHT: f32 = 1.15;
 const ICON_EXTENSIONS: [&str; 5] = ["svg", "svgz", "png", "jpg", "jpeg"];
 /// SVG icons written by scripts kept parsed; past this, the cache starts over.
 const MAX_INLINE_ICONS: usize = 64;
+/// Icons of plugins and sites kept loaded; past this, they are read again. A
+/// plugin that draws a state in an icon sends a new file each time.
+const MAX_UNTRUSTED_ICONS: usize = 256;
 
 /// Whether an icon is SVG markup rather than a name or a path.
 pub fn is_inline_svg(icon: &str) -> bool {
@@ -246,6 +250,12 @@ impl Renderer {
         let (path, trusted) = self
             .resolve_icon(name, base_dir)
             .ok_or_else(|| format!("icône introuvable : « {name} »"))?;
+        if !trusted
+            && !self.icons.contains_key(&(path.clone(), trusted))
+            && self.icons.keys().filter(|(_, t)| !t).count() >= MAX_UNTRUSTED_ICONS
+        {
+            self.icons.retain(|(_, trusted), _| *trusted);
+        }
         let fonts = &self.fonts;
         let entry = self
             .icons
@@ -455,6 +465,88 @@ fn default_downloads_dir() -> Option<PathBuf> {
 /// to keep.
 pub const MAX_UNTRUSTED_SIDE: u32 = 1024;
 
+/// Most images drawn in an SVG that the user did not choose, each `<use>` of
+/// one counted: resvg decodes them all at each frame.
+const MAX_UNTRUSTED_IMAGES: usize = 16;
+
+/// Most elements in an SVG that the user did not choose, those of the SVG
+/// images it embeds and the repetitions of `<use>` counted: a file of 1 KB can
+/// ask for a million of them. The largest icon FreeCAD has takes 600.
+const MAX_UNTRUSTED_ELEMENTS: usize = 2048;
+
+/// Elements of an SVG document once each `<use>` is replaced by what it
+/// repeats, as usvg does; `None` past [`MAX_UNTRUSTED_ELEMENTS`], or if some
+/// repeat themselves. A document that does not parse has none: usvg refuses it.
+fn expanded_elements(svg: &[u8]) -> Option<usize> {
+    use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
+
+    /// usvg goes no deeper.
+    const MAX_DEPTH: usize = 1024;
+
+    struct Count<'a, 'i> {
+        by_id: HashMap<&'a str, Node<'a, 'i>>,
+        /// `None` while an element is being counted.
+        known: HashMap<NodeId, Option<usize>>,
+    }
+
+    impl<'a, 'i> Count<'a, 'i> {
+        fn of(&mut self, node: Node<'a, 'i>, depth: usize) -> Option<usize> {
+            if depth > MAX_DEPTH {
+                return None;
+            }
+            if let Some(known) = self.known.get(&node.id()) {
+                return *known;
+            }
+            self.known.insert(node.id(), None);
+            // `href` and `xlink:href` both, whichever usvg follows.
+            let targets: Vec<_> = node
+                .attributes()
+                .filter(|a| a.name() == "href" && node.tag_name().name() == "use")
+                .filter_map(|a| a.value().trim().strip_prefix('#'))
+                .filter_map(|id| self.by_id.get(id).copied())
+                .collect();
+            let mut total = 1;
+            for n in node.children().filter(Node::is_element).chain(targets) {
+                total += self.of(n, depth + 1)?;
+                if total > MAX_UNTRUSTED_ELEMENTS {
+                    return None;
+                }
+            }
+            self.known.insert(node.id(), Some(total));
+            Some(total)
+        }
+    }
+
+    let options = ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    let Some(doc) = std::str::from_utf8(svg)
+        .ok()
+        .and_then(|text| Document::parse_with_options(text, options).ok())
+    else {
+        return Some(0);
+    };
+    let mut by_id = HashMap::new();
+    for node in doc.descendants() {
+        if let Some(id) = node.attribute("id") {
+            // The first one, as usvg.
+            by_id.entry(id).or_insert(node);
+        }
+    }
+    let mut count = Count {
+        by_id,
+        known: HashMap::new(),
+    };
+    count.of(doc.root_element(), 0)
+}
+
+/// Whether `data` is a gzip stream (an SVGZ), which usvg decompresses whole,
+/// whatever its size.
+fn is_gzip(data: &[u8]) -> bool {
+    data.starts_with(&[0x1f, 0x8b])
+}
+
 /// Width and height a raster image announces in its header, without decoding
 /// it; `None` if the header does not read.
 pub fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
@@ -504,6 +596,27 @@ fn svg_tree(
     resources: Resources,
     fonts: &usvg::FontdbResolver,
 ) -> Result<(usvg::Tree, Vec<String>), String> {
+    let untrusted = matches!(resources, Resources::Downloaded);
+    // What an SVG the user did not choose may still draw.
+    let (images, elements) = (
+        AtomicUsize::new(MAX_UNTRUSTED_IMAGES),
+        AtomicUsize::new(MAX_UNTRUSTED_ELEMENTS),
+    );
+    let spend = |left: &AtomicUsize, n: usize| {
+        left.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(n))
+            .is_ok()
+    };
+    let spend_elements = |svg: &[u8]| expanded_elements(svg).is_some_and(|n| spend(&elements, n));
+    if untrusted {
+        if is_gzip(data) {
+            return Err("SVG compressé refusé".into());
+        }
+        if !spend_elements(data) {
+            return Err(format!(
+                "SVG refusé : plus de {MAX_UNTRUSTED_ELEMENTS} éléments à dessiner"
+            ));
+        }
+    }
     let opt = usvg::Options {
         resources_dir: match resources {
             Resources::Local(dir) => Some(dir.to_path_buf()),
@@ -520,7 +633,7 @@ fn svg_tree(
         usvg::ImageHrefResolver::default_string_resolver(),
         usvg::ImageHrefResolver::default_data_resolver(),
     );
-    let report = !matches!(resources, Resources::Downloaded);
+    let report = !untrusted;
     if report {
         failures
             .lock()
@@ -540,27 +653,28 @@ fn svg_tree(
     // usvg reads only the header of a raster image; one whose pixels cannot
     // be decoded is dropped here, as resvg would skip it (with a log line at
     // each frame).
-    let untrusted = matches!(resources, Resources::Downloaded);
     resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
         // In an SVG the user did not choose, an embedded raster image is held
         // to the same size as a raster icon: resvg would decode it whole at
         // each frame.
         // An image whose size cannot be read (another format) is dropped too,
-        // unless it is an SVG, drawn at the size asked.
+        // unless it is an SVG, drawn at the size asked, and not compressed.
         let too_big = |(w, h): (u32, u32)| w > MAX_UNTRUSTED_SIDE || h > MAX_UNTRUSTED_SIDE;
-        let svg = data.starts_with(&[0x1f, 0x8b]) || data.windows(4).any(|w| w == b"<svg");
-        let refused = match raster_dimensions(&data) {
-            Some(size) => too_big(size),
-            None => !svg,
+        let accepted = || match raster_dimensions(&data) {
+            Some(size) => !too_big(size),
+            None => {
+                !is_gzip(&data) && data.windows(4).any(|w| w == b"<svg") && spend_elements(&data)
+            }
         };
-        if untrusted && refused {
+        // usvg asks for an image again at each `<use>` of it.
+        if untrusted && !(spend(&images, 1) && accepted()) {
             return None;
         }
         let image = by_data(mime, data.clone(), opt, r).filter(decodes);
         match &image {
             None => failed(format!("image intégrée ({mime}) illisible")),
             // Its own embedded images that usvg drops unread.
-            Some(usvg::ImageKind::SVG(_)) => {
+            Some(usvg::ImageKind::SVG(_)) if report => {
                 undecodable_data_urls(&data).into_iter().for_each(&failed)
             }
             Some(_) => {}
@@ -601,7 +715,7 @@ fn svg_tree(
 /// `href` of `image` and `feImage` elements, decoded by the same decoder.
 fn undecodable_data_urls(svg: &[u8]) -> Vec<String> {
     let unzipped;
-    let svg = if svg.starts_with(&[0x1f, 0x8b]) {
+    let svg = if is_gzip(svg) {
         match usvg::decompress_svgz(svg) {
             Ok(d) => {
                 unzipped = d;
@@ -1228,6 +1342,126 @@ mod tests {
             centre(icons.join("grand-webp.svg").display().to_string()),
             [0, 0, 0, 255]
         );
+    }
+
+    /// An SVG the user did not choose has a bounded cost: no compressed data,
+    /// which a small file can blow up, and a few images only, however often
+    /// `<use>` repeats one. The same SVG in the profile is drawn whole.
+    #[test]
+    fn untrusted_svgs_have_bounded_images() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut r = renderer();
+        r.set_plugin_icons_dir(Some(icons.clone()));
+        // Red pixels at (`x`, 24) of the 48-pixel key, from the profile and
+        // from a plugin.
+        let mut red = |name: &str, svg: &[u8], x: u32| {
+            std::fs::write(profile.join(name), svg).unwrap();
+            std::fs::write(icons.join(name), svg).unwrap();
+            [name.into(), icons.join(name).display().to_string()].map(|icon| {
+                let a = Appearance {
+                    icon: Some(icon),
+                    icon_scale: Some(1.0),
+                    ..Default::default()
+                };
+                r.render(&a, &profile, 48).image.get_pixel(x, 24).0 == [255, 0, 0, 255]
+            })
+        };
+
+        let plain = r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="red"/></svg>"#;
+        let embed = |data: &[u8]| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image width="10" height="10" href="data:image/svg+xml;base64,{}"/></svg>"#,
+                base64(data)
+            )
+        };
+        let zipped = gzip(plain.as_bytes());
+        assert_eq!(
+            red("svg.svg", embed(plain.as_bytes()).as_bytes(), 24),
+            [true; 2]
+        );
+        assert_eq!(
+            red("svgz.svg", embed(&zipped).as_bytes(), 24),
+            [true, false]
+        );
+        assert_eq!(red("tout.svg", &zipped, 24), [true, false]);
+
+        // A PNG within the limits, once by itself then repeated to the right:
+        // the last one is past the limit.
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let repeated = |count: usize| {
+            let uses: String = (1..count)
+                .map(|i| {
+                    format!(
+                        r##"<use href="#i" x="{}"/>"##,
+                        if i + 1 == count { 24 } else { 0 }
+                    )
+                })
+                .collect();
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><image id="i" width="24" height="48" preserveAspectRatio="none" href="data:image/png;base64,{}"/>{uses}</svg>"#,
+                base64(&png)
+            )
+        };
+        let (few, many) = (
+            repeated(MAX_UNTRUSTED_IMAGES),
+            repeated(MAX_UNTRUSTED_IMAGES + 1),
+        );
+        assert_eq!(red("peu.svg", few.as_bytes(), 36), [true; 2]);
+        assert_eq!(red("trop.svg", many.as_bytes(), 12), [true; 2]);
+        assert_eq!(red("trop.svg", many.as_bytes(), 36), [true, false]);
+
+        // Shapes only: `<use>` of `<use>`, in the icon or in an SVG it embeds.
+        let nested = |levels: usize| {
+            let groups: String = (1..=levels)
+                .map(|l| {
+                    let uses = format!(r##"<use href="#g{}"/>"##, l - 1).repeat(10);
+                    format!(r#"<g id="g{l}">{uses}</g>"#)
+                })
+                .collect();
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs><path id="g0" d="M0 0h10v10H0z" fill="red"/>{groups}</defs><use href="#g{levels}"/></svg>"##
+            )
+        };
+        assert_eq!(red("cent.svg", nested(2).as_bytes(), 24), [true; 2]);
+        assert_eq!(red("mille.svg", nested(3).as_bytes(), 24), [true, false]);
+        let embedded = embed(nested(3).as_bytes());
+        assert_eq!(red("inclus.svg", embedded.as_bytes(), 24), [true, false]);
+        assert_eq!(expanded_elements(nested(6).as_bytes()), None);
+        let cycle = r##"<svg><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></svg>"##;
+        assert_eq!(expanded_elements(cycle.as_bytes()), None);
+        let deep = "<g>".repeat(5000) + &"</g>".repeat(5000);
+        assert_eq!(expanded_elements(deep.as_bytes()), None);
+    }
+
+    /// A plugin that keeps changing an icon does not fill the memory; the
+    /// profile's icons stay loaded.
+    #[test]
+    fn loaded_plugin_icons_are_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>"#;
+        std::fs::write(profile.join("a.svg"), svg).unwrap();
+        let mut r = renderer();
+        r.set_plugin_icons_dir(Some(icons.clone()));
+        r.icon("a.svg", &profile).unwrap();
+        for i in 0..=MAX_UNTRUSTED_ICONS {
+            let path = icons.join(format!("etat-{i}.svg"));
+            std::fs::write(&path, svg).unwrap();
+            r.icon(path.to_str().unwrap(), &profile).unwrap();
+            assert!(r.icons.len() <= MAX_UNTRUSTED_ICONS + 1);
+        }
+        assert_eq!(r.icons.len(), 2);
+        assert!(r.icons.contains_key(&(profile.join("a.svg"), true)));
     }
 
     /// An SVG a plugin sent reads no local file, neither an image nor a named
