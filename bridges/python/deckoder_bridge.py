@@ -113,7 +113,9 @@ class Bridge:
             return False
         line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
         try:
-            self.sock.sendall(line.encode("utf-8"))
+            # Without SIGPIPE: an application that embeds Python and keeps its
+            # own signals (FreeCAD, Blender…) would die when the daemon left.
+            self.sock.sendall(line.encode("utf-8"), socket.MSG_NOSIGNAL)
             return True
         except OSError:
             self.close()
@@ -220,6 +222,23 @@ def _poll_survives_a_close():
     return not bridge.connected
 
 
+def _send_survives_a_gone_daemon():
+    """Selftest: sending to a daemon that left closes the bridge, even where
+    SIGPIPE would kill the process (Python embedded without its signals)."""
+    import signal
+
+    previous = signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    try:
+        ours, theirs = socket.socketpair()
+        theirs.close()
+        bridge = Bridge("x", lambda command, args: None)
+        bridge.sock = ours
+        bridge.set_context({"a": 1})
+        return not bridge.connected
+    finally:
+        signal.signal(signal.SIGPIPE, previous)
+
+
 def demo(selftest=False):
     """A small application: its `mode` changes every 3 seconds, `demo.toggle`
     switches a state shown as `checked`. With `selftest`, it stops after the
@@ -239,7 +258,7 @@ def demo(selftest=False):
             state["on"] = not state["on"]
             bridge.set_commands(commands())
 
-    if selftest and not _poll_survives_a_close():
+    if selftest and not (_poll_survives_a_close() and _send_survives_a_gone_daemon()):
         return 1
     bridge = Bridge("demo", on_invoke, version="1")
     bridge.send_icon("dot", "svg", DEMO_ICON)

@@ -796,11 +796,13 @@ impl Engine {
     /// After the user changed the stack (`before`: the layers visible until
     /// then): those it hid, directly or through a group, are no more the
     /// focus rules' to show again. One that was waiting hidden already, behind
-    /// a narrower layer of its group, still waits.
+    /// a narrower layer of its group, still waits, and shows at once if the
+    /// user just hid that narrower layer.
     fn user_changed_stack(&mut self, before: &[String]) {
         let stack = &self.stack;
         self.focus_shown
             .retain(|n| stack.is_visible(n) || !before.contains(n));
+        self.apply_focus_rules();
     }
 
     pub fn stack_mut(&mut self) -> &mut LayerStack {
@@ -1904,6 +1906,16 @@ mod tests {
         e.layer_op(LayerOp::Hide, "Dev");
         e.set_focused_app(freecad(""));
         assert_eq!(shown(&e), (true, false), "CAO back after the edit");
+        // The user closes the sketch layer during an edit: CAO at once.
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        e.layer_op(LayerOp::Hide, "Esquisse");
+        assert_eq!(shown(&e), (true, false), "CAO when the sketch layer closes");
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        assert_eq!(shown(&e), (true, false), "the sketch layer stays closed");
+        e.set_focused_app(freecad(""));
         // Hidden by the user: stays hidden through edits.
         e.layer_op(LayerOp::Hide, "CAO");
         e.set_focused_app(freecad(r#"edit = "Sketch""#));
