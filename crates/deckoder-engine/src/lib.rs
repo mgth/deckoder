@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, Cell, LAYERS_DIR, LaunchMode, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS,
-    Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, Typed, WindowInfo, is_web_url, typed_parts,
-    valid_layer_name,
+    Action, AppCommand, AppContext, Appearance, Cell, FocusedApp, LAYERS_DIR, LaunchMode, Layer,
+    LayerOp, LayerStack, MAX_WAIT_SECONDS, Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, Typed,
+    WindowInfo, context_matches, is_web_url, typed_parts, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -30,6 +30,15 @@ const SECRETS_RETRY: Duration = Duration::from_secs(30);
 pub use deckoder_script::favicon::{self, FaviconStatus, Favicons};
 use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
+
+/// A command of a connected application that a key ran; the daemon sends it to
+/// the application.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInvocation {
+    pub app: String,
+    pub command: String,
+    pub args: AppContext,
+}
 
 /// Size of the deck being driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +101,13 @@ pub struct Engine {
     waiting: Vec<(Instant, Vec<Action>)>,
     /// Icons of the sites that keys without an icon open.
     favicons: Rc<Favicons>,
+    /// The connected application whose window has the focus.
+    app: Option<FocusedApp>,
+    /// Commands of the applications, by application; kept after they leave,
+    /// for the icons of their keys.
+    app_commands: HashMap<String, Vec<AppCommand>>,
+    /// Application commands run since the daemon last took them.
+    invocations: Vec<AppInvocation>,
 }
 
 impl Engine {
@@ -126,6 +142,9 @@ impl Engine {
             generated: HashMap::new(),
             waiting: Vec::new(),
             favicons: Rc::default(),
+            app: None,
+            app_commands: HashMap::new(),
+            invocations: Vec::new(),
         };
         engine.sync_scripts();
         engine
@@ -239,6 +258,57 @@ impl Engine {
         self.scripts.tick_all_soon(Instant::now());
     }
 
+    /// The connected application that owns the focused window, and what it
+    /// reports: layers with a `context` follow, scripts redraw.
+    pub fn set_focused_app(&mut self, app: Option<FocusedApp>) {
+        if app == self.app {
+            return;
+        }
+        if let Some(a) = &app {
+            tracing::debug!("contexte de {} : {:?}", a.name, a.context);
+        }
+        self.app = app;
+        self.share_app();
+        self.apply_focus_rules();
+        self.scripts.tick_all_soon(Instant::now());
+    }
+
+    pub fn focused_app(&self) -> Option<&FocusedApp> {
+        self.app.as_ref()
+    }
+
+    /// The commands an application offers now. Keys that run one of them show
+    /// its icon.
+    pub fn set_app_commands(&mut self, app: &str, commands: Vec<AppCommand>) {
+        if self.app_commands.get(app) == Some(&commands) {
+            return;
+        }
+        self.app_commands.insert(app.to_owned(), commands);
+        if self.app.as_ref().is_some_and(|a| a.name == app) {
+            self.share_app();
+            self.scripts.tick_all_soon(Instant::now());
+        }
+    }
+
+    /// The commands of `app` known so far.
+    pub fn app_commands(&self, app: &str) -> &[AppCommand] {
+        self.app_commands.get(app).map_or(&[], Vec::as_slice)
+    }
+
+    /// Application commands that keys ran since the last call.
+    pub fn take_app_invocations(&mut self) -> Vec<AppInvocation> {
+        std::mem::take(&mut self.invocations)
+    }
+
+    /// Hands the focused application to the scripts, for `app.*`.
+    fn share_app(&mut self) {
+        let shared = self.app.as_ref().map(|a| {
+            let commands = self.app_commands.get(&a.name).cloned().unwrap_or_default();
+            (a.clone(), commands)
+        });
+        self.scripts.set_app(shared);
+    }
+
     /// While the session is locked, keys are ignored and scripts cannot launch,
     /// open or type anything: nothing reaches the lock screen.
     pub fn set_locked(&mut self, locked: bool) {
@@ -263,20 +333,25 @@ impl Engine {
         self.window.as_ref()
     }
 
-    /// Shows the layers whose `focus` names the active application; hides those
-    /// it showed for an application that lost the focus.
+    /// Shows the layers whose `focus` names the active application and whose
+    /// `context` its plugin's state meets; hides those it showed once they stop
+    /// matching. Among the layers shown together, the narrowest go on top.
     fn apply_focus_rules(&mut self) {
-        let matching: Vec<String> = self
+        let (window, app) = (self.window.as_ref(), self.app.as_ref());
+        let mut matching: Vec<&Layer> = self
             .profile
             .layers
             .values()
             .filter(|l| {
-                self.window
-                    .as_ref()
-                    .is_some_and(|w| l.focus.iter().any(|p| w.matches(p)))
+                l.follows_focus()
+                    && (l.focus.is_empty()
+                        || window.is_some_and(|w| l.focus.iter().any(|p| w.matches(p))))
+                    && (l.context.is_empty()
+                        || app.is_some_and(|a| context_matches(&l.context, &a.context)))
             })
-            .map(|l| l.name.clone())
             .collect();
+        matching.sort_by_key(|l| l.focus_specificity());
+        let matching: Vec<String> = matching.into_iter().map(|l| l.name.clone()).collect();
         let gone: Vec<String> = self
             .focus_shown
             .iter()
@@ -689,6 +764,11 @@ impl Engine {
             }
             Action::Sequence { actions } => self.run_steps(actions.clone(), Instant::now()),
             Action::Wait { .. } => {}
+            Action::App { app, command, args } => self.invocations.push(AppInvocation {
+                app: app.clone(),
+                command: command.clone(),
+                args: args.clone(),
+            }),
         }
     }
 
@@ -737,6 +817,11 @@ impl Engine {
                         |p| p.display().to_string(),
                     ))
                 }
+                Some(Action::App { app, command, .. }) => self
+                    .app_commands(app)
+                    .iter()
+                    .find(|c| c.id == *command)
+                    .and_then(|c| c.icon.clone()),
                 _ => None,
             };
         }
@@ -1211,6 +1296,168 @@ mod tests {
         e.set_active_window(Some(w("kate")));
         e.set_active_window(None);
         assert!(e.stack().is_visible("Dev"));
+    }
+
+    fn freecad(context: &str) -> Option<FocusedApp> {
+        Some(FocusedApp::new("freecad", toml::from_str(context).unwrap()))
+    }
+
+    /// Layers follow the state the focused application's plugin reports; the
+    /// narrowest of those shown together goes on top.
+    #[test]
+    fn context_layers_follow_the_focused_application() {
+        let mut p = profile();
+        let mut cad = Layer {
+            name: "CAO".into(),
+            focus: vec!["freecad".into()],
+            ..Default::default()
+        };
+        cad.buttons
+            .insert("2,1".parse().unwrap(), Button::default());
+        let mut sketch = Layer {
+            name: "Esquisse".into(),
+            context: toml::from_str(
+                r#"app = "freecad"
+                edit = true"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        sketch
+            .buttons
+            .insert("2,1".parse().unwrap(), Button::default());
+        p.layers.insert("CAO".into(), cad);
+        p.layers.insert("Esquisse".into(), sketch);
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_active_window(Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        }));
+        assert!(e.stack().is_visible("CAO"));
+        assert!(!e.stack().is_visible("Esquisse"), "no plugin yet");
+
+        e.set_focused_app(freecad(r#"workbench = "PartDesignWorkbench""#));
+        assert!(!e.stack().is_visible("Esquisse"));
+        e.set_focused_app(freecad(r#"edit = "Sketch001""#));
+        assert!(e.stack().is_visible("Esquisse"));
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("Esquisse"));
+
+        // Both shown at once: the narrower on top, whatever their names.
+        e.set_active_window(None);
+        e.set_focused_app(None);
+        assert!(!e.stack().is_visible("CAO") && !e.stack().is_visible("Esquisse"));
+        e.set_active_window(Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        }));
+        e.set_focused_app(freecad(r#"edit = "Sketch001""#));
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("Esquisse"));
+        e.set_focused_app(freecad(""));
+        assert!(!e.stack().is_visible("Esquisse"), "edit is over");
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("CAO"));
+    }
+
+    /// An `app` key hands its command to the daemon, shows the command's icon,
+    /// and does nothing while the session is locked.
+    #[test]
+    fn app_keys_run_commands_of_the_application() {
+        let mut p = profile();
+        let at: Pos = "1,2".parse().unwrap();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            button(Action::App {
+                app: "freecad".into(),
+                command: "Std_ViewFitAll".into(),
+                args: Default::default(),
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        assert_eq!(e.appearance(at).unwrap().icon, None, "catalog unknown yet");
+        e.set_app_commands(
+            "freecad",
+            vec![AppCommand {
+                id: "Std_ViewFitAll".into(),
+                label: "Tout afficher".into(),
+                icon: Some("/cache/fit.png".into()),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            e.appearance(at).unwrap().icon.as_deref(),
+            Some("/cache/fit.png")
+        );
+        e.press(at);
+        assert_eq!(
+            e.take_app_invocations(),
+            [AppInvocation {
+                app: "freecad".into(),
+                command: "Std_ViewFitAll".into(),
+                args: Default::default(),
+            }]
+        );
+        assert!(e.take_app_invocations().is_empty());
+        e.set_locked(true);
+        e.press(at);
+        assert!(e.take_app_invocations().is_empty());
+    }
+
+    /// Scripts read the focused application's context and commands, and run
+    /// its commands.
+    #[test]
+    fn scripts_see_the_focused_application() {
+        let mut p = profile();
+        let at: Pos = "1,2".parse().unwrap();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("cao".into()),
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_script_sources(HashMap::from([(
+            "cao".to_string(),
+            r#"return {
+                tick = function(key)
+                    local c = app.context()
+                    if c == nil then key.text = "—" return end
+                    local line = app.command("Sketcher_ToggleConstruction")
+                    key.text = c.app .. " " .. tostring(c.dof) .. " " .. #app.commands()
+                        .. (if line and line.checked then " C" else "")
+                end,
+                press = function(key) app.invoke("Sketcher_Trim", { count = 2 }) end,
+            }"#
+            .to_string(),
+        )]));
+        let text = |e: &Engine| e.appearance(at).unwrap().text.unwrap_or_default();
+        e.tick(Instant::now());
+        assert_eq!(text(&e), "—");
+        e.set_app_commands(
+            "freecad",
+            vec![AppCommand {
+                id: "Sketcher_ToggleConstruction".into(),
+                checked: Some(true),
+                enabled: true,
+                ..Default::default()
+            }],
+        );
+        e.set_focused_app(freecad("dof = 3"));
+        e.tick(Instant::now());
+        assert_eq!(text(&e), "freecad 3 1 C");
+        e.press(at);
+        let inv = e.take_app_invocations();
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].command, "Sketcher_Trim");
+        assert_eq!(
+            inv[0].args["count"],
+            deckoder_model::ContextValue::Int(2),
+            "whole numbers stay whole"
+        );
+        // Nothing focused: invoke fails, the key says so.
+        e.set_focused_app(None);
+        e.press(at);
+        assert!(e.take_app_invocations().is_empty());
+        assert!(e.script_error(at).unwrap().contains("aucune application"));
     }
 
     #[test]

@@ -1,0 +1,264 @@
+"""Client of deckoderd's application protocol, version 1 (see docs/apps.md).
+
+An application's plugin (FreeCAD, Blender…) uses it to tell Deckoder what the
+user is doing (its context) and which commands are worth showing, and to
+receive the commands that keys run.
+
+Standard library only, so that it runs in the Python an application embeds.
+It does not start threads: the host calls `poll()` when `fileno()` is readable
+(a Qt QSocketNotifier, a Blender timer…) and `connect()` now and then while
+the daemon is away. Everything sent is kept and sent again after a reconnection.
+
+    bridge = Bridge("freecad", on_invoke=lambda command, args: ...)
+    bridge.connect()
+    bridge.set_context({"workbench": "SketcherWorkbench"})
+    bridge.set_commands([{"id": "Sketcher_CreateLine", "label": "Ligne", "icon": "line"}])
+    bridge.send_icon("line", "svg", svg_bytes)
+
+`python3 deckoder_bridge.py demo` connects a small demonstration application.
+"""
+
+import base64
+import json
+import os
+import select
+import socket
+import sys
+import tempfile
+import time
+
+PROTOCOL = 1
+
+
+def socket_path():
+    """$DECKODER_APPS_SOCKET, else $XDG_RUNTIME_DIR/deckoder/apps.sock."""
+    explicit = os.environ.get("DECKODER_APPS_SOCKET")
+    if explicit:
+        return explicit
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(
+        tempfile.gettempdir(), "deckoder-%d" % os.getuid()
+    )
+    return os.path.join(runtime, "deckoder", "apps.sock")
+
+
+def _log(message):
+    print("deckoder: " + message, file=sys.stderr)
+
+
+class Bridge:
+    """A connection to deckoderd, for one application."""
+
+    def __init__(self, app, on_invoke, version=None, path=None, on_error=None):
+        self.app = app
+        self.version = version
+        self.path = path or socket_path()
+        self.on_invoke = on_invoke
+        self.on_error = on_error or (lambda message: _log(message))
+        self.sock = None
+        self.welcomed = False
+        self._buffer = b""
+        self._context = None
+        self._commands = None
+        self._icons = {}
+
+    # -------------------------------------------------------- connection
+
+    @property
+    def connected(self):
+        return self.sock is not None
+
+    def fileno(self):
+        """The socket, to watch for reading; -1 when not connected."""
+        return self.sock.fileno() if self.sock else -1
+
+    def connect(self):
+        """Connects if not connected; True when connected. Cheap to call often."""
+        if self.sock:
+            return True
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(self.path)
+        except OSError:
+            s.close()
+            return False
+        s.settimeout(2.0)
+        self.sock = s
+        self.welcomed = False
+        self._buffer = b""
+        hello = {"type": "hello", "app": self.app, "protocol": PROTOCOL}
+        if self.version:
+            hello["version"] = str(self.version)
+        if not self._send(hello):
+            return False
+        # Icons first: the commands that use them then show them at once.
+        for message in self._icons.values():
+            self._send(message)
+        if self._context is not None:
+            self._send({"type": "context", "context": self._context})
+        if self._commands is not None:
+            self._send({"type": "commands", "commands": self._commands})
+        return self.connected
+
+    def close(self):
+        if self.sock:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+        self.sock = None
+        self.welcomed = False
+
+    def _send(self, message):
+        if not self.sock:
+            return False
+        line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
+        try:
+            self.sock.sendall(line.encode("utf-8"))
+            return True
+        except OSError:
+            self.close()
+            return False
+
+    # -------------------------------------------------------- what is sent
+
+    def set_context(self, context):
+        """What the user is doing now, in full: a dict of booleans, numbers,
+        strings and lists of them. Sent only when it changed."""
+        context = dict(context)
+        if context == self._context:
+            return
+        self._context = context
+        self._send({"type": "context", "context": context})
+
+    def set_commands(self, commands):
+        """The commands worth showing now, in full: dicts with `id`, and
+        optionally `label`, `tooltip`, `icon` (an icon id), `enabled`
+        (True by default) and `checked`. Sent only when they changed."""
+        commands = [dict(c) for c in commands]
+        if commands == self._commands:
+            return
+        self._commands = commands
+        self._send({"type": "commands", "commands": commands})
+
+    def has_icon(self, icon_id):
+        return icon_id in self._icons
+
+    def send_icon(self, icon_id, fmt, data):
+        """An image the commands refer to by `icon_id`: `fmt` is "png" or
+        "svg", `data` the file's bytes."""
+        message = {
+            "type": "icon",
+            "id": icon_id,
+            "format": fmt,
+            "data": base64.b64encode(data).decode("ascii"),
+        }
+        if self._icons.get(icon_id) == message:
+            return
+        self._icons[icon_id] = message
+        self._send(message)
+
+    # -------------------------------------------------------- what is received
+
+    def poll(self):
+        """Reads what the daemon sent, without blocking, and handles it."""
+        if not self.sock:
+            return
+        while True:
+            try:
+                ready, _, _ = select.select([self.sock], [], [], 0)
+            except (OSError, ValueError):
+                self.close()
+                return
+            if not ready:
+                return
+            try:
+                data = self.sock.recv(65536)
+            except OSError:
+                data = b""
+            if not data:
+                self.close()
+                return
+            self._buffer += data
+            while b"\n" in self._buffer:
+                line, self._buffer = self._buffer.split(b"\n", 1)
+                if line.strip():
+                    self._handle(line)
+
+    def _handle(self, line):
+        try:
+            message = json.loads(line.decode("utf-8"))
+        except ValueError as e:
+            _log("message illisible du démon : %s" % e)
+            return
+        kind = message.get("type")
+        if kind == "welcome":
+            self.welcomed = True
+        elif kind == "invoke":
+            try:
+                self.on_invoke(message.get("command", ""), message.get("args") or {})
+            except Exception as e:  # a faulty command must not end the bridge
+                _log("commande %s : %s" % (message.get("command"), e))
+        elif kind == "error":
+            self.on_error(message.get("message", ""))
+
+
+# ------------------------------------------------------------ demonstration
+
+DEMO_ICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+<circle cx="8" cy="8" r="7" fill="#3daee9"/></svg>"""
+
+
+def demo(selftest=False):
+    """A small application: its `mode` changes every 3 seconds, `demo.toggle`
+    switches a state shown as `checked`. With `selftest`, it stops after the
+    first command it receives, having reported it in its context (tests)."""
+    state = {"on": False, "invoked": None}
+
+    def commands():
+        return [
+            {"id": "demo.hello", "label": "Bonjour", "icon": "dot"},
+            {"id": "demo.toggle", "label": "Bascule", "checked": state["on"]},
+        ]
+
+    def on_invoke(command, args):
+        print("commande %s %s" % (command, json.dumps(args)), flush=True)
+        state["invoked"] = command
+        if command == "demo.toggle":
+            state["on"] = not state["on"]
+            bridge.set_commands(commands())
+
+    bridge = Bridge("demo", on_invoke, version="1")
+    bridge.send_icon("dot", "svg", DEMO_ICON)
+    bridge.set_commands(commands())
+    start = time.monotonic()
+    while True:
+        if not bridge.connect():
+            if selftest and time.monotonic() - start > 10:
+                return 1
+            time.sleep(0.2 if selftest else 2.0)
+            continue
+        mode = "a" if int(time.monotonic() / 3) % 2 == 0 else "b"
+        context = {"mode": "selftest" if selftest else mode}
+        if state["invoked"]:
+            context["invoked"] = state["invoked"]
+        bridge.set_context(context)
+        if selftest and state["invoked"]:
+            return 0
+        if selftest and time.monotonic() - start > 10:
+            return 1
+        if bridge.connected:
+            select.select([bridge], [], [], 0.2)
+            bridge.poll()
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["demo"]:
+        try:
+            sys.exit(demo())
+        except KeyboardInterrupt:
+            pass
+    elif sys.argv[1:] == ["selftest"]:
+        sys.exit(demo(selftest=True))
+    else:
+        print("usage : deckoder_bridge.py demo", file=sys.stderr)
+        sys.exit(2)

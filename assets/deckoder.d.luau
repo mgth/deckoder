@@ -3,7 +3,7 @@
 -- README pour le déclarer dans Code-OSS ou Kate.
 --
 -- Deux environnements : les scripts de touches (scripts/*.luau : deck, key,
--- net) et les générateurs de calques (layers/*.luau : pos, layer, fs).
+-- net, app) et les générateurs de calques (layers/*.luau : pos, layer, fs).
 
 --- Scripts de touches ------------------------------------------------------
 
@@ -70,6 +70,34 @@ declare deck: {
 	set_volume: (change: string, device: AudioDevice?) -> (),
 	--- La fenêtre active, ou nil.
 	window: () -> Window?,
+}
+
+--- Une commande d'une application connectée.
+declare class AppCommand
+	--- Nom que l'application lui donne : "Sketcher_CreateLine".
+	id: string
+	label: string
+	tooltip: string
+	--- Fichier de son icône, dans le cache de Deckoder.
+	icon: string?
+	--- Faux quand l'application ne peut pas la lancer en ce moment.
+	enabled: boolean
+	--- Pour une commande qui bascule quelque chose : allumée ou non.
+	checked: boolean?
+end
+
+--- L'application reliée à Deckoder par son greffon (FreeCAD…) dont la fenêtre
+--- a le focus. Les touches sont redessinées quand son état change.
+declare app: {
+	--- Ce qu'elle fait en ce moment (`app` : son nom), ou nil si aucune
+	--- application connectée n'a le focus.
+	context: () -> { [string]: any }?,
+	--- Les commandes qu'elle propose en ce moment.
+	commands: () -> { AppCommand },
+	command: (id: string) -> AppCommand?,
+	--- Lance une de ses commandes ; erreur si aucune application connectée
+	--- n'a le focus.
+	invoke: (command: string, args: { [string]: any }?) -> (),
 }
 
 type HttpRequest = {
@@ -157,7 +185,8 @@ declare fs: {
 }
 
 type Action = {
-	type: "launch" | "open" | "layer" | "unstack_to" | "keys" | "type" | "volume" | "sequence",
+	type: "launch" | "open" | "layer" | "unstack_to" | "keys" | "type" | "volume" | "sequence"
+		| "wait" | "app",
 	[string]: any,
 }
 
@@ -182,5 +211,8 @@ type LayerDescription = {
 	fill: { string }?,
 	background: Color?,
 	focus: { string }?,
+	--- Conditions sur l'état de l'application qui a le focus :
+	--- { app = "freecad", workbench = "SketcherWorkbench" }.
+	context: { [string]: any }?,
 	buttons: { [string]: ButtonDescription }?,
 }

@@ -383,6 +383,10 @@ impl EditorApp {
             self.engine.restore_stack(order, visible);
         }
         self.live_stack_version = state.stack_version;
+        // Keys that run an application's command show its icon.
+        for a in &state.apps {
+            self.engine.set_app_commands(&a.app, a.commands.clone());
+        }
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -871,6 +875,7 @@ impl EditorApp {
         } else if let Some(layer) = self.doc.profile.layers.get(&name) {
             let old = layer.background;
             let focus = layer.focus.clone();
+            let context = layer.context.clone();
             let summary = format!(
                 "{} touche(s), {} case(s) remplie(s)",
                 layer.buttons.len(),
@@ -890,6 +895,10 @@ impl EditorApp {
             }
             if let Some(list) = widgets::focus_editor(ui, &name, &focus) {
                 self.edit_layer_mut(&format!("layer-focus {name}"), |l| l.focus = list);
+            }
+            let apps = self.live.state().apps;
+            if let Some(c) = widgets::context_editor(ui, &name, &context, &apps) {
+                self.edit_layer_mut(&format!("layer-context {name}"), |l| l.context = c);
             }
             ui.label(RichText::new(summary).weak());
         }
@@ -922,6 +931,54 @@ impl EditorApp {
                 name: String::new(),
             });
         }
+        ui.add_space(8.0);
+        self.apps_section(ui);
+    }
+
+    /// Applications connected to the daemon through their plugin, and what
+    /// each one reports: what a layer's context conditions are checked against.
+    fn apps_section(&self, ui: &mut Ui) {
+        ui.label(RichText::new("Applications").strong())
+            .on_hover_text(
+                "Applications reliées au démon par leur greffon (FreeCAD…). \
+             Leur contexte décide des calques à « Contexte ».",
+            );
+        let live = self.live.state();
+        if !live.connected {
+            ui.label(RichText::new("deckoderd n'est pas lancé").weak());
+            return;
+        }
+        if live.apps.is_empty() {
+            ui.label(RichText::new("Aucune application connectée").weak());
+            return;
+        }
+        for a in &live.apps {
+            let mut title = a.app.clone();
+            if let Some(v) = &a.version {
+                title.push_str(&format!(" {v}"));
+            }
+            if a.focused {
+                title.push_str(" ● focus");
+            }
+            egui::CollapsingHeader::new(title)
+                .id_salt(("app", &a.app, a.pid))
+                .show(ui, |ui| {
+                    if a.context.is_empty() {
+                        ui.label(RichText::new("Contexte vide").weak());
+                    }
+                    for (k, v) in &a.context {
+                        ui.label(RichText::new(format!("{k} = {}", v.display())).monospace());
+                    }
+                    let enabled = a.commands.iter().filter(|c| c.enabled).count();
+                    ui.label(
+                        RichText::new(format!(
+                            "{} commande(s) proposée(s), {enabled} active(s)",
+                            a.commands.len()
+                        ))
+                        .weak(),
+                    );
+                });
+        }
     }
 
     fn inspector(&mut self, ui: &mut Ui) {
@@ -929,11 +986,13 @@ impl EditorApp {
         let defaults = self.doc.profile.settings.style.clone();
         let dir = self.dir.clone();
         let favicons = self.engine.favicons();
+        let apps = self.live.state().apps;
         let cx = WContext {
             layers: &layers,
             defaults: &defaults,
             profile_dir: &dir,
             favicons: Some(&favicons),
+            apps: &apps,
         };
         let mut status = None;
 

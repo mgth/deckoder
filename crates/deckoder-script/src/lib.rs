@@ -39,8 +39,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, AudioDevice, Color, LaunchMode, LayerOp, Pos, SCRIPT_EXT, SCRIPTS_DIR,
-    TextPosition, VolumeChange, WindowInfo,
+    Action, AppCommand, AppContext, Appearance, AudioDevice, Color, FocusedApp, LaunchMode,
+    LayerOp, Pos, SCRIPT_EXT, SCRIPTS_DIR, TextPosition, VolumeChange, WindowInfo,
 };
 use mlua::{Function, Lua, LuaSerdeExt, Table, Value, VmState};
 
@@ -88,6 +88,8 @@ struct Shared {
     started: Cell<Option<Instant>>,
     /// The window that has the focus.
     window: RefCell<Option<WindowInfo>>,
+    /// The connected application that has the focus, and its commands.
+    app: RefCell<Option<(FocusedApp, Vec<AppCommand>)>>,
     volume: RefCell<Option<VolumeQuery>>,
     /// Network requests asked for during the current call, with their callback.
     requests: RefCell<Vec<(net::Job, Function)>>,
@@ -507,6 +509,12 @@ impl ScriptHost {
     /// The window that now has the focus, for `deck.window()`.
     pub fn set_window(&self, w: Option<WindowInfo>) {
         *self.shared.window.borrow_mut() = w;
+    }
+
+    /// The connected application that now has the focus, and its commands, for
+    /// `app.*`.
+    pub fn set_app(&self, app: Option<(FocusedApp, Vec<AppCommand>)>) {
+        *self.shared.app.borrow_mut() = app;
     }
 
     /// How `deck.volume()` reads the volume.
@@ -1041,6 +1049,7 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
     deck.set_readonly(true);
     lua.globals().raw_set("deck", deck)?;
     install_net(lua, shared)?;
+    install_app(lua, shared)?;
 
     let s = shared.clone();
     lua.globals().raw_set(
@@ -1064,6 +1073,87 @@ fn install_api(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
         })?,
     )?;
     Ok(())
+}
+
+/// The `app` table: the connected application that has the focus.
+fn install_app(lua: &Lua, shared: &Rc<Shared>) -> mlua::Result<()> {
+    let app = lua.create_table()?;
+    let s = shared.clone();
+    app.raw_set(
+        "context",
+        lua.create_function(move |lua, ()| match &*s.app.borrow() {
+            Some((a, _)) => lua.to_value(&a.context),
+            None => Ok(Value::Nil),
+        })?,
+    )?;
+    let s = shared.clone();
+    app.raw_set(
+        "commands",
+        lua.create_function(move |lua, ()| {
+            let list = lua.create_table()?;
+            if let Some((_, commands)) = &*s.app.borrow() {
+                for c in commands {
+                    list.raw_push(command_table(lua, c)?)?;
+                }
+            }
+            Ok(list)
+        })?,
+    )?;
+    let s = shared.clone();
+    app.raw_set(
+        "command",
+        lua.create_function(move |lua, id: String| {
+            let app = s.app.borrow();
+            match app
+                .as_ref()
+                .and_then(|(_, cs)| cs.iter().find(|c| c.id == id))
+            {
+                Some(c) => Ok(Value::Table(command_table(lua, c)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    let s = shared.clone();
+    app.raw_set(
+        "invoke",
+        lua.create_function(move |lua, (command, args): (String, Option<Value>)| {
+            let Some(name) = s.app.borrow().as_ref().map(|(a, _)| a.name.clone()) else {
+                return Err(mlua::Error::RuntimeError(
+                    "app.invoke : aucune application connectée n'a le focus".into(),
+                ));
+            };
+            let args: AppContext = match args {
+                None | Some(Value::Nil) => AppContext::new(),
+                Some(v) => lua
+                    .from_value::<AppContext>(v)
+                    .map_err(|e| {
+                        mlua::Error::RuntimeError(format!("app.invoke : arguments invalides ({e})"))
+                    })?
+                    .into_iter()
+                    .map(|(k, v)| (k, v.normalized()))
+                    .collect(),
+            };
+            s.effects.borrow_mut().push(Action::App {
+                app: name,
+                command,
+                args,
+            });
+            Ok(())
+        })?,
+    )?;
+    app.set_readonly(true);
+    lua.globals().raw_set("app", app)
+}
+
+fn command_table(lua: &Lua, c: &AppCommand) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    t.raw_set("id", c.id.as_str())?;
+    t.raw_set("label", c.label.as_str())?;
+    t.raw_set("tooltip", c.tooltip.as_str())?;
+    t.raw_set("icon", c.icon.clone())?;
+    t.raw_set("enabled", c.enabled)?;
+    t.raw_set("checked", c.checked)?;
+    Ok(t)
 }
 
 fn audio_device(name: Option<&str>) -> mlua::Result<AudioDevice> {

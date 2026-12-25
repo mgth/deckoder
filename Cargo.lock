@@ -783,6 +783,7 @@ name = "deckoder-ipc"
 version = "0.1.0"
 dependencies = [
  "deckoder-model",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -846,6 +847,7 @@ name = "deckoderd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "ctrlc",
  "deckoder-device",
@@ -855,6 +857,8 @@ dependencies = [
  "deckoder-platform",
  "deckoder-script",
  "notify",
+ "serde_json",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

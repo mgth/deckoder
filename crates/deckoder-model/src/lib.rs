@@ -4,6 +4,7 @@
 //! decides, for each key, which layer's button is shown.
 
 mod action;
+mod app;
 mod appearance;
 mod edit;
 mod geometry;
@@ -14,6 +15,7 @@ mod stack;
 mod system;
 
 pub use action::{Action, LaunchMode, LayerOp, MAX_WAIT_SECONDS, Typed, is_web_url, typed_parts};
+pub use app::{APP_KEY, AppCommand, AppContext, ContextValue, FocusedApp, context_matches};
 pub use appearance::{Appearance, Color, ParseColorError, TextPosition};
 pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};

@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use deckoder_ipc::{Client, Notice, Request};
+use deckoder_ipc::{AppSummary, Client, Notice, Request};
 
 #[derive(Clone, Debug, Default)]
 pub struct LiveState {
@@ -15,6 +15,8 @@ pub struct LiveState {
     pub stack_version: u64,
     /// Last reload report: success, message.
     pub profile: Option<(bool, String)>,
+    /// Applications connected to the daemon through their plugin.
+    pub apps: Vec<AppSummary>,
 }
 
 pub struct Live {
@@ -43,6 +45,10 @@ impl Live {
                     Some(Notice::Profile { ok, message }) => {
                         s.connected = true;
                         s.profile = Some((ok, message));
+                    }
+                    Some(Notice::Apps { apps }) => {
+                        s.connected = true;
+                        s.apps = apps;
                     }
                 }
             }

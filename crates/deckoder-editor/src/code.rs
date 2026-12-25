@@ -187,6 +187,7 @@ const LAYER_HELP: &str = r##"return {
   fill = { "2,1-3,8" },     -- cases couvertes
   background = "#101820",   -- fond des cases
   focus = { "kate" },       -- applications liées
+  context = { edit = true },-- état de l'appli
   buttons = {
     [pos(2, 1)] = {
       text = "…", icon = "…",

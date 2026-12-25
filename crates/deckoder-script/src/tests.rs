@@ -438,6 +438,26 @@ fn definitions_match_the_layer_generator() {
 }
 
 #[test]
+fn definitions_match_the_app_api() {
+    assert_eq!(declared("app"), runtime_keys("app"));
+    let all = deckoder_model::AppCommand {
+        id: "x".into(),
+        label: "x".into(),
+        tooltip: "x".into(),
+        icon: Some("x".into()),
+        enabled: true,
+        checked: Some(true),
+    };
+    let toml::Value::Table(t) = toml::Value::try_from(&all).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        declared("class AppCommand"),
+        t.keys().cloned().collect::<BTreeSet<_>>()
+    );
+}
+
+#[test]
 fn definitions_match_the_net_api() {
     assert_eq!(declared("net"), runtime_keys("net"));
 }
