@@ -1,7 +1,8 @@
 //! Protocol between `deckoderd` and its clients (the editor).
 //!
 //! One JSON object per line over a Unix socket in `$XDG_RUNTIME_DIR/deckoder/`, a
-//! directory only the user can enter. Clients send [`Request`]s; the daemon sends
+//! directory only the user can enter: both sides check it, and refuse to listen or
+//! to connect elsewhere. Clients send [`Request`]s; the daemon sends
 //! [`Notice`]s to every client whenever its state changes, and its full state when a
 //! client connects.
 //!
@@ -12,8 +13,9 @@
 
 pub mod apps;
 
+use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,6 +23,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use deckoder_model::runtime::{check_private_dir, make_private_dir, runtime_dir_path};
 use deckoder_model::{AppCommand, AppContext, LayerOp, Pos};
 use serde::{Deserialize, Serialize};
 
@@ -75,19 +78,31 @@ pub struct AppSummary {
     pub commands: Vec<AppCommand>,
 }
 
-/// Socket path: `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock`.
+/// Socket path: `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock`. Without
+/// `XDG_RUNTIME_DIR`, the session's usual one, `/run/user/<uid>`, which only the
+/// system creates: never a shared directory such as `/tmp`. The server and the
+/// clients check that the directory is private before using it.
 pub fn socket_path() -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::temp_dir().join(format!("deckoder-{}", uid())));
-    runtime.join("deckoder").join("deckoderd.sock")
+    runtime_dir_path()
+        .unwrap_or_else(|| {
+            use std::os::unix::fs::MetadataExt;
+            let uid = std::fs::metadata("/proc/self").map_or(0, |m| m.uid());
+            Path::new("/run/user")
+                .join(uid.to_string())
+                .join("deckoder")
+        })
+        .join("deckoderd.sock")
 }
 
-fn uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0)
+/// Creates the socket's directory if needed, closed to others, and checks that
+/// it and its parent (the runtime directory) belong to the user alone.
+fn prepare_dir(socket: &Path) -> std::io::Result<&Path> {
+    let dir = socket.parent().expect("socket path has a parent");
+    if let Some(base) = dir.parent() {
+        check_private_dir(base)?;
+    }
+    make_private_dir(dir)?;
+    Ok(dir)
 }
 
 /// Writes one message as a JSON line.
@@ -106,6 +121,9 @@ pub type ClientId = u64;
 pub enum ServerEvent {
     Connected(ClientId),
     Request(ClientId, Request),
+    /// The client closed its connection, or it broke: what it started (keys
+    /// held down) is to be called off.
+    Disconnected(ClientId),
 }
 
 /// Listening socket plus the connected clients' write halves.
@@ -118,6 +136,8 @@ pub struct Server {
 pub enum BindError {
     /// Another daemon answers on the socket.
     AlreadyRunning(PathBuf),
+    /// Another daemon holds the instance lock.
+    Locked(PathBuf),
     Io(std::io::Error),
 }
 
@@ -127,6 +147,9 @@ impl std::fmt::Display for BindError {
             BindError::AlreadyRunning(p) => {
                 write!(f, "un autre deckoderd répond déjà sur {}", p.display())
             }
+            BindError::Locked(p) => {
+                write!(f, "un autre deckoderd tourne déjà (verrou {})", p.display())
+            }
             BindError::Io(e) => write!(f, "{e}"),
         }
     }
@@ -134,22 +157,75 @@ impl std::fmt::Display for BindError {
 
 impl std::error::Error for BindError {}
 
+/// The right to be the daemon: an exclusive lock on `deckoderd.lock`, beside the
+/// socket, held until dropped (or until the process ends, however it ends).
+///
+/// Taken before anything else happens, so that a second daemon stops before
+/// running the profile's scripts, and required to replace a stale socket.
+pub struct InstanceLock {
+    _file: File,
+    dir: PathBuf,
+}
+
+impl InstanceLock {
+    /// Takes the lock of the daemon listening on `socket`; fails at once if
+    /// another process has it, or if a daemon answers on the socket without it
+    /// (one started before the lock existed, still running across an upgrade).
+    pub fn acquire(socket: &Path) -> Result<InstanceLock, BindError> {
+        let dir = prepare_dir(socket).map_err(BindError::Io)?;
+        let path = dir.join("deckoderd.lock");
+        // The file stays: removing it would let two daemons lock two files.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&path)
+            .map_err(BindError::Io)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Err(BindError::Locked(path)),
+            Err(TryLockError::Error(e)) => return Err(BindError::Io(e)),
+        }
+        // Under the lock, so that no daemon can start listening meanwhile.
+        if UnixStream::connect(socket).is_ok() {
+            return Err(BindError::AlreadyRunning(socket.into()));
+        }
+        // For a person looking: which process holds it.
+        let _ = file
+            .set_len(0)
+            .and_then(|()| writeln!(file, "{}", std::process::id()));
+        Ok(InstanceLock {
+            _file: file,
+            dir: dir.to_path_buf(),
+        })
+    }
+}
+
 impl Server {
     /// Binds the socket and starts accepting clients; events go to `events`, wrapped
-    /// by `wrap` so they fit the daemon's own event type.
+    /// by `wrap` so they fit the daemon's own event type. `lock`, taken for the
+    /// same socket, makes sure no other daemon uses it: a socket left there is
+    /// stale and replaced.
     pub fn start<E: Send + 'static>(
         path: &Path,
+        lock: &InstanceLock,
         events: Sender<E>,
         wrap: fn(ServerEvent) -> E,
     ) -> Result<Server, BindError> {
+        let dir = prepare_dir(path).map_err(BindError::Io)?;
+        assert_eq!(dir, lock.dir.as_path(), "lock taken for another socket");
+        // A daemon from before the lock existed, started since the lock was
+        // taken; `acquire` already looked once.
         if UnixStream::connect(path).is_ok() {
             return Err(BindError::AlreadyRunning(path.into()));
         }
-        let dir = path.parent().expect("socket path has a parent");
-        std::fs::create_dir_all(dir).map_err(BindError::Io)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(BindError::Io)?;
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => tracing::info!("socket périmé remplacé : {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BindError::Io(e)),
+        }
         let listener = UnixListener::bind(path).map_err(BindError::Io)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(BindError::Io)?;
@@ -186,6 +262,7 @@ impl Server {
                             }
                         }
                         registry.lock().unwrap().retain(|(c, _)| *c != id);
+                        let _ = events.send(wrap(ServerEvent::Disconnected(id)));
                     });
                 }
             })
@@ -239,8 +316,23 @@ impl Client {
         std::thread::Builder::new()
             .name("deckoder-ipc-client".into())
             .spawn(move || {
+                let mut warned = false;
                 loop {
-                    if let Ok(stream) = UnixStream::connect(&path)
+                    // Only a daemon of the same user can listen there.
+                    let dir = path.parent().unwrap_or(Path::new("/"));
+                    let private = match check_private_dir(dir) {
+                        Ok(()) => true,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => {
+                            if !warned {
+                                tracing::warn!("connexion au démon refusée : {e}");
+                                warned = true;
+                            }
+                            false
+                        }
+                    };
+                    if private
+                        && let Ok(stream) = UnixStream::connect(&path)
                         && let Ok(w) = stream.try_clone()
                     {
                         *slot.lock().unwrap() = Some(w);
@@ -280,6 +372,13 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
+    /// A temporary directory standing for `$XDG_RUNTIME_DIR`: the user's alone.
+    fn runtime_dir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        tmp
+    }
+
     #[test]
     fn wire_format_is_readable() {
         let r = Request::Press {
@@ -302,12 +401,13 @@ mod tests {
 
     #[test]
     fn server_and_client_talk() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = runtime_dir();
         let path = tmp.path().join("d/s.sock");
         let (tx, rx) = channel();
-        let server = Server::start(&path, tx, |e| e).unwrap();
+        let lock = InstanceLock::acquire(&path).unwrap();
+        let server = Server::start(&path, &lock, tx, |e| e).unwrap();
         assert!(matches!(
-            Server::start(&path, channel().0, |e: ServerEvent| e),
+            Server::start(&path, &lock, channel().0, |e: ServerEvent| e),
             Err(BindError::AlreadyRunning(_))
         ));
 
@@ -322,13 +422,16 @@ mod tests {
             op: LayerOp::Show,
             layer: "Dev".into()
         }));
-        // The AlreadyRunning probe above connected too: the client is the last one.
-        let mut last = None;
+        // The AlreadyRunning probe above connected too, and its disconnection
+        // may be reported before or after the client connects: the client is
+        // the last one connected when its request arrives.
+        let mut alive = Vec::new();
         loop {
             match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
-                ServerEvent::Connected(c) => last = Some(c),
+                ServerEvent::Connected(c) => alive.push(c),
+                ServerEvent::Disconnected(c) => alive.retain(|&a| a != c),
                 ServerEvent::Request(c, Request::Layer { layer, .. }) => {
-                    assert_eq!((Some(c), layer.as_str()), (last, "Dev"));
+                    assert_eq!((Some(&c), layer.as_str()), (alive.last(), "Dev"));
                     break;
                 }
                 other => panic!("{other:?}"),
@@ -343,10 +446,85 @@ mod tests {
             nrx.recv_timeout(Duration::from_secs(3)).unwrap(),
             Some(notice)
         );
+        // A client that goes away is reported, so that its keys held are
+        // called off.
+        let raw = UnixStream::connect(&path).unwrap();
+        let id = loop {
+            if let ServerEvent::Connected(c) = rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+                break c;
+            }
+        };
+        drop(raw);
+        loop {
+            if let ServerEvent::Disconnected(c) = rx.recv_timeout(Duration::from_secs(3)).unwrap()
+                && c == id
+            {
+                break;
+            }
+        }
         let mode = std::fs::metadata(path.parent().unwrap())
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o700);
+    }
+
+    /// One daemon at a time: the second stops at the lock, before touching the
+    /// socket; once the first is gone, its stale socket is replaced.
+    #[test]
+    fn instance_lock_is_exclusive() {
+        let tmp = runtime_dir();
+        let path = tmp.path().join("d/s.sock");
+        let first = InstanceLock::acquire(&path).unwrap();
+        assert!(matches!(
+            InstanceLock::acquire(&path),
+            Err(BindError::Locked(_))
+        ));
+        // A socket nobody listens on any more.
+        drop(UnixListener::bind(&path).unwrap());
+        assert!(path.exists());
+        drop(first);
+        let lock = InstanceLock::acquire(&path).unwrap();
+        let server = Server::start(&path, &lock, channel().0, |e: ServerEvent| e).unwrap();
+        assert!(UnixStream::connect(&path).is_ok());
+        drop(server);
+    }
+
+    /// A daemon from before the lock existed listens without holding it: the
+    /// new one finds it when taking the lock, before anything else starts, and
+    /// leaves the lock free.
+    #[test]
+    fn lockless_daemon_is_found_by_the_lock() {
+        let tmp = runtime_dir();
+        let path = tmp.path().join("d/s.sock");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let old = UnixListener::bind(&path).unwrap();
+        assert!(matches!(
+            InstanceLock::acquire(&path),
+            Err(BindError::AlreadyRunning(_))
+        ));
+        drop(old);
+        let lock = InstanceLock::acquire(&path).unwrap();
+        drop(Server::start(&path, &lock, channel().0, |e: ServerEvent| e).unwrap());
+    }
+
+    /// No socket in a directory others can enter or that is not the user's.
+    #[test]
+    fn shared_directories_are_refused() {
+        let tmp = runtime_dir();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let path = tmp.path().join("d/s.sock");
+        assert!(matches!(
+            InstanceLock::acquire(&path),
+            Err(BindError::Io(_))
+        ));
+        assert!(InstanceLock::acquire(Path::new("/tmp/deckoder/s.sock")).is_err());
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(InstanceLock::acquire(&path).is_ok());
     }
 }

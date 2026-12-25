@@ -1,0 +1,13 @@
+[package]
+name = "deckoder-i18n"
+description = "Deckoder interface strings: JSON catalogues per language, English as fallback"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mgth-i18n = { git = "https://github.com/mgth/mgth-toolbox.git", rev = "1547da1c2665dd8957be49cba4afceee027e5078" }
+sys-locale.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,17 +1,20 @@
 //! Services the engine needs from the operating system: programs, windows
-//! (KWin), keystrokes (uinput), audio (PipeWire) and the session lock.
+//! (KWin), keystrokes (uinput), audio (PipeWire), the session lock and sleep
+//! inhibitors.
 
 pub mod audio;
 pub mod keys;
 pub mod kwin;
+pub mod power;
 pub mod secrets;
 pub mod session;
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use deckoder_model::{AudioDevice, LaunchMode, VolumeChange};
+use deckoder_model::{AudioDevice, LaunchMode, SleepInhibitor, VolumeChange};
 
 pub use audio::Volume;
 pub use keys::Layout;
@@ -29,6 +32,8 @@ pub enum PlatformError {
     Keys(String),
     #[error("{0}")]
     Audio(String),
+    #[error("session verrouillée : « {0} » ignoré")]
+    Locked(String),
 }
 
 /// A program start request.
@@ -54,6 +59,11 @@ pub trait Platform: Send {
     fn secret(&self, name: &str) -> Result<Option<String>, String> {
         secrets::get(name)
     }
+    /// The programs that keep the computer from going to sleep, the first one
+    /// first; `None` while unknown. Reading changes nothing.
+    fn sleep_inhibitors(&self) -> Option<Vec<SleepInhibitor>> {
+        power::inhibitors()
+    }
 }
 
 impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
@@ -78,6 +88,9 @@ impl<T: Platform + Sync> Platform for std::sync::Arc<T> {
     fn secret(&self, name: &str) -> Result<Option<String>, String> {
         (**self).secret(name)
     }
+    fn sleep_inhibitors(&self) -> Option<Vec<SleepInhibitor>> {
+        (**self).sleep_inhibitors()
+    }
 }
 
 /// The real desktop: processes detached from the daemon, KWin for windows when
@@ -86,6 +99,9 @@ pub struct SystemPlatform {
     kwin: Option<KWin>,
     layout: Mutex<Layout>,
     keyboard: Mutex<Option<keys::Keyboard>>,
+    /// While the session is locked nothing is launched, opened or typed, whoever
+    /// asks: a second guard behind the engine's, set before the engine exists.
+    locked: AtomicBool,
 }
 
 impl Default for SystemPlatform {
@@ -100,7 +116,20 @@ impl SystemPlatform {
             kwin,
             layout: Mutex::new(layout),
             keyboard: Mutex::new(None),
+            locked: AtomicBool::new(false),
         }
+    }
+
+    /// Refuses (or allows again) launches, openings and keystrokes.
+    pub fn set_locked(&self, locked: bool) {
+        self.locked.store(locked, Ordering::SeqCst);
+    }
+
+    fn unless_locked(&self, what: &str) -> Result<(), PlatformError> {
+        if self.locked.load(Ordering::SeqCst) {
+            return Err(PlatformError::Locked(what.to_owned()));
+        }
+        Ok(())
     }
 
     /// Changes the keyboard layout; the virtual keyboard follows at next use.
@@ -157,12 +186,13 @@ impl SystemPlatform {
 
 impl Platform for SystemPlatform {
     fn launch(&self, req: &LaunchRequest) -> Result<(), PlatformError> {
+        self.unless_locked(&req.program)?;
         let program = expand(&req.program);
         if req.mode != LaunchMode::Multiple && self.bring_forward(req, &program) {
             return Ok(());
         }
         let mut cmd = Command::new(&program);
-        cmd.args(req.args.iter().map(|a| expand(a)));
+        cmd.args(req.args.iter().map(|a| expand_arg(a)));
         if let Some(dir) = &req.working_dir {
             cmd.current_dir(expand(dir));
         }
@@ -170,12 +200,14 @@ impl Platform for SystemPlatform {
     }
 
     fn open(&self, target: &str) -> Result<(), PlatformError> {
+        self.unless_locked(target)?;
         let mut cmd = Command::new("xdg-open");
-        cmd.arg(expand(target).as_os_str());
+        cmd.arg(open_target(target));
         spawn_detached(cmd, "xdg-open")
     }
 
     fn keys(&self, spec: &str) -> Result<(), PlatformError> {
+        self.unless_locked(spec)?;
         self.with_keyboard(|kb| {
             let strokes = kb.keymap().combos(spec)?;
             kb.send(&strokes)
@@ -183,6 +215,7 @@ impl Platform for SystemPlatform {
     }
 
     fn type_text(&self, text: &str) -> Result<(), PlatformError> {
+        self.unless_locked("texte")?;
         self.with_keyboard(|kb| {
             let strokes = kb.keymap().text(text)?;
             kb.send(&strokes)
@@ -279,6 +312,24 @@ fn spawn_detached(cmd: Command, name: &str) -> Result<(), PlatformError> {
     Ok(())
 }
 
+/// Version of `systemd-run` (`systemd 262 (262.2-1-arch)`), asked once.
+fn systemd_version() -> Option<u32> {
+    static VERSION: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *VERSION.get_or_init(|| {
+        let out = Command::new("systemd-run")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    })
+}
+
 fn has_systemd_run() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *FOUND.get_or_init(|| {
@@ -314,9 +365,20 @@ fn scope_name(program: &str) -> String {
 /// `cmd` run by `systemd-run --scope`, which moves itself into a new scope and then
 /// executes the program: same process, same environment and directory.
 fn in_scope(cmd: &Command, unit: &str) -> Command {
+    scope_command(cmd, unit, systemd_version())
+}
+
+/// [`in_scope`] for the given version of systemd, `None` if unknown.
+fn scope_command(cmd: &Command, unit: &str, systemd: Option<u32>) -> Command {
     let mut out = Command::new("systemd-run");
-    out.args(["--user", "--scope", "--quiet", "--collect"])
-        .arg(format!("--unit={unit}"))
+    out.args(["--user", "--scope", "--quiet", "--collect"]);
+    // Since systemd 254, `systemd-run --scope` expands `${VAR}` and `$VAR` in
+    // the command it runs: the arguments are final (a URL's `${…}` included).
+    // Older versions neither expand nor know the option.
+    if systemd.is_none_or(|v| v >= 254) {
+        out.arg("--expand-environment=no");
+    }
+    out.arg(format!("--unit={unit}"))
         .arg("--")
         .arg(cmd.get_program())
         .args(cmd.get_args());
@@ -324,6 +386,39 @@ fn in_scope(cmd: &Command, unit: &str) -> Command {
         out.current_dir(dir);
     }
     out
+}
+
+/// Whether `s` starts with a URI scheme (`https:`, `mailto:`, `file:`): a URL,
+/// passed on as written. A path (`~/…`, `/…`, `$VAR/…`, `./…`) has none.
+fn has_uri_scheme(s: &str) -> bool {
+    let Some((scheme, _)) = s.split_once(':') else {
+        return false;
+    };
+    // At least two characters, so that a drive-like `c:` stays a path.
+    scheme.len() >= 2
+        && scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// What `xdg-open` gets: a URL as written (`$filter` is part of an OData
+/// query, not a variable), a path with `~` and variables expanded.
+fn open_target(target: &str) -> std::ffi::OsString {
+    if has_uri_scheme(target) {
+        target.into()
+    } else {
+        expand(target).into_os_string()
+    }
+}
+
+/// A program argument: expanded, unless it is a URL (`scheme://…`), such as the
+/// page given to a browser.
+fn expand_arg(arg: &str) -> std::ffi::OsString {
+    match arg.split_once("://") {
+        Some((scheme, _)) if has_uri_scheme(&format!("{scheme}:")) => arg.into(),
+        _ => expand(arg).into_os_string(),
+    }
 }
 
 /// Expands a leading `~/` and `$VAR` / `${VAR}` references.
@@ -581,19 +676,23 @@ mod tests {
 
         let mut cmd = Command::new("code");
         cmd.args(["-n", "~/dev"]).current_dir("/srv");
-        let scoped = in_scope(&cmd, "app-deckoder-code-1.scope");
+        let scoped = scope_command(&cmd, "app-deckoder-code-1.scope", Some(262));
         assert_eq!(scoped.get_program(), "systemd-run");
-        let args: Vec<_> = scoped
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
+        let args = |c: &Command| -> Vec<String> {
+            c.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let old = scope_command(&cmd, "app-deckoder-code-1.scope", Some(252));
+        assert!(!args(&old).contains(&"--expand-environment=no".to_owned()));
         assert_eq!(
-            args,
+            args(&scoped),
             [
                 "--user",
                 "--scope",
                 "--quiet",
                 "--collect",
+                "--expand-environment=no",
                 "--unit=app-deckoder-code-1.scope",
                 "--",
                 "code",
@@ -602,6 +701,49 @@ mod tests {
             ]
         );
         assert_eq!(scoped.get_current_dir(), Some(Path::new("/srv")));
+    }
+
+    /// Whether the user's service manager runs and can start scopes, asked
+    /// without `systemd-run`: its refusing our command must fail the test, not
+    /// skip it.
+    fn user_manager_running() -> bool {
+        let Ok(out) = Command::new("systemctl")
+            .args(["--user", "is-system-running"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        // `degraded` (a unit failed) exits nonzero but starts scopes all the same.
+        matches!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "running" | "degraded" | "starting"
+        )
+    }
+
+    /// Through a real `systemd-run --scope`, when the user's service manager is
+    /// there: the command succeeds and a URL reaches the program unchanged.
+    #[test]
+    fn scope_keeps_arguments_literal() {
+        if !has_systemd_run() || !user_manager_running() {
+            // No user service manager here (a CI container…).
+            eprintln!("pas de gestionnaire de services utilisateur : test sauté");
+            return;
+        }
+        let url = "https://srv/api?$filter=a&x=${DECKODER_SCOPE_T}&y=$DECKODER_SCOPE_T";
+        let mut cmd = Command::new("printf");
+        cmd.args(["%s", url]);
+        let mut scoped = in_scope(&cmd, &scope_name("printf"));
+        scoped.env("DECKODER_SCOPE_T", "OUPS").stdin(Stdio::null());
+        let out = scoped.output().expect("systemd-run starts");
+        assert!(
+            out.status.success(),
+            "systemd-run refused the command ({}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), url);
     }
 
     #[test]
@@ -615,6 +757,50 @@ mod tests {
         assert_eq!(expand("$DECKODER_T/b"), PathBuf::from("v/b"));
         assert_eq!(expand("a${DECKODER_T}c"), PathBuf::from("avc"));
         assert_eq!(expand("cost $5"), PathBuf::from("cost $5"));
+    }
+
+    #[test]
+    fn urls_are_not_expanded() {
+        // SAFETY: tests in this module do not read these variables concurrently.
+        unsafe {
+            std::env::set_var("HOME", "/home/x");
+            std::env::set_var("filter", "OUPS");
+        }
+        let odata = "https://srv/api/Items?$filter=Name eq 'a'&${filter}";
+        assert_eq!(open_target(odata), odata);
+        assert_eq!(
+            open_target("mailto:a@b.c?subject=$filter"),
+            "mailto:a@b.c?subject=$filter"
+        );
+        assert_eq!(open_target("~/Documents/$filter"), "/home/x/Documents/OUPS");
+        assert_eq!(open_target("/srv/$filter"), "/srv/OUPS");
+        // The page appended to a custom browser's arguments stays literal; the
+        // configured arguments are still expanded.
+        assert_eq!(expand_arg(odata), odata);
+        assert_eq!(expand_arg("--profile=~/p"), "--profile=~/p");
+        assert_eq!(expand_arg("~/p/$filter"), "/home/x/p/OUPS");
+        assert!(!has_uri_scheme("c:\\x") && !has_uri_scheme("$HOME:x") && !has_uri_scheme("./a:b"));
+    }
+
+    #[test]
+    fn nothing_runs_while_locked() {
+        let p = SystemPlatform::new(None, Layout::detect(&Default::default()));
+        p.set_locked(true);
+        let req = LaunchRequest {
+            program: "/nonexistent/deckoder-test".into(),
+            args: vec![],
+            mode: LaunchMode::Multiple,
+            working_dir: None,
+        };
+        assert!(matches!(p.launch(&req), Err(PlatformError::Locked(_))));
+        assert!(matches!(
+            p.open("https://example.org"),
+            Err(PlatformError::Locked(_))
+        ));
+        assert!(matches!(p.keys("ctrl+c"), Err(PlatformError::Locked(_))));
+        assert!(matches!(p.type_text("abc"), Err(PlatformError::Locked(_))));
+        p.set_locked(false);
+        assert!(p.unless_locked("x").is_ok());
     }
 
     #[test]

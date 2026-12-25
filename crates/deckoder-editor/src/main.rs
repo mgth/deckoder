@@ -2,9 +2,11 @@
 
 mod app;
 mod code;
+mod disk;
 mod doc;
 mod drop;
 mod icon;
+mod language;
 mod live;
 #[cfg(feature = "screenshot")]
 mod screenshot;
@@ -34,6 +36,7 @@ fn main() -> eframe::Result {
         .with_target(false)
         .init();
     let cli = Cli::parse();
+    language::init();
     let dir = cli.profile.unwrap_or_else(default_profile_dir);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Deckoder")

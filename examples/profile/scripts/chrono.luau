@@ -37,6 +37,13 @@ return {
         st.appui, st.remis = nil, false
     end,
 
+    -- Appui interrompu (deck débranché, session verrouillée, touche modifiée
+    -- pendant l'appui) : oublié, sans
+    -- compter ni remettre à zéro.
+    cancel = function(key)
+        key.state.appui, key.state.remis = nil, false
+    end,
+
     tick = function(key)
         local st = key.state
         if st.appui and not st.remis and deck.now() - st.appui >= APPUI_LONG then

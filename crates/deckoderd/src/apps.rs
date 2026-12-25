@@ -419,9 +419,17 @@ mod tests {
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
+        // A runtime directory: closed to others, as the daemon requires.
+        std::fs::set_permissions(
+            tmp.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let socket = tmp.path().join("run/apps.sock");
         let (tx, rx) = channel();
-        let server = AppServer::start(&socket, tx, |e| e).unwrap();
+        let lock =
+            deckoder_ipc::InstanceLock::acquire(&socket.with_file_name("deckoderd.sock")).unwrap();
+        let server = AppServer::start(&socket, &lock, tx, |e| e).unwrap();
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridges/python/deckoder_bridge.py");
         let mut child = Command::new("python3")

@@ -78,11 +78,10 @@ impl KWin {
             .and_then(|b| b.serve_at(OBJECT_PATH, service))
             .and_then(|b| b.build())
             .map_err(|e| format!("service D-Bus {BUS_NAME} : {e}"))?;
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join("deckoder");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        // KWin runs the scripts it is given: they are written where only the
+        // user can write, never in a shared directory.
+        let dir =
+            deckoder_model::runtime::runtime_dir().map_err(|e| format!("scripts KWin : {e}"))?;
         let kwin = KWin {
             conn,
             dir,

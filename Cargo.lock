@@ -749,6 +749,7 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "deckoder-engine",
+ "deckoder-i18n",
  "deckoder-ipc",
  "deckoder-model",
  "deckoder-platform",
@@ -774,8 +775,18 @@ dependencies = [
  "deckoder-render",
  "deckoder-script",
  "image",
+ "tempfile",
  "toml",
  "tracing",
+]
+
+[[package]]
+name = "deckoder-i18n"
+version = "0.1.0"
+dependencies = [
+ "mgth-i18n",
+ "sys-locale",
+ "tempfile",
 ]
 
 [[package]]
@@ -809,6 +820,7 @@ dependencies = [
  "evdev",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
  "xkbcommon",
@@ -819,12 +831,16 @@ dependencies = [
 name = "deckoder-render"
 version = "0.1.0"
 dependencies = [
+ "data-url",
  "deckoder-model",
  "freedesktop-icons",
+ "gif",
  "image",
+ "image-webp",
  "resvg",
  "tempfile",
  "tracing",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -855,6 +871,7 @@ dependencies = [
  "deckoder-ipc",
  "deckoder-model",
  "deckoder-platform",
+ "deckoder-render",
  "deckoder-script",
  "notify",
  "serde_json",
@@ -2056,6 +2073,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mgth-i18n"
+version = "0.1.0"
+source = "git+https://github.com/mgth/mgth-toolbox.git?rev=1547da1c2665dd8957be49cba4afceee027e5078#1547da1c2665dd8957be49cba4afceee027e5078"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3610,6 +3636,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

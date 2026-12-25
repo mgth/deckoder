@@ -24,20 +24,20 @@ import os
 import select
 import socket
 import sys
-import tempfile
 import time
 
 PROTOCOL = 1
 
 
 def socket_path():
-    """$DECKODER_APPS_SOCKET, else $XDG_RUNTIME_DIR/deckoder/apps.sock."""
+    """$DECKODER_APPS_SOCKET, else $XDG_RUNTIME_DIR/deckoder/apps.sock
+    (/run/user/<uid> without XDG_RUNTIME_DIR)."""
     explicit = os.environ.get("DECKODER_APPS_SOCKET")
     if explicit:
         return explicit
-    runtime = os.environ.get("XDG_RUNTIME_DIR") or os.path.join(
-        tempfile.gettempdir(), "deckoder-%d" % os.getuid()
-    )
+    # As the daemon does: the session's runtime directory, never a shared one
+    # such as /tmp.
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or "/run/user/%d" % os.getuid()
     return os.path.join(runtime, "deckoder", "apps.sock")
 
 

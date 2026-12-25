@@ -27,6 +27,7 @@ Pour lancer l'éditeur depuis le menu de KDE, avec son icône :
 cargo install --locked --path crates/deckoder-editor   # ~/.cargo/bin/deckoder
 install -Dm644 assets/deckoder.svg ~/.local/share/icons/hicolor/scalable/apps/deckoder.svg
 # Le menu de KDE ne voit pas ~/.cargo/bin : l'entrée reçoit le chemin complet.
+mkdir -p ~/.local/share/applications
 sed "s|^Exec=deckoder$|Exec=$HOME/.cargo/bin/deckoder|" assets/deckoder.desktop \
     > ~/.local/share/applications/deckoder.desktop
 ```
@@ -52,7 +53,7 @@ programmes lancés par le deck reçoivent chacun leur scope systemd
 ## Éditeur
 
 `deckoder [-p <dossier>]` ouvre le profil (par défaut `~/.config/deckoder`). Un
-dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
+dossier qui n'existe pas donne un profil neuf, créé à la première modification.
 
 - **Calques** (à gauche) : la pile, du haut vers le bas. La case rend un calque
   visible dans l'aperçu ; un clic sur le nom le choisit pour l'édition. En
@@ -72,16 +73,51 @@ dossier qui n'existe pas donne un profil neuf, créé au premier enregistrement.
   par lui et agit vraiment ; sinon l'éditeur simule (les calques changent, rien
   n'est lancé).
 
-Ctrl+S enregistre, Ctrl+Z / Ctrl+Maj+Z annulent et rétablissent. Seuls les
-fichiers modifiés sont réécrits, et leurs commentaires sont conservés. Le démon
-recharge le profil dès l'enregistrement. Si un fichier change sur le disque
-pendant l'édition, l'éditeur le relit, ou demande quoi faire s'il y a des
-modifications non enregistrées.
+Le profil s'enregistre tout seul une demi-seconde après chaque modification
+(une saisie au clavier ne s'écrit qu'une fois), et le démon le recharge
+aussitôt : le deck suit l'édition en direct. Ctrl+Z / Ctrl+Maj+Z annulent et
+rétablissent sur 200 niveaux, et chaque pas est lui aussi enregistré : revenir
+en arrière revient en arrière sur le disque. Le fichier d'un calque supprimé
+est gardé de côté (`layers/<Nom>.toml.bak`, ou `.bak.1`… si le nom est pris),
+et Ctrl+Z le remet en place avec ses commentaires ; un lien symbolique est
+retiré, jamais suivi, et remis tel quel.
+L'historique d'annulation vit le temps de la session de l'éditeur.
+
+Seuls les fichiers modifiés sont réécrits, avec leurs commentaires et leurs
+droits. Les scripts, eux, ne s'enregistrent qu'avec Ctrl+S (un script à
+moitié tapé ne part pas au démon) ; un nouveau script, ou le script d'un
+nouveau calque généré, est créé aussitôt à partir du modèle. Quitter, relire
+le disque ou ouvrir un autre profil avec un script non enregistré demande quoi
+faire. L'éditeur compare le disque à ce qu'il en connaît avant chaque écriture
+et à chaque changement signalé, fichier par fichier (scripts, icônes et droits
+compris) : un changement fait ailleurs est repris, avec les modifications en
+cours s'il touche d'autres fichiers ; s'il touche un fichier que l'éditeur
+doit écrire, ou si le profil ne se lit plus, l'enregistrement automatique
+s'arrête et un bandeau demande quelle version garder. « Garder les miennes »
+écrit aussitôt la version de l'éditeur de chacun de ces fichiers, sur le texte
+qu'il avait lu (commentaires gardés), scripts non enregistrés compris, et met de côté (`.bak`) ceux dont l'éditeur n'a pas de
+version ; un fichier qui n'a pas pu être écrit reste dans le bandeau.
 
 `deckoderd run --no-device` ne touche pas au Stream Deck : le mode Test de
 l'éditeur devient alors un deck virtuel. L'éditeur et le démon se parlent par
 `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock` (JSON, une ligne par message,
 accessible au seul utilisateur).
+
+### Langue
+
+L'éditeur suit la langue du système : `LANGUAGE`, `LC_ALL`, `LC_MESSAGES`,
+`LANG`, puis la langue et la région choisies dans KDE (`plasma-localerc`), puis
+les préférences du système ; en anglais si aucune n'est traduite. La liste en
+haut à droite (aussi sur l'écran d'erreur du profil) en impose une autre ; le
+choix est gardé dans `~/.config/deckoder-editor/language`, hors du dossier de
+profil. Les textes viennent de `crates/deckoder-i18n/locales/<langue>.json`
+(anglais et français pour l'instant). Ajouter une langue : un fichier avec toutes
+les clés de `en.json`, une entrée dans `LANGUAGES` et, au même rang, son
+`include_str!` dans `SOURCES`. `mgth-i18n` charge les catalogues, cherche les textes
+et remplace les `{paramètres}` en préservant les accolades présentes dans les
+valeurs. Les tests vérifient que chaque catalogue a les clés et les `{paramètres}`
+de l'anglais, et que les clés citées par `tr!` et `msg!` sont exactement celles de
+`en.json`.
 
 ## Scripts
 
@@ -111,11 +147,33 @@ params = { titre = "Cafés", pas = 1 }
 `tick` est appelé après `init`, après chaque appui ou relâchement, quand les
 calques visibles changent, et toutes les `every` secondes.
 
+`init` est rappelé quand le script est modifié ou que les paramètres du bouton
+changent : les champs posés par le script (`key.text`, `key.every`…) sont
+effacés, `key.params`, `key.pos` et `key.layer` sont remis d'après le profil,
+et `key.state` est conservé ; écrivez-le pour qu'il puisse repasser
+(`key.state.n = key.state.n or 0`). Les réponses réseau attendues par
+l'ancienne version ne viendront plus : `init` oublie ce que `key.state` en
+garde (requête « en cours », réponse obtenue pour d'autres paramètres). Quand
+un appui est interrompu (deck débranché, session verrouillée, éditeur
+déconnecté, touche modifiée ou retirée pendant l'appui), la touche reçoit
+`cancel` au lieu de `release`, pour oublier l'appui sans agir ; ce que
+`cancel` demande au deck est ignoré et ses requêtes réseau ne partent pas.
+Une touche modifiée pendant l'appui le reçoit de l'ancienne version, avant
+`init` ; la nouvelle n'a ni l'appui ni son `release`, et l'appui suivant,
+de n'importe quelle entrée, lui parvient. Une touche tenue, avec ou sans
+script, appartient à l'entrée qui l'a enfoncée (deck ou éditeur) : l'appui
+d'une autre entrée est ignoré jusqu'au relâchement (un lanceur ne part pas
+deux fois), et un second appui de la même entrée sans relâchement entre les
+deux annule le premier (`cancel`), même si un autre calque recouvre
+maintenant la touche.
+
 Une touche qui n'est pas affichée (calque caché, ou touche recouverte par un
 autre calque) suit `every_hidden` au lieu de `every` : un autre intervalle, ou
 `false` pour ne plus rien faire jusqu'à ce qu'elle réapparaisse ; elle fait
 alors un `tick` aussitôt. Sans `every_hidden`, rien ne change. Comme `every`,
 il se règle pour tout le script ou touche par touche (`key.every_hidden`).
+`key.hidden` dit si la touche est cachée, par exemple pour espacer ses
+requêtes au rythme de `every_hidden`.
 
 `key.icon` accepte aussi du SVG écrit par le script (`"<svg …>…</svg>"`) : avec
 `key.icon_scale = 1` et sans texte, il dessine toute la touche. Le script `pve`
@@ -127,6 +185,7 @@ s'en sert pour son voyant et ses barres.
 | `key.every` | intervalle propre à la touche ; `nil` arrête les tick |
 | `key.state` | données de la touche, conservées quand le script est modifié |
 | `key.params`, `key.pos`, `key.layer` | paramètres du bouton, position, calque |
+| `key.hidden` | vrai si la touche n'est pas affichée |
 
 | `deck` | |
 |---|---|
@@ -138,6 +197,7 @@ s'en sert pour son voyant et ses barres.
 | `deck.volume(dev?)` | niveau (1.0 = 100 %) et coupure de `"output"` (défaut) ou `"input"` |
 | `deck.set_volume("+5%", dev?)` | change le volume, comme l'action `volume` |
 | `deck.window()` | fenêtre active : `class`, `desktop_file`, `title`, `pid`, ou `nil` |
+| `deck.sleep_inhibitors()` | programmes qui empêchent la mise en veille, le premier d'abord (`app`, `reason`) : vide si elle est autorisée, `nil` si l'état est inconnu |
 | `deck.now()` | secondes écoulées, à virgule |
 
 `app.context()`, `app.commands()`, `app.command(id)` et `app.invoke(id, args?)`
@@ -158,9 +218,19 @@ Exemples dans `examples/profile/scripts` : `horloge`, `chrono` et `compteur`
 `meteo` (réseau, ci-dessous), `pve` (état d'un serveur Proxmox VE, ou d'une
 de ses VM ou conteneurs par numéro ou nom : voyant vert ou rouge, et, avec un
 jeton d'API en lecture seule, CPU et mémoire en barres ; sans nœud ni VM, santé
-du cluster : nœuds en ligne et VM de `vms` démarrées ; un appui peut aussi
-afficher un calque (`calque`) ; en pause quand la touche
-est cachée).
+du cluster : nœuds en ligne et VM de `vms` démarrées ; avec une adresse
+directe (`direct`, l'interface du service de la VM), un voyant rouge est
+vérifié auprès de la VM elle-même, et un appui ouvre cette adresse ; un appui
+peut aussi afficher un calque (`calque`) ; en pause quand la touche
+est cachée), `veille` (voyant vert si la mise en veille est autorisée, rouge
+avec le nom du premier programme qui la bloque).
+
+`deck.sleep_inhibitors()` réunit les blocages de la gestion de l'énergie de
+KDE (lecture vidéo ou audio, présentation…) qui empêchent la mise en veille, et
+les verrous `block` de systemd-logind sur `sleep` ou `idle`
+(`systemd-inhibit --what=sleep`) ; les verrous `delay`, qui ne font que
+retarder la veille, ne comptent pas. Le démon interroge le bus toutes les deux
+secondes tant qu'une touche lit cet état.
 
 ### Réseau
 
@@ -180,14 +250,26 @@ net.http(url, { method = "POST", headers = { ["Content-Type"] = "application/jso
                 body = net.json_encode({ on = true }), timeout = 5 }, function(key, r) … end)
 
 net.tcp("localhost", 12345, "commande\n", function(key, r) print(r.data, r.error) end)
+
+net.connect("192.168.4.125", 8007, function(key, r) key.state.joignable = not r.error end)
 ```
 
 Une réponse HTTP donne `status` (0 sans réponse), `body`, `headers` (noms en
 minuscules) et `error` ; une réponse TCP donne `data` et `error`. `net.tcp`
 envoie les données, ferme son côté de la connexion et lit jusqu'à ce que le
-serveur ferme (5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
-tout, 1 Mio par réponse, 30 s par requête (10 s par défaut). `json_decode`
-donne `nil` pour `null`.
+serveur ferme (5 s au plus). `net.connect` se connecte seulement, puis ferme
+sans rien envoyer ni lire : `error` est `nil` si le port a pris la connexion
+(5 s au plus). Limites : 2 requêtes en cours par touche, 16 en
+tout, 1 Mio par réponse, 30 s par requête (10 s par défaut), 8 Kio par
+adresse, 64 en-têtes et 32 Kio d'en-têtes. `json_decode` donne `nil` pour
+`null`.
+
+Une requête qui modifie quelque chose n'est envoyée que par un seul moteur :
+quand `deckoderd` est connecté, l'aperçu de l'éditeur n'envoie plus que les
+lectures (`GET`, `HEAD`, `net.connect`), pour que ses touches restent à jour ; les autres
+requêtes (`POST`, `PUT`, `DELETE`, `PATCH`, `net.tcp`) reçoivent l'erreur
+« aperçu : seul le deck envoie cette requête ». Une commande déclenchée par un
+`GET` part donc deux fois : préférez `POST` pour ce qui agit.
 
 https utilise TLS 1.3 seulement, avec l'échange de clés hybride post-quantique
 X25519MLKEM768 en premier : voir [docs/crypto.md](docs/crypto.md).
@@ -262,7 +344,8 @@ return { fill = { "2,1-2," .. layer.cols }, buttons = buttons }
 (chemins relatifs, sans `..`). Les boutons ont les mêmes champs que dans un
 fichier TOML, `script` et `params` compris. L'éditeur affiche un calque généré
 en lecture seule ; « Convertir en calque écrit » le fige en TOML (le script est
-gardé en `<Nom>.luau.bak` à l'enregistrement). Exemple : `Pavé`, un pavé
+gardé en `<Nom>.luau.bak`, tel qu'il est enregistré ; Ctrl+Z le remet, et le
+texte non enregistré du script reste dans l'éditeur jusqu'à Ctrl+S). Exemple : `Pavé`, un pavé
 numérique ouvert par la touche 1,1 de Main.
 
 ## Profil
@@ -462,6 +545,7 @@ d'un calque peut reprendre l'état actuel de l'une d'elles.
 | `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` et `net`, types de boutons, calques générés |
 | `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
 | `deckoder-ipc` | sockets Unix du démon : avec l'éditeur, et avec les greffons des applications |
+| `deckoder-i18n` | textes de l'interface : un catalogue JSON par langue, `tr!`, langue du système |
 | `deckoderd` | le démon |
 | `deckoder-editor` | l'éditeur (`deckoder`) |
 
@@ -471,6 +555,15 @@ d'un calque peut reprendre l'état actuel de l'une d'elles.
   d'outils visibles) ; il n'y a pour l'instant que le client Python et une
   application de démonstration.
 - Un calque qui se remplit tout seul avec les commandes du contexte courant.
-
+- Traduire le reste de l'éditeur : seule la fenêtre principale (`app.rs`)
+  passe par `tr!` ; l'inspecteur, le panneau de code, les messages du modèle
+  et du démon sont encore en français. Puis les autres langues de
+  LittleBigMouse et Meteroscope (de, es, it, pl, pt-BR, ja, ko, zh-CN).
 - Vérifier les définitions `.d.luau` avec luau-lsp lui-même (elles sont
   confrontées à l'API réelle par les tests, pas encore à l'analyseur).
+
+## Licence
+
+Deckoder et ses crates sont distribués sous la [licence publique générale GNU](LICENSE),
+version 3 ou, à votre choix, toute version ultérieure publiée par la Free Software
+Foundation (`GPL-3.0-or-later`).

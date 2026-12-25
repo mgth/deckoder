@@ -10,6 +10,7 @@ mod edit;
 mod geometry;
 mod layer;
 mod profile;
+pub mod runtime;
 mod save;
 mod stack;
 mod system;
@@ -19,11 +20,11 @@ pub use app::{APP_KEY, AppCommand, AppContext, ContextValue, FocusedApp, context
 pub use appearance::{Appearance, Color, ParseColorError, TextPosition};
 pub use edit::{EditError, valid_layer_name};
 pub use geometry::{ParsePosError, ParseZoneError, Pos, Zone};
-pub use layer::{ActiveStyle, Button, Layer};
+pub use layer::{ActiveStyle, Button, Layer, UnknownKeys};
 pub use profile::{
     ClearTypeOptions, DECK_FILE, DeckSettings, FileError, KeyboardSettings, LAYERS_DIR, LoadError,
-    Profile, RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,
+    MAX_CLEARTYPE_BLUR, Profile, RenderOptions, SCRIPT_EXT, SCRIPTS_DIR,
 };
-pub use save::{layer_to_toml, settings_to_toml};
+pub use save::{layer_to_toml, new_file_permissions, settings_to_toml, write_atomic};
 pub use stack::{Cell, LayerStack};
-pub use system::{AudioDevice, ParseVolumeError, VolumeChange, WindowInfo};
+pub use system::{AudioDevice, ParseVolumeError, SleepInhibitor, VolumeChange, WindowInfo};

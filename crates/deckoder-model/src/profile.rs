@@ -92,8 +92,24 @@ pub struct ClearTypeOptions {
     /// for the Stream Deck XL's.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub kernel: String,
-    /// Gaussian blur of the pattern, in supersampled pixels.
+    /// Gaussian blur of the pattern, in supersampled pixels, 0 to
+    /// [`MAX_CLEARTYPE_BLUR`].
+    #[serde(deserialize_with = "cleartype_blur")]
     pub blur: f32,
+}
+
+/// Largest ClearType blur: its kernel spans three times as many pixels.
+pub const MAX_CLEARTYPE_BLUR: f32 = 4.0;
+
+fn cleartype_blur<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    let blur = f32::deserialize(d)?;
+    if (0.0..=MAX_CLEARTYPE_BLUR).contains(&blur) {
+        Ok(blur)
+    } else {
+        Err(serde::de::Error::custom(format!(
+            "flou ClearType invalide : {blur} (attendu entre 0 et {MAX_CLEARTYPE_BLUR})"
+        )))
+    }
 }
 
 impl Default for ClearTypeOptions {
@@ -288,6 +304,7 @@ impl Profile {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         let mut missing = Vec::new();
+        let mut invalid = Vec::new();
         let mut check = |name: &str, context: String| {
             if !self.layers.contains_key(name) {
                 out.push(format!("{context} : le calque « {name} » n'existe pas"));
@@ -308,6 +325,9 @@ impl Profile {
                     for name in action.layer_refs() {
                         check(name, context.clone());
                     }
+                    for s in action.invalid_waits() {
+                        invalid.push(format!("{context} : attente de {s} s invalide"));
+                    }
                 }
                 if let Some(active) = &button.active {
                     check(&active.when, context.clone());
@@ -322,6 +342,7 @@ impl Profile {
             }
         }
         out.extend(missing);
+        out.extend(invalid);
         out
     }
 
@@ -375,6 +396,23 @@ mod tests {
         write(tmp.path(), "layers/B.toml", "fill = []\n");
         let err = Profile::load(tmp.path()).unwrap_err();
         assert_eq!(err.0.len(), 2, "{err}");
+    }
+
+    #[test]
+    fn cleartype_blur_is_bounded() {
+        let tmp = tempfile::tempdir().unwrap();
+        for bad in ["inf", "nan", "-1.0", "1e9"] {
+            write(
+                tmp.path(),
+                "deck.toml",
+                &format!("[render.cleartype]\nblur = {bad}\n"),
+            );
+            let err = Profile::load(tmp.path()).unwrap_err();
+            assert!(err.to_string().contains("flou ClearType"), "{bad}: {err}");
+        }
+        write(tmp.path(), "deck.toml", "[render.cleartype]\nblur = 2.5\n");
+        let p = Profile::load(tmp.path()).unwrap();
+        assert_eq!(p.settings.render.cleartype.unwrap().blur, 2.5);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::time::Duration;
 use deckoder_model::AppContext;
 use serde::{Deserialize, Serialize};
 
-use crate::{BindError, send};
+use crate::{BindError, InstanceLock, prepare_dir, send};
 
 /// Version of the protocol; a plugin speaking another one is turned away.
 pub const PROTOCOL: u32 = 1;
@@ -180,20 +180,24 @@ pub struct AppServer {
 
 impl AppServer {
     /// Binds the socket and accepts plugins; events go to `events`, wrapped by
-    /// `wrap`.
+    /// `wrap`. `lock`, the daemon's, is taken for a socket of the same private
+    /// directory: a socket left there is stale and replaced.
     pub fn start<E: Send + 'static>(
         path: &Path,
+        lock: &InstanceLock,
         events: Sender<E>,
         wrap: fn(AppEvent) -> E,
     ) -> Result<AppServer, BindError> {
+        let dir = prepare_dir(path).map_err(BindError::Io)?;
+        assert_eq!(dir, lock.dir.as_path(), "lock taken for another directory");
         if UnixStream::connect(path).is_ok() {
             return Err(BindError::AlreadyRunning(path.into()));
         }
-        let dir = path.parent().expect("socket path has a parent");
-        std::fs::create_dir_all(dir).map_err(BindError::Io)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-            .map_err(BindError::Io)?;
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => tracing::info!("socket périmé remplacé : {}", path.display()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BindError::Io(e)),
+        }
         let listener = UnixListener::bind(path).map_err(BindError::Io)?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
             .map_err(BindError::Io)?;
@@ -390,10 +394,13 @@ mod tests {
 
     #[test]
     fn plugins_connect_talk_and_leave() {
+        // A runtime directory: closed to others, as the daemon requires.
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let path = tmp.path().join("d/apps.sock");
         let (tx, rx) = channel();
-        let server = AppServer::start(&path, tx, |e| e).unwrap();
+        let lock = InstanceLock::acquire(&path.with_file_name("deckoderd.sock")).unwrap();
+        let server = AppServer::start(&path, &lock, tx, |e| e).unwrap();
         let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
 
         let mut plugin = UnixStream::connect(&path).unwrap();

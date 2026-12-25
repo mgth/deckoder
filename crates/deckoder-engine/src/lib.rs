@@ -7,11 +7,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
@@ -23,10 +25,19 @@ use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
 pub use deckoder_script::ScriptError;
 
+/// What pressed a key: the deck, or a client of the daemon (an editor's test
+/// mode) by its connection number. A press ends with its own input's release.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Input {
+    Deck,
+    Client(u64),
+}
+
 /// How often finished icon downloads are looked for.
 const FAVICON_POLL: Duration = Duration::from_millis(200);
 /// How long before looking again for secrets the keyring did not give.
 const SECRETS_RETRY: Duration = Duration::from_secs(30);
+pub use deckoder_script::Network;
 pub use deckoder_script::favicon::{self, FaviconStatus, Favicons};
 use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
@@ -59,6 +70,18 @@ impl Grid {
     pub fn key_count(&self) -> usize {
         self.rows as usize * self.cols as usize
     }
+}
+
+/// A key held down: the button of `layer` that got the press, and the input
+/// that pressed it.
+struct Held {
+    layer: String,
+    /// The button's script, which gets the release or `cancel`.
+    scripted: bool,
+    /// The action it ran: a key without a script is the same key as long as
+    /// it runs the same action.
+    action: Option<Action>,
+    input: Input,
 }
 
 pub struct Engine {
@@ -98,9 +121,15 @@ pub struct Engine {
     /// the layer or why there is none.
     generated: HashMap<String, (String, Grid, Result<Layer, String>)>,
     /// The rest of sequences paused by a `wait`, and when to resume them.
-    waiting: Vec<(Instant, Vec<Action>)>,
+    waiting: Vec<(Instant, VecDeque<Action>)>,
+    /// Keys held down, by position: the key that got the press, which gets
+    /// the release even if another layer covers it meanwhile, and the input
+    /// that pressed it, whose release alone ends the press.
+    pressed: HashMap<Pos, Held>,
     /// Icons of the sites that keys without an icon open.
     favicons: Rc<Favicons>,
+    /// Set when the program stops: nothing more is launched, opened or typed.
+    stop: Option<Arc<AtomicBool>>,
     /// The connected application whose window has the focus.
     app: Option<FocusedApp>,
     /// Commands of the applications, by application; kept after they leave,
@@ -112,14 +141,72 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(profile: Profile, grid: Grid, platform: Box<dyn Platform>) -> Self {
+        Self::with_network(profile, grid, platform, Network::Online)
+    }
+
+    /// An engine whose scripts reach the network as `network` says, from their
+    /// first `init` on: [`Network::Offline`] for a simulation (a preview, a
+    /// check), whose requests must not go out next to the deck's.
+    pub fn with_network(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+    ) -> Self {
+        Self::with_window(profile, grid, platform, network, None)
+    }
+
+    /// An engine started as the desktop is: `window` has the focus. The layers
+    /// its focus shows are in the stack, and the keys of `grid` on the deck's
+    /// screen, before the scripts' first `init`: a script that acts only when
+    /// its key is shown sees whether it is, on the deck that is connected.
+    pub fn with_window(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+        window: Option<WindowInfo>,
+    ) -> Self {
+        Self::build(profile, grid, platform, network, window, None)
+    }
+
+    /// [`Engine::new`] for a program that may be told to stop while the
+    /// engine starts: once `stop` is set, no script runs any more and no
+    /// action reaches the platform. It is looked at before each script's
+    /// `init`, after the blocking work that comes before it (a secret read
+    /// from the keyring), and before each action.
+    pub fn with_stop(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        stop: Arc<AtomicBool>,
+    ) -> Self {
+        Self::build(profile, grid, platform, Network::Online, None, Some(stop))
+    }
+
+    fn build(
+        profile: Profile,
+        grid: Grid,
+        platform: Box<dyn Platform>,
+        network: Network,
+        window: Option<WindowInfo>,
+        stop: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let stack = LayerStack::new(&profile);
         let renderer = Renderer::new(profile.settings.render.clone());
         let platform: Arc<dyn Platform> = Arc::from(platform);
         let mut scripts = ScriptHost::new();
+        scripts.set_network(network);
+        scripts.set_window(window.clone());
         let p = platform.clone();
         scripts.set_volume_query(Box::new(move |d| p.volume(d).map(|v| (v.level, v.muted))));
         let p = platform.clone();
+        scripts.set_sleep_query(Box::new(move || p.sleep_inhibitors()));
+        let p = platform.clone();
         scripts.set_secret_reader(Box::new(move |name| p.secret(name)));
+        if let Some(stop) = &stop {
+            scripts.set_stop(stop.clone());
+        }
         let mut engine = Self {
             given: profile.clone(),
             profile,
@@ -134,19 +221,24 @@ impl Engine {
             script_sources: HashMap::new(),
             ticked_visible: Vec::new(),
             secrets_retry: None,
-            window: None,
+            window,
             focus_shown: BTreeSet::new(),
             locked: false,
             device_colors: false,
             color_errors: Vec::new(),
             generated: HashMap::new(),
             waiting: Vec::new(),
+            pressed: HashMap::new(),
             favicons: Rc::default(),
+            stop,
             app: None,
             app_commands: HashMap::new(),
             invocations: Vec::new(),
         };
-        engine.sync_scripts();
+        // As in a reload: generation, focus rules, then the scripts.
+        engine.generate_layers();
+        engine.apply_focus_rules();
+        engine.bind_scripts();
         engine
     }
 
@@ -171,6 +263,10 @@ impl Engine {
     /// Switches to another deck geometry; every key is redrawn.
     pub fn set_grid(&mut self, grid: Grid) {
         self.grid = grid;
+        // The layers are generated again for this grid; the focus rules are
+        // not applied again here (the stack, and the user's choices in it,
+        // stay as they are): a generated layer whose `focus` depends on the
+        // grid follows it at the next change of the active window.
         self.sync_scripts();
         self.invalidate();
     }
@@ -209,6 +305,9 @@ impl Engine {
     pub fn reload(&mut self, profile: Profile) {
         if profile.settings.render != self.profile.settings.render {
             self.renderer = Renderer::new(profile.settings.render.clone());
+            if let Some(dir) = self.favicons.dir() {
+                self.renderer.set_downloads_dir(Some(dir.to_owned()));
+            }
         } else {
             self.renderer.clear_cache();
         }
@@ -220,8 +319,11 @@ impl Engine {
         // Generators may list files that changed.
         self.generated.clear();
         self.program_icons.borrow_mut().clear();
-        self.sync_scripts();
+        // The focus rules of generated layers are known once they are made,
+        // and the scripts' `init` sees the layers they show.
+        self.generate_layers();
         self.apply_focus_rules();
+        self.bind_scripts();
         self.invalidate();
     }
 
@@ -239,8 +341,9 @@ impl Engine {
         if render_changed {
             self.load_colors();
         }
-        self.sync_scripts();
+        self.generate_layers();
         self.apply_focus_rules();
+        self.bind_scripts();
     }
 
     /// The window that has the focus changed: layers linked to applications
@@ -310,7 +413,8 @@ impl Engine {
     }
 
     /// While the session is locked, keys are ignored and scripts cannot launch,
-    /// open or type anything: nothing reaches the lock screen.
+    /// open or type anything: nothing reaches the lock screen. Keys held are
+    /// released.
     pub fn set_locked(&mut self, locked: bool) {
         if locked != self.locked {
             tracing::info!(
@@ -322,6 +426,9 @@ impl Engine {
                 }
             );
             self.locked = locked;
+        }
+        if locked {
+            self.release_all();
         }
     }
 
@@ -337,6 +444,28 @@ impl Engine {
     /// `context` its plugin's state meets; hides those it showed once they stop
     /// matching. Among the layers shown together, the narrowest go on top.
     fn apply_focus_rules(&mut self) {
+        let matching = self.focus_matching();
+        let gone: Vec<String> = self
+            .focus_shown
+            .iter()
+            .filter(|n| !matching.contains(*n))
+            .cloned()
+            .collect();
+        for name in gone {
+            self.focus_shown.remove(&name);
+            self.stack.apply(&self.profile, LayerOp::Hide, &name);
+        }
+        for name in matching {
+            if !self.stack.is_visible(&name) {
+                self.stack.apply(&self.profile, LayerOp::Show, &name);
+                self.focus_shown.insert(name);
+            }
+        }
+    }
+
+    /// The layers whose `focus` names the active window and whose `context`
+    /// the focused application meets, the narrowest last.
+    fn focus_matching(&self) -> Vec<String> {
         let (window, app) = (self.window.as_ref(), self.app.as_ref());
         let mut matching: Vec<&Layer> = self
             .profile
@@ -351,23 +480,7 @@ impl Engine {
             })
             .collect();
         matching.sort_by_key(|l| l.focus_specificity());
-        let matching: Vec<String> = matching.into_iter().map(|l| l.name.clone()).collect();
-        let gone: Vec<String> = self
-            .focus_shown
-            .iter()
-            .filter(|n| !matching.contains(n))
-            .cloned()
-            .collect();
-        for name in gone {
-            self.focus_shown.remove(&name);
-            self.stack.apply(&self.profile, LayerOp::Hide, &name);
-        }
-        for name in matching {
-            if !self.stack.is_visible(&name) {
-                self.stack.apply(&self.profile, LayerOp::Show, &name);
-                self.focus_shown.insert(name);
-            }
-        }
+        matching.into_iter().map(|l| l.name.clone()).collect()
     }
 
     /// Uses `sources` instead of the script files of the same name (an editor's
@@ -447,6 +560,15 @@ impl Engine {
     /// Generated layers are made first: their buttons may use scripts too.
     pub fn sync_scripts(&mut self) {
         self.generate_layers();
+        self.bind_scripts();
+    }
+
+    /// [`Engine::sync_scripts`] once the layers are generated. The scripts
+    /// learn which keys are on the deck's screen before any `init` runs: an
+    /// `init` reads `key.hidden` of the stack and profile in use, not of the
+    /// previous ones.
+    fn bind_scripts(&mut self) {
+        self.update_shown(Instant::now());
         let bindings: Vec<Binding> = self
             .profile
             .layers
@@ -475,12 +597,12 @@ impl Engine {
         };
         let visible = self.stack.visible();
         self.scripts.sync(&bindings, &read, &visible);
+        self.forget_gone_presses();
         // A secret not found, e.g. in a locked keyring, is looked for again later.
         self.secrets_retry = self
             .scripts
             .secrets_missing()
             .then(|| Instant::now() + SECRETS_RETRY);
-        self.update_shown(Instant::now());
         self.apply_script_effects();
     }
 
@@ -534,16 +656,26 @@ impl Engine {
         any
     }
 
-    /// Runs `steps` in order, until a `wait` puts the rest aside.
-    fn run_steps(&mut self, steps: Vec<Action>, now: Instant) {
-        let mut steps = steps.into_iter();
-        while let Some(action) = steps.next() {
-            if let Action::Wait { seconds } = action {
-                let wait = Duration::from_secs_f64(seconds.clamp(0.0, MAX_WAIT_SECONDS));
-                self.waiting.push((now + wait, steps.collect()));
-                return;
+    /// Runs `steps` in order, until a `wait` puts the rest aside. A nested
+    /// sequence runs in its place: its `wait` pauses what follows it too.
+    fn run_steps(&mut self, mut steps: VecDeque<Action>, now: Instant) {
+        while let Some(action) = steps.pop_front() {
+            match action {
+                Action::Sequence { actions } => {
+                    for a in actions.into_iter().rev() {
+                        steps.push_front(a);
+                    }
+                }
+                Action::Wait { seconds } => {
+                    let Some(at) = wait_until(now, seconds) else {
+                        tracing::warn!("attente de {seconds} s invalide : fin de la séquence");
+                        return;
+                    };
+                    self.waiting.push((at, steps));
+                    return;
+                }
+                action => self.run(&action),
             }
-            self.run(&action);
         }
     }
 
@@ -624,56 +756,148 @@ impl Engine {
         self.image_for(hash, Some(appearance), false).clone()
     }
 
-    /// A key went down, by device index.
+    /// Forgets the presses of keys that are no longer the ones pressed: a
+    /// script key whose binding was rebuilt or removed (its press was called
+    /// off by the scripts' sync), a key without a script removed, given a
+    /// script or another action. The key is free for any input; the release of
+    /// the input that pressed it ends nothing.
+    fn forget_gone_presses(&mut self) {
+        let (profile, scripts) = (&self.profile, &self.scripts);
+        self.pressed.retain(|pos, held| {
+            if held.scripted {
+                return scripts.is_held(&held.layer, *pos);
+            }
+            profile
+                .layers
+                .get(&held.layer)
+                .and_then(|l| l.buttons.get(pos))
+                .is_some_and(|b| b.script.is_none() && b.action == held.action)
+        });
+    }
+
+    /// A key of the deck went down, by device index.
     pub fn key_down(&mut self, index: usize) {
         if index < self.grid.key_count() {
-            self.press(Pos::from_index(index, self.grid.cols));
+            self.press_from(Input::Deck, Pos::from_index(index, self.grid.cols));
         }
     }
 
-    /// A key went up, by device index.
+    /// A key of the deck went up, by device index.
     pub fn key_up(&mut self, index: usize) {
         if index < self.grid.key_count() {
-            self.release(Pos::from_index(index, self.grid.cols));
+            self.release_from(Input::Deck, Pos::from_index(index, self.grid.cols));
         }
     }
 
-    /// Runs the action of the key shown at `pos`, then its script's `press`.
+    /// [`Engine::press_from`] the deck.
     pub fn press(&mut self, pos: Pos) {
+        self.press_from(Input::Deck, pos);
+    }
+
+    /// [`Engine::release_from`] the deck.
+    pub fn release(&mut self, pos: Pos) {
+        self.release_from(Input::Deck, pos);
+    }
+
+    /// Runs the action of the key shown at `pos`, then its script's `press`;
+    /// the press is `input`'s until it releases it, script or not. While
+    /// another input holds the key at `pos`, its presses there are ignored:
+    /// the key is already down, and only the input holding it ends that
+    /// press. The same input pressing again without its release (a key-up
+    /// lost) calls off the key it pressed first, whatever is shown there now.
+    pub fn press_from(&mut self, input: Input, pos: Pos) {
         if self.locked {
             return;
         }
-        let (action, script_layer) = match self.stack.resolve(&self.profile, pos) {
+        if let Some(held) = self.pressed.get(&pos)
+            && held.input != input
+        {
+            tracing::debug!(
+                "touche {pos} déjà tenue par {:?} : appui de {input:?} ignoré",
+                held.input
+            );
+            return;
+        }
+        // No release was seen: the earlier press is called off, not released.
+        self.cancel_where(|i| i == input, Some(pos));
+        let held = match self.stack.resolve(&self.profile, pos) {
             Cell::Button { button, layer } => {
                 tracing::debug!("touche {pos} → calque « {} »", layer.name);
-                (
-                    button.action.clone(),
-                    button.script.as_ref().map(|_| layer.name.clone()),
-                )
+                Some(Held {
+                    layer: layer.name.clone(),
+                    scripted: button.script.is_some(),
+                    action: button.action.clone(),
+                    input,
+                })
             }
-            _ => (None, None),
+            _ => None,
         };
+        let Some(held) = held else {
+            return;
+        };
+        let (layer, scripted, action) = (held.layer.clone(), held.scripted, held.action.clone());
+        self.pressed.insert(pos, held);
         if let Some(action) = action {
             self.run(&action);
         }
-        if let Some(layer) = script_layer {
+        if scripted {
             let visible = self.stack.visible();
             self.scripts.press(&layer, pos, &visible);
             self.apply_script_effects();
         }
     }
 
-    /// Calls the `release` of the script of the key shown at `pos`.
-    pub fn release(&mut self, pos: Pos) {
-        if self.locked {
-            return;
+    /// `input` released `pos`: calls the `release` of the script whose key got
+    /// its press there, even if another layer shows there now. Nothing if the
+    /// press there is another input's, e.g. the editor's while the deck's own
+    /// press of that key was ignored.
+    pub fn release_from(&mut self, input: Input, pos: Pos) {
+        match self.pressed.get(&pos) {
+            Some(held) if held.input == input => {}
+            _ => return,
         }
-        if let Cell::Button { button, layer } = self.stack.resolve(&self.profile, pos)
-            && button.script.is_some()
-        {
-            let layer = layer.name.clone();
+        let held = self.pressed.remove(&pos).expect("checked above");
+        if held.scripted {
             let visible = self.stack.visible();
-            self.scripts.release(&layer, pos, &visible);
+            self.scripts.release(&held.layer, pos, &visible);
+            self.apply_script_effects();
+        }
+    }
+
+    /// Calls off the presses `input` holds, e.g. because the editor that made
+    /// them went away or the deck was unplugged: their scripts get `cancel`
+    /// instead of `release`. Other inputs keep theirs.
+    pub fn cancel_from(&mut self, input: Input) {
+        self.cancel_where(|i| i == input, None);
+    }
+
+    /// Calls off every press held, e.g. when the session locks: no script stays
+    /// in a long press, and none acts as if its key were released; each gets
+    /// `cancel` instead of `release`.
+    pub fn release_all(&mut self) {
+        self.cancel_where(|_| true, None);
+    }
+
+    /// Calls off the presses held by an input `owned` accepts, at `only` or
+    /// everywhere: their scripts get `cancel`.
+    fn cancel_where(&mut self, owned: impl Fn(Input) -> bool, only: Option<Pos>) {
+        let mut held: Vec<Pos> = self
+            .pressed
+            .iter()
+            .filter(|(pos, h)| owned(h.input) && only.is_none_or(|p| p == **pos))
+            .map(|(pos, _)| *pos)
+            .collect();
+        held.sort();
+        let visible = self.stack.visible();
+        let mut cancelled = false;
+        for pos in held {
+            let h = self.pressed.remove(&pos).expect("listed above");
+            if h.scripted {
+                self.scripts.cancel(&h.layer, pos, &visible);
+                cancelled = true;
+            }
+        }
+        if cancelled {
             self.apply_script_effects();
         }
     }
@@ -688,7 +912,16 @@ impl Engine {
         }
     }
 
+    /// Whether the program asked to stop (see [`Engine::with_stop`]).
+    pub fn stopping(&self) -> bool {
+        self.stop.as_ref().is_some_and(|s| s.load(Ordering::SeqCst))
+    }
+
     fn run(&mut self, action: &Action) {
+        if self.stopping() {
+            tracing::info!("arrêt demandé : action ignorée");
+            return;
+        }
         if self.locked
             && !matches!(
                 action,
@@ -762,7 +995,9 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Sequence { actions } => self.run_steps(actions.clone(), Instant::now()),
+            Action::Sequence { actions } => {
+                self.run_steps(actions.iter().cloned().collect(), Instant::now())
+            }
             Action::Wait { .. } => {}
             Action::App { app, command, args } => self.invocations.push(AppInvocation {
                 app: app.clone(),
@@ -774,6 +1009,8 @@ impl Engine {
 
     /// Looks for the icons of web sites in `dir`, downloading the missing ones.
     pub fn enable_favicons(&mut self, dir: PathBuf) {
+        // Downloaded SVGs may not read local files, wherever they are stored.
+        self.renderer.set_downloads_dir(Some(dir.clone()));
         self.favicons = Rc::new(Favicons::new(Some(dir)));
         self.invalidate();
     }
@@ -781,6 +1018,13 @@ impl Engine {
     /// The icons of web sites, shared with the editor's widgets.
     pub fn favicons(&self) -> Rc<Favicons> {
         self.favicons.clone()
+    }
+
+    /// Whether the scripts' requests are sent from now on; offline, every one
+    /// (`init`, `tick`, presses, callbacks) is answered with a failure. For
+    /// the editor's preview while the deck runs the same keys for real.
+    pub fn set_network(&mut self, network: Network) {
+        self.scripts.set_network(network);
     }
 
     /// Reads the secrets of the keyring again, e.g. after the editor stored one.
@@ -924,6 +1168,17 @@ impl Engine {
             }
         })
     }
+}
+
+/// When a `wait` of `seconds` started at `now` ends, at most
+/// [`MAX_WAIT_SECONDS`] later; `None` for NaN or an infinity.
+fn wait_until(now: Instant, seconds: f64) -> Option<Instant> {
+    if !seconds.is_finite() {
+        return None;
+    }
+    now.checked_add(Duration::from_secs_f64(
+        seconds.clamp(0.0, MAX_WAIT_SECONDS),
+    ))
 }
 
 #[cfg(test)]
@@ -1203,11 +1458,12 @@ mod tests {
                 .and_then(|a| a.text.clone())
                 .unwrap_or_default()
         };
-        // Dev is hidden: one tick at most, then none.
+        // Dev is hidden from the start: no tick at all.
         let now = Instant::now();
         e.tick(now);
         e.tick(now + Duration::from_millis(100));
         let paused = text(&e);
+        assert_eq!(paused, "", "never ticked while hidden");
         assert!(e.next_tick().is_none(), "nothing left to tick");
         e.tick(now + Duration::from_secs(1));
         assert_eq!(text(&e), paused);
@@ -1276,6 +1532,163 @@ mod tests {
         e.tick(Instant::now());
         assert!(e.script_error(key).unwrap().contains("cassé"));
         assert_eq!(e.updates().len(), 1, "the error mark redraws the key");
+    }
+
+    /// `init` reads `key.hidden` of the stack in use: at startup (Dev hidden),
+    /// after a profile change (a new key on a shown layer), and with the layers
+    /// the focus shows.
+    #[test]
+    fn init_sees_the_keys_on_the_deck() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SCRIPTS_DIR)).unwrap();
+        std::fs::write(
+            dir.path().join(SCRIPTS_DIR).join("v.luau"),
+            "return { init = function(key) key.state.vu = key.hidden end,
+                tick = function(key) key.text = tostring(key.state.vu) end }",
+        )
+        .unwrap();
+        let script = || Button {
+            script: Some("v".into()),
+            ..Default::default()
+        };
+        let mut p = profile();
+        p.dir = dir.path().to_owned();
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .insert("2,3".parse().unwrap(), script());
+        p.layers
+            .get_mut("Dev")
+            .unwrap()
+            .buttons
+            .insert("2,2".parse().unwrap(), script());
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(RecordingPlatform::default()));
+        let seen = |e: &mut Engine, layer: &str, at: &str| {
+            e.tick(Instant::now());
+            e.scripts
+                .overlay(layer, at.parse().unwrap())
+                .and_then(|a| a.text.clone())
+        };
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert_eq!(seen(&mut e, "Main", "2,3").as_deref(), Some("false"));
+        assert_eq!(seen(&mut e, "Dev", "2,2").as_deref(), Some("true"));
+        // A new key of a shown layer, in a changed profile.
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .insert("2,4".parse().unwrap(), script());
+        e.set_profile(p.clone());
+        assert_eq!(seen(&mut e, "Main", "2,4").as_deref(), Some("false"));
+        // A layer the focus shows, in a changed profile: on the deck.
+        e.set_active_window(Some(WindowInfo {
+            class: "kate".into(),
+            ..Default::default()
+        }));
+        let dev = p.layers.get_mut("Dev").unwrap();
+        dev.focus = vec!["kate".into()];
+        dev.buttons.insert("2,5".parse().unwrap(), script());
+        e.reload(p);
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(seen(&mut e, "Dev", "2,5").as_deref(), Some("false"));
+    }
+
+    /// Started on a small deck with an application in front: `init` sees the
+    /// keys off that deck and those the application's layer covers as hidden,
+    /// so a script acting only when shown does nothing from them.
+    #[test]
+    fn init_sees_the_deck_and_focus_it_starts_with() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(SCRIPTS_DIR)).unwrap();
+        std::fs::write(
+            dir.path().join(SCRIPTS_DIR).join("v.luau"),
+            "return { init = function(key)
+                    if not key.hidden then deck.keys(key.params.k) end
+                end }",
+        )
+        .unwrap();
+        let script = |k: &str| Button {
+            script: Some("v".into()),
+            params: [("k".to_string(), toml::Value::from(k))].into(),
+            ..Default::default()
+        };
+        let mut p = profile();
+        p.dir = dir.path().to_owned();
+        let main = p.layers.get_mut("Main").unwrap();
+        main.buttons.insert("1,1".parse().unwrap(), script("a"));
+        main.buttons.insert("1,8".parse().unwrap(), script("b"));
+        main.buttons.insert("3,2".parse().unwrap(), script("c"));
+        let dev = p.layers.get_mut("Dev").unwrap();
+        dev.focus = vec!["kate".into()];
+        dev.buttons
+            .insert("1,1".parse().unwrap(), Button::default());
+        let small = Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        };
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::with_window(
+            p,
+            small,
+            Box::new(Shared(rec.clone())),
+            Network::Online,
+            Some(WindowInfo {
+                class: "kate".into(),
+                ..Default::default()
+            }),
+        );
+        e.tick(Instant::now());
+        assert!(e.script_errors().is_empty(), "{:?}", e.script_errors());
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["c"]);
+    }
+
+    /// The example profile with Kate in front shows Dev; Music chosen by hand
+    /// replaces it (exclusive group). A deck of another size connecting
+    /// changes neither the window nor Dev's rule: Music stays, Dev does not
+    /// come back.
+    #[test]
+    fn a_grid_change_keeps_the_layer_chosen_by_hand() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/profile");
+        let p = Profile::load(&dir).unwrap();
+        let rec = Arc::new(RecordingPlatform::default());
+        // No keyring of the machine running the tests.
+        *rec.secrets.lock().unwrap() = Some(HashMap::new());
+        let mut e = Engine::with_window(
+            p,
+            Grid::XL,
+            Box::new(Shared(rec)),
+            Network::Offline("test".into()),
+            Some(WindowInfo {
+                class: "org.kde.kate".into(),
+                ..Default::default()
+            }),
+        );
+        assert!(e.stack().is_visible("Dev"));
+        // The Music entry of the menu, row 4.
+        let music: Pos = "4,4".parse().unwrap();
+        e.press(music);
+        e.release(music);
+        assert!(e.stack().is_visible("Music") && !e.stack().is_visible("Dev"));
+        e.set_grid(Grid {
+            rows: 3,
+            cols: 5,
+            key_size: 72,
+        });
+        assert!(e.stack().is_visible("Music"), "kept on the new deck");
+        assert!(!e.stack().is_visible("Dev"), "not brought back");
+        // The focus moving still hides and shows Dev by its rule.
+        e.set_active_window(Some(WindowInfo {
+            class: "firefox".into(),
+            ..Default::default()
+        }));
+        e.set_active_window(Some(WindowInfo {
+            class: "kate".into(),
+            ..Default::default()
+        }));
+        assert!(e.stack().is_visible("Dev"));
     }
 
     #[test]
@@ -1533,6 +1946,481 @@ mod tests {
         assert!(e.tick(resume));
         assert_eq!(rec.keys.lock().unwrap().as_slice(), ["ctrl+c", "ctrl+v"]);
         assert_eq!(e.next_tick(), None);
+    }
+
+    /// A `wait` inside a nested sequence pauses the outer one too.
+    #[test]
+    fn nested_waits_pause_the_whole_sequence() {
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut p = profile();
+        let keys = |k: &str| Action::Keys { keys: k.into() };
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            "1,2".parse().unwrap(),
+            button(Action::Sequence {
+                actions: vec![
+                    Action::Sequence {
+                        actions: vec![Action::Wait { seconds: 0.2 }, keys("A")],
+                    },
+                    keys("B"),
+                ],
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.press("1,2".parse().unwrap());
+        assert!(rec.keys.lock().unwrap().is_empty());
+        let resume = e.next_tick().unwrap();
+        e.tick(resume);
+        assert_eq!(rec.keys.lock().unwrap().as_slice(), ["A", "B"]);
+    }
+
+    /// A NaN or infinite `wait` ends its sequence instead of panicking.
+    #[test]
+    fn invalid_waits_end_the_sequence() {
+        for seconds in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let rec = Arc::new(RecordingPlatform::default());
+            let mut p = profile();
+            p.layers.get_mut("Main").unwrap().buttons.insert(
+                "1,2".parse().unwrap(),
+                button(Action::Sequence {
+                    actions: vec![
+                        Action::Keys { keys: "A".into() },
+                        Action::Wait { seconds },
+                        Action::Keys { keys: "B".into() },
+                    ],
+                }),
+            );
+            let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+            e.press("1,2".parse().unwrap());
+            assert_eq!(rec.keys.lock().unwrap().as_slice(), ["A"], "{seconds}");
+            if seconds.is_finite() {
+                let at = e.next_tick().unwrap();
+                assert!(at <= Instant::now() + Duration::from_secs_f64(MAX_WAIT_SECONDS));
+            } else {
+                assert_eq!(e.next_tick(), None, "{seconds}");
+            }
+        }
+    }
+
+    /// A press belongs to the input that made it: the deck's key-up does not
+    /// end an editor's press, an unplugged deck calls off only its own presses,
+    /// an editor that leaves only its own.
+    #[test]
+    fn presses_belong_to_their_input() {
+        let (a, b): (Pos, Pos) = ("1,2".parse().unwrap(), "1,3".parse().unwrap());
+        let mut p = profile();
+        for at in [a, b] {
+            p.layers.get_mut("Main").unwrap().buttons.insert(
+                at,
+                Button {
+                    script: Some("s".into()),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_script_sources(HashMap::from([(
+            "s".to_string(),
+            "return { init = function(key) key.state.p, key.state.r, key.state.c = 0, 0, 0 end,
+                press = function(key) key.state.p += 1 end,
+                release = function(key) key.state.r += 1 end,
+                cancel = function(key) key.state.c += 1 end,
+                tick = function(key)
+                    key.text = string.format('%d %d %d', key.state.p, key.state.r, key.state.c)
+                end }"
+                .to_string(),
+        )]));
+        // Presses, releases and calls-off each key got.
+        let seen = |e: &mut Engine, at: Pos| {
+            e.tick(Instant::now());
+            e.scripts
+                .overlay("Main", at)
+                .and_then(|o| o.text.clone())
+                .unwrap_or_default()
+        };
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        // The editor's press of a key the deck holds is ignored: its release
+        // ends nothing, the deck's key-up ends the deck's press.
+        e.press_from(deck, a);
+        e.press_from(editor, a);
+        assert_eq!(seen(&mut e, a), "1 0 0");
+        e.release_from(editor, a);
+        assert_eq!(seen(&mut e, a), "1 0 0", "the deck still holds it");
+        e.release_from(deck, a);
+        assert_eq!(seen(&mut e, a), "1 1 0");
+        // The deck unplugged: its press is called off, the editor's stays.
+        e.press_from(deck, a);
+        e.press_from(editor, b);
+        e.cancel_from(deck);
+        assert_eq!(seen(&mut e, a), "2 1 1");
+        assert_eq!(seen(&mut e, b), "1 0 0");
+        // Another editor leaving does not touch it; its own leaving does.
+        e.cancel_from(Input::Client(2));
+        assert_eq!(seen(&mut e, b), "1 0 0");
+        e.cancel_from(editor);
+        assert_eq!(seen(&mut e, b), "1 0 1");
+        e.release_from(editor, b);
+        assert_eq!(seen(&mut e, b), "1 0 1", "nothing left to release");
+    }
+
+    /// Two inputs pressing the same key (the supplied volume script): the
+    /// second press is ignored, so nothing acts before the key that was
+    /// pressed first is released, and then only once. The same input pressing
+    /// again without its release (a key-up lost) calls the first press off.
+    #[test]
+    fn overlapping_presses_do_not_release_the_held_key() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("volume".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([(
+            "volume".to_string(),
+            include_str!("../../../examples/profile/scripts/volume.luau").to_string(),
+        )]));
+        let changes = |rec: &RecordingPlatform| rec.volume_changes.lock().unwrap().len();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        // Deck then editor: neither press acts.
+        e.press_from(deck, at);
+        e.press_from(editor, at);
+        assert_eq!(changes(&rec), 0, "a press does not toggle the mute");
+        e.release_from(editor, at);
+        assert_eq!(changes(&rec), 0, "the editor's press was ignored");
+        e.release_from(deck, at);
+        assert_eq!(changes(&rec), 1, "the deck's release toggles it once");
+        // Editor then deck: the same the other way round.
+        e.press_from(editor, at);
+        e.press_from(deck, at);
+        e.release_from(deck, at);
+        assert_eq!(changes(&rec), 1);
+        e.release_from(editor, at);
+        assert_eq!(changes(&rec), 2);
+        // The deck pressing twice without its key-up: the first press is
+        // called off, not released.
+        e.press(at);
+        e.press(at);
+        assert_eq!(changes(&rec), 2);
+        e.release(at);
+        assert_eq!(changes(&rec), 3);
+    }
+
+    /// A key without a script is held too: while the deck holds a launcher,
+    /// the editor's press of it launches nothing; once released, it does.
+    #[test]
+    fn held_launchers_belong_to_their_input() {
+        let (mut e, rec) = engine();
+        let at: Pos = "1,1".parse().unwrap();
+        let launched = |rec: &RecordingPlatform| rec.launched.lock().unwrap().len();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 1);
+        e.press_from(editor, at);
+        e.release_from(editor, at);
+        assert_eq!(launched(&rec), 1, "the deck holds it");
+        e.release_from(deck, at);
+        e.press_from(editor, at);
+        assert_eq!(launched(&rec), 2, "free again");
+        // The other way round.
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 2, "the editor holds it");
+        e.release_from(editor, at);
+        e.press_from(deck, at);
+        assert_eq!(launched(&rec), 3);
+    }
+
+    /// The deck pressing again without its key-up where its first press showed
+    /// a layer with a plain key: the script key under it, which got the first
+    /// press, has it called off; the key-up reaches the plain key it pressed
+    /// the second time, not the script.
+    #[test]
+    fn repeats_call_off_the_press_under_an_overlay() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("bas".into()),
+                ..Default::default()
+            },
+        );
+        let mut top = Layer {
+            name: "Haut".into(),
+            ..Default::default()
+        };
+        top.buttons.insert(
+            at,
+            Button {
+                appearance: Appearance {
+                    text: Some("H".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        p.layers.insert("Haut".into(), top);
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([(
+            "bas".to_string(),
+            r#"return {
+                init = function(key) key.state.c = 0 end,
+                press = function(key) deck.show("Haut") end,
+                release = function(key) deck.keys("ctrl+v") end,
+                cancel = function(key) key.state.c += 1 end,
+                tick = function(key) key.text = tostring(key.state.c) end,
+            }"#
+            .to_string(),
+        )]));
+        e.press(at);
+        assert!(e.stack().is_visible("Haut"));
+        e.press(at);
+        e.release(at);
+        e.tick(Instant::now());
+        assert!(rec.keys.lock().unwrap().is_empty(), "no release of bas");
+        assert_eq!(
+            e.scripts
+                .overlay("Main", at)
+                .and_then(|o| o.text.clone())
+                .as_deref(),
+            Some("1"),
+            "its press was called off"
+        );
+    }
+
+    /// A held script key whose binding goes (new code, or another button in
+    /// its place) has its press called off: the key is free, the editor's
+    /// press of the new key acts and is its own to release.
+    #[test]
+    fn replaced_held_keys_are_free() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(Shared(rec.clone())));
+        let src = |n: u32| {
+            format!(
+                "return {{ press = function(key) deck.keys('p{n}') end, \
+                 release = function(key) deck.keys('r{n}') end }}"
+            )
+        };
+        let keys = |rec: &RecordingPlatform| rec.keys.lock().unwrap().clone();
+        let (deck, editor) = (Input::Deck, Input::Client(1));
+        e.set_script_sources(HashMap::from([("s".to_string(), src(1))]));
+        e.press_from(deck, at);
+        e.set_script_sources(HashMap::from([("s".to_string(), src(2))]));
+        e.press_from(editor, at);
+        e.release_from(deck, at);
+        e.release_from(editor, at);
+        assert_eq!(keys(&rec), ["p1", "p2", "r2"]);
+        // Replaced by a launcher.
+        e.press_from(deck, at);
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            button(Action::Launch {
+                program: "kate".into(),
+                args: vec![],
+                mode: Default::default(),
+                working_dir: None,
+            }),
+        );
+        e.reload(p);
+        e.press_from(editor, at);
+        assert_eq!(rec.launched.lock().unwrap().len(), 1, "the launcher acts");
+        e.release_from(deck, at);
+        assert_eq!(keys(&rec), ["p1", "p2", "r2", "p2"]);
+    }
+
+    /// The release goes to the script key that got the press, even when the
+    /// press showed another layer over it; locking the session releases it.
+    #[test]
+    fn releases_go_to_the_pressed_key() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        let scripted = |s: &str| Button {
+            script: Some(s.into()),
+            ..Default::default()
+        };
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .insert(at, scripted("bas"));
+        let mut top = Layer {
+            name: "Haut".into(),
+            ..Default::default()
+        };
+        top.buttons.insert(at, scripted("haut"));
+        p.layers.insert("Haut".into(), top);
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p, Grid::XL, Box::new(Shared(rec.clone())));
+        e.set_script_sources(HashMap::from([
+            (
+                "bas".to_string(),
+                r#"return {
+                    press = function(key) key.state.held = true; deck.show("Haut") end,
+                    release = function(key)
+                        key.state.held = false
+                        deck.keys("ctrl+v")
+                        deck.set_volume("toggle_mute")
+                    end,
+                    cancel = function(key) key.state.held = false end,
+                    tick = function(key) key.text = if key.state.held then "tenu" else "libre" end,
+                }"#
+                .to_string(),
+            ),
+            (
+                "haut".to_string(),
+                r#"return { release = function(key) key.text = "relâché sans appui" end }"#
+                    .to_string(),
+            ),
+        ]));
+        let text = |e: &Engine, layer: &str| {
+            e.scripts
+                .overlay(layer, at)
+                .and_then(|a| a.text.clone())
+                .unwrap_or_default()
+        };
+        e.press(at);
+        assert!(e.stack().is_visible("Haut"));
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "tenu");
+        e.release(at);
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "libre");
+        assert_eq!(text(&e, "Haut"), "");
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+        assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
+        // Locking, or losing the deck, calls off a key held: it is no longer
+        // held, and what its release does (even the volume, allowed while
+        // locked) does not happen.
+        for lock in [true, false] {
+            e.layer_op(LayerOp::Hide, "Haut");
+            e.press(at);
+            e.tick(Instant::now());
+            assert_eq!(text(&e, "Main"), "tenu");
+            if lock {
+                e.set_locked(true);
+            } else {
+                e.release_all();
+            }
+            e.tick(Instant::now());
+            assert_eq!(text(&e, "Main"), "libre", "lock: {lock}");
+            assert_eq!(rec.keys.lock().unwrap().len(), 1, "lock: {lock}");
+            assert_eq!(rec.volume_changes.lock().unwrap().len(), 1, "lock: {lock}");
+            e.set_locked(false);
+            e.release(at);
+            assert_eq!(rec.volume_changes.lock().unwrap().len(), 1, "lock: {lock}");
+            assert_eq!(text(&e, "Haut"), "");
+        }
+        // The presses of an editor that went away: the same.
+        e.layer_op(LayerOp::Hide, "Haut");
+        e.press_from(Input::Client(1), at);
+        e.cancel_from(Input::Client(1));
+        e.tick(Instant::now());
+        assert_eq!(text(&e, "Main"), "libre");
+        e.release_from(Input::Client(1), at);
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+        assert_eq!(rec.volume_changes.lock().unwrap().len(), 1);
+    }
+
+    /// A key rebuilt while held (new source, new parameters) never got the
+    /// press: the release does not reach it.
+    #[test]
+    fn rebuilt_keys_get_no_release() {
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
+        );
+        let rec = Arc::new(RecordingPlatform::default());
+        let mut e = Engine::new(p.clone(), Grid::XL, Box::new(Shared(rec.clone())));
+        let src = |n: u32| {
+            format!(
+                "-- version {n}\nreturn {{ press = function(key) end, \
+                 release = function(key) deck.keys('ctrl+v') end }}"
+            )
+        };
+        e.set_script_sources(HashMap::from([("s".to_string(), src(1))]));
+        e.press(at);
+        e.set_script_sources(HashMap::from([("s".to_string(), src(2))]));
+        e.release(at);
+        assert!(rec.keys.lock().unwrap().is_empty(), "new source");
+        e.press(at);
+        p.layers
+            .get_mut("Main")
+            .unwrap()
+            .buttons
+            .get_mut(&at)
+            .unwrap()
+            .params
+            .insert("x".into(), toml::Value::Integer(1));
+        e.reload(p);
+        e.release(at);
+        assert!(rec.keys.lock().unwrap().is_empty(), "new parameters");
+        // A press of the rebuilt key is released as usual.
+        e.press(at);
+        e.release(at);
+        assert_eq!(rec.keys.lock().unwrap().len(), 1);
+    }
+
+    /// An offline engine sends nothing, from the first `init` on.
+    #[test]
+    fn offline_engines_send_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Read by `init`, before any source can be given.
+        let dir = std::env::temp_dir().join(format!("deckoder-offline-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        std::fs::write(
+            dir.join("scripts/s.luau"),
+            format!(
+                r#"return {{
+                    init = function(key)
+                        net.tcp("127.0.0.1", {port}, "", function(key, r) key.state.e = r.error end)
+                    end,
+                    tick = function(key) key.text = key.state.e or "…" end,
+                }}"#
+            ),
+        )
+        .unwrap();
+        let at: Pos = "1,2".parse().unwrap();
+        let mut p = profile();
+        p.dir = dir.clone();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("s".into()),
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::with_network(
+            p,
+            Grid::XL,
+            Box::new(RecordingPlatform::default()),
+            Network::Offline("simulation".into()),
+        );
+        e.tick(Instant::now());
+        e.tick(Instant::now());
+        let shown = e.scripts.overlay("Main", at).and_then(|a| a.text.clone());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(shown.as_deref(), Some("simulation"));
+        assert!(listener.accept().is_err(), "nothing reached the server");
     }
 
     /// A web key without an icon shows its site's icon once it is in the

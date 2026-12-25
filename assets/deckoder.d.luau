@@ -13,7 +13,7 @@ type AudioDevice = "output" | "input"
 
 --- La touche dessinée par le script. Les champs d'apparence modifiés dans
 --- `tick` (ou `init`, `press`…) s'appliquent au prochain dessin.
-declare class Key
+declare extern type Key with
 	text: string?
 	--- Nom d'icône du thème, chemin d'image, ou SVG écrit par le script
 	--- (`<svg …>…</svg>`, viewBox libre) : avec `icon_scale = 1`, il couvre la touche.
@@ -31,19 +31,30 @@ declare class Key
 	every_hidden: (number | false)?
 	--- Données libres, gardées quand le script est rechargé.
 	state: { [any]: any }
-	--- Paramètres du bouton, valeurs par défaut du type comprises.
+	--- Paramètres du bouton, valeurs par défaut du type comprises ; remis
+	--- d'après le profil quand la touche est reconstruite.
 	params: { [string]: any }
 	--- Position de la touche, "ligne,colonne".
 	pos: string
 	--- Calque du bouton.
 	layer: string
+	--- Vrai quand la touche n'est pas affichée (calque caché ou touche
+	--- recouverte) : elle suit alors `every_hidden`.
+	hidden: boolean
 end
 
-declare class Window
+declare extern type Window with
 	class: string
 	desktop_file: string
 	title: string
 	pid: number
+end
+
+declare extern type SleepInhibitor with
+	--- Nom du programme : « firefox ».
+	app: string
+	--- Raison donnée par le programme : « Lecture vidéo en cours ».
+	reason: string
 end
 
 declare deck: {
@@ -70,10 +81,13 @@ declare deck: {
 	set_volume: (change: string, device: AudioDevice?) -> (),
 	--- La fenêtre active, ou nil.
 	window: () -> Window?,
+	--- Ce qui empêche la mise en veille, le premier d'abord : vide si elle est
+	--- autorisée, nil tant que l'état est inconnu.
+	sleep_inhibitors: () -> { SleepInhibitor }?,
 }
 
 --- Une commande d'une application connectée.
-declare class AppCommand
+declare extern type AppCommand with
 	--- Nom que l'application lui donne : "Sketcher_CreateLine".
 	id: string
 	label: string
@@ -125,9 +139,14 @@ type TcpResponse = {
 --- Réseau, sans bloquer le deck : la fonction rend la main tout de suite et
 --- `callback` est appelé plus tard avec la touche et la réponse.
 declare net: {
-	http: (url: string, options: HttpRequest?, callback: (key: Key, response: HttpResponse) -> ()) -> (),
+	--- `options` peut être omis : net.http(url, callback).
+	http: ((url: string, callback: (key: Key, response: HttpResponse) -> ()) -> ())
+		& ((url: string, options: HttpRequest?, callback: (key: Key, response: HttpResponse) -> ()) -> ()),
 	--- Se connecte, envoie `data`, lit la réponse jusqu'à la fermeture.
 	tcp: (host: string, port: number, data: string, callback: (key: Key, response: TcpResponse) -> ()) -> (),
+	--- Se connecte seulement, puis ferme : `error` est nil si le port a pris
+	--- la connexion. Rien n'est envoyé ni lu (`data` est vide).
+	connect: (host: string, port: number, callback: (key: Key, response: TcpResponse) -> ()) -> (),
 	--- Décode du JSON en table Luau, encode une table en JSON.
 	json_decode: (text: string) -> any,
 	json_encode: (value: any) -> string,
@@ -154,10 +173,22 @@ type ButtonScript = {
 	--- Secondes entre deux `tick` quand la touche n'est pas affichée ; false :
 	--- en pause jusqu'à ce qu'elle réapparaisse ; nil : comme `every`.
 	every_hidden: (number | false)?,
+	--- À la création de la touche, et de nouveau quand le script est rechargé
+	--- ou que ses paramètres changent : les champs posés par le script sont
+	--- alors effacés, `params`, `pos` et `layer` remis d'après le profil,
+	--- `key.state` est gardé. Les réponses attendues ne viendront plus : à
+	--- oublier dans `key.state`. Un appui en cours reçoit d'abord `cancel` de
+	--- l'ancienne version, et la nouvelle n'aura pas son `release`.
 	init: ((key: Key) -> ())?,
 	tick: ((key: Key, dt: number) -> ())?,
 	press: ((key: Key) -> ())?,
 	release: ((key: Key) -> ())?,
+	--- À la place de `release` quand l'appui est interrompu (deck débranché,
+	--- session verrouillée, éditeur déconnecté, touche modifiée ou retirée,
+	--- second appui de la même entrée sans relâchement) :
+	--- pour oublier l'appui ; ce qu'il demande au deck est ignoré, ses
+	--- requêtes réseau ne partent pas.
+	cancel: ((key: Key) -> ())?,
 	--- Fait du script un type de bouton proposé par l'éditeur.
 	button: {
 		label: string,

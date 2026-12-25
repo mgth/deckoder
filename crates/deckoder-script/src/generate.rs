@@ -70,6 +70,8 @@ pub fn generate_layer(
 
 fn install(lua: &Lua, name: &str, dir: &Path, rows: u8, cols: u8) -> mlua::Result<()> {
     let g = lua.globals();
+    // mlua installs a `require` that reads files: generators have `fs` instead.
+    g.raw_set("require", Value::Nil)?;
     g.raw_set(
         "pos",
         lua.create_function(|_, (r, c): (u8, u8)| Ok(format!("{r},{c}")))?,
@@ -99,7 +101,10 @@ fn install(lua: &Lua, name: &str, dir: &Path, rows: u8, cols: u8) -> mlua::Resul
     let root = dir.to_path_buf();
     fs.raw_set(
         "exists",
-        lua.create_function(move |_, rel: String| Ok(inside(&root, &rel)?.exists()))?,
+        lua.create_function(move |_, rel: String| {
+            // A path that leads out of the profile, or nowhere, does not exist.
+            Ok(inside(&root, &rel).is_ok_and(|p| p.exists()))
+        })?,
     )?;
     g.raw_set("fs", fs)?;
 
@@ -118,7 +123,8 @@ fn install(lua: &Lua, name: &str, dir: &Path, rows: u8, cols: u8) -> mlua::Resul
     Ok(())
 }
 
-/// `rel` under the profile directory; no absolute paths, no `..`.
+/// `rel` under the profile directory, where it really leads: no absolute
+/// paths, no `..`, and no symbolic link out of the profile.
 fn inside(root: &Path, rel: &str) -> mlua::Result<PathBuf> {
     let p = Path::new(rel);
     if p.components()
@@ -128,7 +134,15 @@ fn inside(root: &Path, rel: &str) -> mlua::Result<PathBuf> {
             "« {rel} » : chemin relatif au profil attendu, sans « .. »"
         )));
     }
-    Ok(root.join(p))
+    let fail = |e: std::io::Error| mlua::Error::RuntimeError(format!("« {rel} » : {e}"));
+    let root = root.canonicalize().map_err(fail)?;
+    let real = root.join(p).canonicalize().map_err(fail)?;
+    if !real.starts_with(&root) {
+        return Err(mlua::Error::RuntimeError(format!(
+            "« {rel} » : mène hors du profil"
+        )));
+    }
+    Ok(real)
 }
 
 #[cfg(test)]
@@ -186,6 +200,43 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains(".."), "{e}");
+    }
+
+    /// Neither `require` nor a symbolic link reaches files out of the profile.
+    #[test]
+    fn generators_stay_inside_the_profile() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.luau"), "return 1").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("icons")).unwrap();
+        std::fs::write(dir.path().join("icons/a.svg"), "").unwrap();
+        std::os::unix::fs::symlink(outside.path(), dir.path().join("icons/dehors")).unwrap();
+        let text = |src: &str| {
+            let src =
+                format!("return {{ buttons = {{ [pos(1, 1)] = {{ text = tostring({src}) }} }} }}");
+            let l = generate_layer("G", &src, dir.path(), 4, 8)?;
+            Ok::<_, String>(
+                l.buttons
+                    .values()
+                    .next()
+                    .unwrap()
+                    .appearance
+                    .text
+                    .clone()
+                    .unwrap(),
+            )
+        };
+        assert_eq!(text("require").unwrap(), "nil");
+        assert_eq!(text(r#"fs.exists("icons/a.svg")"#).unwrap(), "true");
+        assert_eq!(
+            text(r#"fs.exists("icons/dehors/secret.luau")"#).unwrap(),
+            "false"
+        );
+        assert_eq!(text(r#"fs.exists("icons/dehors")"#).unwrap(), "false");
+        let e = text(r#"#fs.list("icons/dehors")"#).unwrap_err();
+        assert!(e.contains("hors du profil"), "{e}");
+        // The link itself is listed: it is a name inside the profile.
+        assert_eq!(text(r#"#fs.list("icons")"#).unwrap(), "2");
     }
 
     #[test]
