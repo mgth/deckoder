@@ -1,0 +1,52 @@
+# Affiché tant qu'une esquisse est ouverte dans FreeCAD (docs/freecad.md).
+# `edit = true` ne suffirait pas : modifier une protrusion compte aussi.
+context = { app = "freecad", edit_type = "Sketcher::SketchObject" }
+fill = ["2,1-3,8"]
+
+[buttons."2,1"]
+action = { type = "app", app = "freecad", command = "Sketcher_CreatePolyline" }
+
+[buttons."2,2"]
+action = { type = "app", app = "freecad", command = "Sketcher_CreateLine" }
+
+[buttons."2,3"]
+action = { type = "app", app = "freecad", command = "Sketcher_CreateCircle" }
+
+[buttons."2,4"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompCreateArc" }
+
+[buttons."2,5"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompCreateRectangles" }
+
+[buttons."2,6"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompSlot" }
+
+[buttons."2,7"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompCreateFillets" }
+
+[buttons."2,8"]
+action = { type = "app", app = "freecad", command = "Sketcher_ToggleConstruction" }
+
+[buttons."3,1"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompDimensionTools" }
+
+[buttons."3,2"]
+action = { type = "app", app = "freecad", command = "Sketcher_ConstrainCoincidentUnified" }
+
+[buttons."3,3"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompHorVer" }
+
+[buttons."3,4"]
+action = { type = "app", app = "freecad", command = "Sketcher_ConstrainTangent" }
+
+[buttons."3,5"]
+action = { type = "app", app = "freecad", command = "Sketcher_ConstrainEqual" }
+
+[buttons."3,6"]
+action = { type = "app", app = "freecad", command = "Sketcher_ConstrainSymmetric" }
+
+[buttons."3,7"]
+action = { type = "app", app = "freecad", command = "Sketcher_CompExternal" }
+
+[buttons."3,8"]
+action = { type = "app", app = "freecad", command = "Sketcher_LeaveSketch" }

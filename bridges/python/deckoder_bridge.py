@@ -5,9 +5,10 @@ user is doing (its context) and which commands are worth showing, and to
 receive the commands that keys run.
 
 Standard library only, so that it runs in the Python an application embeds.
-It does not start threads: the host calls `poll()` when `fileno()` is readable
-(a Qt QSocketNotifier, a Blender timer…) and `connect()` now and then while
-the daemon is away. Everything sent is kept and sent again after a reconnection.
+It does not start threads and never blocks: the host calls `poll()` when
+`fileno()` is readable (a Qt QSocketNotifier, a Blender timer…), also when it is
+writable while `wants_write()` is true, and `connect()` now and then while the
+daemon is away. Everything sent is kept and sent again after a reconnection.
 
     bridge = Bridge("freecad", on_invoke=lambda command, args: ...)
     bridge.connect()
@@ -60,6 +61,12 @@ class Bridge:
         self._context = None
         self._commands = None
         self._icons = {}
+        # What the socket has not taken yet: the rest of the line being
+        # written, then the messages that wait. One per kind (and per icon), a
+        # newer one replacing the older: a daemon that stops reading does not
+        # make them pile up.
+        self._line = memoryview(b"")
+        self._waiting = {}
 
     # -------------------------------------------------------- connection
 
@@ -76,27 +83,28 @@ class Bridge:
         if self.sock:
             return True
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # The application's interface may run in this thread: a daemon that is
+        # stopped or busy must not freeze it.
+        s.setblocking(False)
         try:
             s.connect(self.path)
         except OSError:
             s.close()
             return False
-        s.settimeout(2.0)
         self.sock = s
         self.welcomed = False
         self._buffer = b""
         hello = {"type": "hello", "app": self.app, "protocol": PROTOCOL}
         if self.version:
             hello["version"] = str(self.version)
-        if not self._send(hello):
-            return False
+        self._send("hello", hello)
         # Icons first: the commands that use them then show them at once.
-        for message in self._icons.values():
-            self._send(message)
+        for icon_id, message in self._icons.items():
+            self._send("icon " + icon_id, message)
         if self._context is not None:
-            self._send({"type": "context", "context": self._context})
+            self._send("context", {"type": "context", "context": self._context})
         if self._commands is not None:
-            self._send({"type": "commands", "commands": self._commands})
+            self._send("commands", {"type": "commands", "commands": self._commands})
         return self.connected
 
     def close(self):
@@ -107,19 +115,39 @@ class Bridge:
                 pass
         self.sock = None
         self.welcomed = False
+        self._line = memoryview(b"")
+        self._waiting.clear()
 
-    def _send(self, message):
+    def wants_write(self):
+        """Whether something waits for the socket to be writable: `flush()`,
+        or `poll()`, then sends it."""
+        return bool(self.sock and (self._line or self._waiting))
+
+    def flush(self):
+        """Sends what the socket takes now, without blocking."""
+        while self.wants_write():
+            if not self._line:
+                message = self._waiting.pop(next(iter(self._waiting)))
+                line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
+                self._line = memoryview(line.encode("utf-8"))
+            try:
+                # Without SIGPIPE: an application that embeds Python and keeps its
+                # own signals (FreeCAD, Blender…) would die when the daemon left.
+                sent = self.sock.send(self._line, socket.MSG_NOSIGNAL)
+            except BlockingIOError:
+                return
+            except OSError:
+                self.close()
+                return
+            self._line = self._line[sent:]
+
+    def _send(self, key, message):
         if not self.sock:
-            return False
-        line = json.dumps(message, separators=(",", ":"), ensure_ascii=False) + "\n"
-        try:
-            # Without SIGPIPE: an application that embeds Python and keeps its
-            # own signals (FreeCAD, Blender…) would die when the daemon left.
-            self.sock.sendall(line.encode("utf-8"), socket.MSG_NOSIGNAL)
-            return True
-        except OSError:
-            self.close()
-            return False
+            return
+        # Last: the commands may name an icon that waits too.
+        self._waiting.pop(key, None)
+        self._waiting[key] = message
+        self.flush()
 
     # -------------------------------------------------------- what is sent
 
@@ -130,7 +158,7 @@ class Bridge:
         if context == self._context:
             return
         self._context = context
-        self._send({"type": "context", "context": context})
+        self._send("context", {"type": "context", "context": context})
 
     def set_commands(self, commands):
         """The commands worth showing now, in full: dicts with `id`, and
@@ -140,7 +168,7 @@ class Bridge:
         if commands == self._commands:
             return
         self._commands = commands
-        self._send({"type": "commands", "commands": commands})
+        self._send("commands", {"type": "commands", "commands": commands})
 
     def has_icon(self, icon_id):
         return icon_id in self._icons
@@ -157,12 +185,14 @@ class Bridge:
         if self._icons.get(icon_id) == message:
             return
         self._icons[icon_id] = message
-        self._send(message)
+        self._send("icon " + icon_id, message)
 
     # -------------------------------------------------------- what is received
 
     def poll(self):
-        """Reads what the daemon sent, without blocking, and handles it."""
+        """Reads what the daemon sent, without blocking, and handles it; also
+        sends what waits (see `wants_write`)."""
+        self.flush()
         # A command may end the connection (its reply finds the daemon gone):
         # each turn checks that the socket is still there.
         while self.sock:
@@ -175,6 +205,8 @@ class Bridge:
                 return
             try:
                 data = self.sock.recv(65536)
+            except BlockingIOError:
+                return
             except OSError:
                 data = b""
             if not data:
@@ -266,6 +298,33 @@ def _send_survives_a_gone_daemon():
         signal.signal(signal.SIGPIPE, previous)
 
 
+def _a_stalled_daemon_does_not_block():
+    """Selftest: a daemon that stops reading holds up nothing; once it reads
+    again, it gets the icon whole and only the latest context."""
+    ours, theirs = socket.socketpair()
+    ours.setblocking(False)
+    bridge = Bridge("x", lambda command, args: None)
+    bridge.sock = ours
+    start = time.monotonic()
+    bridge.send_icon("big", "png", b"\x00" * (2 << 20))
+    for i in range(100):
+        bridge.set_context({"i": i})
+    if not bridge.wants_write() or time.monotonic() - start > 1:
+        return False
+    theirs.settimeout(2)
+    received = b""
+    while bridge.wants_write() or not received.endswith(b"\n"):
+        received += theirs.recv(65536)
+        bridge.flush()
+    theirs.close()
+    messages = [json.loads(line) for line in received.splitlines()]
+    return (
+        [m["type"] for m in messages] == ["icon", "context"]
+        and len(base64.b64decode(messages[0]["data"])) == 2 << 20
+        and messages[1]["context"] == {"i": 99}
+    )
+
+
 def demo(selftest=False):
     """A small application: its `mode` changes every 3 seconds, `demo.toggle`
     switches a state shown as `checked`. With `selftest`, it stops after the
@@ -285,7 +344,12 @@ def demo(selftest=False):
             state["on"] = not state["on"]
             bridge.set_commands(commands())
 
-    checks = (_poll_survives_a_close, _send_survives_a_gone_daemon, _changes_in_place_are_sent)
+    checks = (
+        _poll_survives_a_close,
+        _send_survives_a_gone_daemon,
+        _changes_in_place_are_sent,
+        _a_stalled_daemon_does_not_block,
+    )
     if selftest and not all(check() for check in checks):
         return 1
     bridge = Bridge("demo", on_invoke, version="1")
@@ -308,7 +372,7 @@ def demo(selftest=False):
         if selftest and time.monotonic() - start > 10:
             return 1
         if bridge.connected:
-            select.select([bridge], [], [], 0.2)
+            select.select([bridge], [bridge] if bridge.wants_write() else [], [], 0.2)
             bridge.poll()
 
 

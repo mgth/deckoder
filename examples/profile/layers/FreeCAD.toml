@@ -1,0 +1,29 @@
+# Affiché tant que FreeCAD a le focus, avec son greffon (docs/freecad.md) :
+# les touches prennent l'icône de leur commande. Les calques Esquisse et Pièce
+# le complètent sur les lignes 2 et 3.
+context = { app = "freecad" }
+fill = ["1,1-1,8"]
+
+[buttons."1,1"]
+action = { type = "app", app = "freecad", command = "Std_Undo" }
+
+[buttons."1,2"]
+action = { type = "app", app = "freecad", command = "Std_Redo" }
+
+[buttons."1,3"]
+action = { type = "app", app = "freecad", command = "Std_Save" }
+
+[buttons."1,4"]
+action = { type = "app", app = "freecad", command = "Std_ViewFitAll" }
+
+[buttons."1,5"]
+action = { type = "app", app = "freecad", command = "Std_ViewIsometric" }
+
+[buttons."1,6"]
+action = { type = "app", app = "freecad", command = "Std_ViewFront" }
+
+[buttons."1,7"]
+action = { type = "app", app = "freecad", command = "Std_ViewTop" }
+
+[buttons."1,8"]
+action = { type = "app", app = "freecad", command = "Std_ViewRight" }

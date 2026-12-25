@@ -137,9 +137,13 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
 ### Conseils pour un greffon
 
 - Envoyer les icônes avant les commandes qui s'en servent ; chaque icône une
-  seule fois (le démon les garde dans `~/.cache/deckoder/apps/<app>/`).
+  seule fois (le démon les garde dans `~/.cache/deckoder/apps/<app>/`). Une
+  icône renvoyée sous le même `id` remplace la précédente ; une connexion en a
+  4096 au plus.
   Un SVG doit être autonome : comme pour l'icône d'un site, ses images ne
-  viennent que d'URL `data:` qu'il contient, jamais d'un fichier.
+  viennent que d'URL `data:` qu'il contient, jamais d'un fichier. Il est refusé
+  s'il est compressé (SVGZ) ou s'il dessine plus de 2048 éléments, répétitions
+  de `<use>` comprises ; seules ses 16 premières images sont dessinées.
 - N'envoyer le contexte et les commandes que lorsqu'ils changent, et les
   regrouper (par exemple une fois par passage de la boucle d'événements) : une
   sélection qui change dix fois de suite ne mérite qu'un message.
@@ -157,10 +161,11 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
 
 [`bridges/python/deckoder_bridge.py`](../bridges/python/deckoder_bridge.py)
 implémente le protocole avec la seule bibliothèque standard, pour le Python
-qu'embarquent FreeCAD ou Blender. Il ne crée pas de fil : l'application appelle
-`poll()` quand le socket est lisible, et `connect()` de temps en temps tant que
-le démon est absent ; il garde ce qu'il a envoyé et le renvoie après une
-reconnexion.
+qu'embarquent FreeCAD ou Blender. Il ne crée pas de fil et ne bloque jamais :
+l'application appelle `poll()` quand le socket est lisible, et aussi quand il
+accepte l'écriture tant que `wants_write()` est vrai ; elle appelle `connect()`
+de temps en temps tant que le démon est absent. Il garde ce qu'il a envoyé et
+le renvoie après une reconnexion. Le [greffon FreeCAD](freecad.md) s'en sert.
 
 ```python
 from deckoder_bridge import Bridge
@@ -170,7 +175,8 @@ bridge.connect()
 bridge.send_icon("line", "svg", svg_bytes)
 bridge.set_commands([{"id": "Sketcher_CreateLine", "label": "Ligne", "icon": "line"}])
 bridge.set_context({"workbench": "SketcherWorkbench"})
-# quand bridge.fileno() est lisible (QSocketNotifier…) :
+# quand bridge.fileno() est lisible (QSocketNotifier…), ou accepte l'écriture
+# alors que bridge.wants_write() est vrai :
 bridge.poll()
 ```
 
