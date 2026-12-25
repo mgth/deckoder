@@ -482,7 +482,7 @@ impl Engine {
             self.profile
                 .layers
                 .get(name)
-                .map_or(0, Layer::focus_specificity)
+                .map_or((0, 0), Layer::focus_specificity)
         };
         let fresh: Vec<&String> = matching
             .iter()
@@ -1954,6 +1954,42 @@ mod tests {
         e.set_focused_app(freecad(r#"edit = "Sketch""#));
         e.set_focused_app(freecad(""));
         assert_eq!(shown(&e), (false, false));
+    }
+
+    /// With as many conditions, a layer on the context goes before one on the
+    /// window, whatever their names.
+    #[test]
+    fn context_outranks_window_at_equal_count() {
+        for window_layer in ["Atelier", "Pièce"] {
+            let mut p = profile();
+            p.settings
+                .groups
+                .insert("cao".into(), vec![window_layer.into(), "Esquisse".into()]);
+            for (name, focus, context) in [
+                (window_layer, vec!["freecad".to_string()], ""),
+                ("Esquisse", vec![], "edit = true"),
+            ] {
+                p.layers.insert(
+                    name.into(),
+                    Layer {
+                        name: name.into(),
+                        focus,
+                        context: toml::from_str(context).unwrap(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+            let fc = Some(WindowInfo {
+                class: "org.freecad.FreeCAD".into(),
+                ..Default::default()
+            });
+            e.set_focus(fc, freecad(r#"edit = "Sketch""#));
+            assert!(e.stack().is_visible("Esquisse"), "{window_layer}");
+            assert!(!e.stack().is_visible(window_layer), "{window_layer}");
+            e.set_focused_app(freecad(""));
+            assert!(e.stack().is_visible(window_layer), "{window_layer}");
+        }
     }
 
     /// Switching from FreeCAD in an edit to Blender out of one: the layer for

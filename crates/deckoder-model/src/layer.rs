@@ -201,9 +201,15 @@ impl Layer {
     }
 
     /// How narrow its focus conditions are: among the layers shown together,
-    /// the narrowest go on top.
-    pub fn focus_specificity(&self) -> usize {
-        usize::from(!self.focus.is_empty()) + self.context.len()
+    /// the narrowest go on top. First the number of conditions (`focus` counts
+    /// for one), then those on the context: with as many conditions, a layer
+    /// on what the application does is narrower than one on its window, since
+    /// it also needs the plugin.
+    pub fn focus_specificity(&self) -> (usize, usize) {
+        (
+            usize::from(!self.focus.is_empty()) + self.context.len(),
+            self.context.len(),
+        )
     }
 
     /// Whether this layer hides what is below it at `pos`.

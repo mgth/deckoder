@@ -45,8 +45,12 @@ cache quand elles cessent de l'être (sauf s'il était déjà affiché avant). A
 | `selection = "Edge"` | `selection` est une liste qui contient `"Edge"` (ou vaut `"Edge"`) |
 | `selection = []` | `selection` est absent, ou vide (rien de sélectionné) |
 
-Le calque le plus précis (celui qui a le plus de conditions) reste au-dessus
-des autres calques suivis, même quand un calque plus large s'affiche après lui.
+Le calque le plus précis (celui qui a le plus de conditions, `focus` comptant
+pour une) reste au-dessus des autres calques suivis, même quand un calque plus
+large s'affiche après lui. À nombre égal, une condition de contexte l'emporte
+sur `focus` : `context = { edit = true }` passe devant `focus = ["freecad"]`.
+À égalité complète, le dernier dans l'ordre alphabétique des noms passe
+au-dessus.
 
 Un calque que vous cachez pendant qu'il correspond reste caché tant qu'il
 correspond, même si le contexte de l'application change. Il revient la

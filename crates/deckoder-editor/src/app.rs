@@ -954,15 +954,17 @@ impl EditorApp {
             self.engine.restore_stack(order, visible);
         }
         self.live_stack_version = state.stack_version;
-        // Keys that run an application's command show its icon.
-        for a in &state.apps {
+        // Keys that run an application's command show its icon: the commands
+        // of the instance the daemon uses.
+        let apps = state.app_per_name();
+        for a in &apps {
             self.engine.set_app_commands(&a.app, a.commands.clone());
         }
         // In Test mode the preview knows what the focused application is doing,
         // as the deck does: its scripts read `app.context()`, its layers follow
         // the context. While editing, the layers stay where the user put them.
         let focused = (self.mode == Mode::Test)
-            .then(|| state.apps.iter().find(|a| a.focused))
+            .then(|| apps.iter().find(|a| a.focused))
             .flatten()
             .map(|a| FocusedApp::new(&a.app, a.context.clone()));
         self.engine.set_focused_app(focused);
@@ -1564,7 +1566,7 @@ impl EditorApp {
             if let Some(list) = widgets::focus_editor(ui, &name, &focus) {
                 self.edit_layer_mut(&format!("layer-focus {name}"), |l| l.focus = list);
             }
-            let apps = self.live.state().apps;
+            let apps = self.live.state().app_per_name();
             if let Some(c) = widgets::context_editor(ui, &name, &context, &apps) {
                 self.edit_layer_mut(&format!("layer-context {name}"), |l| l.context = c);
             }
@@ -1652,7 +1654,7 @@ impl EditorApp {
         let defaults = self.doc.profile.settings.style.clone();
         let dir = self.dir.clone();
         let favicons = self.engine.favicons();
-        let apps = self.live.state().apps;
+        let apps = self.live.state().app_per_name();
         let cx = WContext {
             layers: &layers,
             defaults: &defaults,
