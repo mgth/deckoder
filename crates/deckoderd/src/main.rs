@@ -445,7 +445,9 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 server.broadcast(&device_notice);
             }
             Ok(Event::Window(w)) => {
-                engine.set_active_window(w);
+                // The application that owns the new window comes with it.
+                let app = apps.focused_app(w.as_ref());
+                engine.set_focus(w, app);
                 apps_changed = true;
             }
             Ok(Event::App(ev)) => {

@@ -127,6 +127,8 @@ ou des listes de ceux-ci.
 
 - Envoyer les icônes avant les commandes qui s'en servent ; chaque icône une
   seule fois (le démon les garde dans `~/.cache/deckoder/apps/<app>/`).
+  Un SVG doit être autonome : comme pour l'icône d'un site, ses images ne
+  viennent que d'URL `data:` qu'il contient, jamais d'un fichier.
 - N'envoyer le contexte et les commandes que lorsqu'ils changent, et les
   regrouper (par exemple une fois par passage de la boucle d'événements) : une
   sélection qui change dix fois de suite ne mérite qu'un message.

@@ -63,6 +63,9 @@ pub struct Renderer {
     icons: HashMap<(PathBuf, bool), Option<Rc<Loaded>>>,
     /// Where deckoder stores what it downloads (the icons of web sites).
     downloads: Option<PathBuf>,
+    /// Where the daemon stores the icons that application plugins send: no
+    /// more chosen by the user than a site's icon.
+    plugin_icons: Option<PathBuf>,
     /// SVG icons given as markup, by hash of the markup.
     inline: HashMap<u64, Option<Rc<Loaded>>>,
     /// Colour correction for the deck's screen, when rendering for it.
@@ -83,6 +86,7 @@ impl Renderer {
             fonts: usvg::FontdbResolver::system(),
             icons: HashMap::new(),
             downloads: default_downloads_dir(),
+            plugin_icons: plugin_icons_dir(),
             inline: HashMap::new(),
             lut: None,
             cleartype: None,
@@ -134,6 +138,15 @@ impl Renderer {
     /// to it, as any SVG viewer does.
     pub fn set_downloads_dir(&mut self, dir: Option<PathBuf>) {
         self.downloads = dir;
+        self.icons.clear();
+    }
+
+    /// Sets the directory of the icons application plugins send (by default
+    /// [`plugin_icons_dir`]). An SVG found there was written by another
+    /// program, maybe a sandboxed one: like a downloaded icon, it may only use
+    /// the images embedded in it.
+    pub fn set_plugin_icons_dir(&mut self, dir: Option<PathBuf>) {
+        self.plugin_icons = dir;
         self.icons.clear();
     }
 
@@ -317,19 +330,22 @@ impl Renderer {
             .map(|p| (p, true))
     }
 
-    /// Whether `path` is in the directory of downloads, links and `..` resolved.
-    /// When either cannot be resolved, it is counted as downloaded.
+    /// Whether `path` is in the directory of downloads or of plugin icons,
+    /// links and `..` resolved. When either cannot be resolved, it is counted
+    /// as downloaded.
     fn is_download(&self, path: &Path) -> bool {
-        let Some(dir) = &self.downloads else {
-            return false;
-        };
-        let dir = match std::fs::canonicalize(dir) {
-            Ok(d) => d,
-            // No directory, no download in it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-            Err(_) => return true,
-        };
-        std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
+        [&self.downloads, &self.plugin_icons]
+            .into_iter()
+            .flatten()
+            .any(|dir| {
+                let dir = match std::fs::canonicalize(dir) {
+                    Ok(d) => d,
+                    // No directory, no download in it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                    Err(_) => return true,
+                };
+                std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
+            })
     }
 
     fn draw_text(
@@ -431,11 +447,20 @@ enum Resources<'a> {
 /// Directory of the site icons that deckoder downloads; the same rule as
 /// `deckoder_script::favicon::cache_dir`.
 fn default_downloads_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
+    Some(cache_home()?.join("deckoder").join("favicons"))
+}
+
+/// Directory where the daemon stores the icons that application plugins send:
+/// `$XDG_CACHE_HOME/deckoder/apps`.
+pub fn plugin_icons_dir() -> Option<PathBuf> {
+    Some(cache_home()?.join("deckoder").join("apps"))
+}
+
+fn cache_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("deckoder").join("favicons"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
 }
 
 /// Parses an SVG; its text uses the system fonts, its images come from
@@ -1096,6 +1121,64 @@ mod tests {
     /// does not decode reports it, logged once however often it is drawn; a
     /// downloaded SVG with the same image draws without it and without a
     /// word, as the user cannot fix it. Neither reads local files.
+    #[test]
+    fn plugin_icons_read_no_local_file() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps/demo"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let secret = tmp.path().join("secret.png");
+        std::fs::write(&secret, &png).unwrap();
+        // A pipe nobody writes to: reading it would block the render.
+        let fifo = tmp.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let svg = |href: &Path| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{}"/></svg>"#,
+                href.display()
+            )
+        };
+        std::fs::write(icons.join("fichier.svg"), svg(&secret)).unwrap();
+        std::fs::write(icons.join("tube.svg"), svg(&fifo)).unwrap();
+        std::fs::write(profile.join("local.svg"), svg(&secret)).unwrap();
+
+        let (tx, rx) = channel();
+        let (dir, at) = (tmp.path().join("apps"), profile.clone());
+        let icons_at = icons.clone();
+        std::thread::spawn(move || {
+            let mut r = renderer();
+            r.set_plugin_icons_dir(Some(dir));
+            let mut centre = |icon: String| {
+                let a = Appearance {
+                    icon: Some(icon),
+                    icon_scale: Some(1.0),
+                    ..Default::default()
+                };
+                r.render(&a, &at, 48).image.get_pixel(24, 24).0
+            };
+            let chosen = centre("local.svg".into());
+            let file = centre(icons_at.join("fichier.svg").display().to_string());
+            let pipe = centre(icons_at.join("tube.svg").display().to_string());
+            let _ = tx.send((chosen, file, pipe));
+        });
+        let Ok((chosen, file, pipe)) = rx.recv_timeout(Duration::from_secs(10)) else {
+            // Unblock the reader before failing, so the test process ends.
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            panic!("a plugin icon read the pipe");
+        };
+        assert_eq!(chosen, [255, 0, 0, 255], "an icon of the profile reads it");
+        assert_eq!(file, [0, 0, 0, 255], "a plugin icon does not");
+        assert_eq!(pipe, [0, 0, 0, 255]);
+    }
+
     #[test]
     fn broken_images_embedded_in_markup_are_reported() {
         let tmp = tempfile::tempdir().unwrap();

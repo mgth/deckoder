@@ -837,6 +837,7 @@ dependencies = [
  "gif",
  "image",
  "image-webp",
+ "libc",
  "resvg",
  "tempfile",
  "tracing",

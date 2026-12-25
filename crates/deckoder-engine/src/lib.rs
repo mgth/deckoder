@@ -354,14 +354,33 @@ impl Engine {
     /// The window that has the focus changed: layers linked to applications
     /// follow, scripts redraw.
     pub fn set_active_window(&mut self, window: Option<WindowInfo>) {
-        if window == self.window {
+        let app = self.app.clone();
+        self.set_focus(window, app);
+    }
+
+    /// The focused window and the connected application that owns it, applied
+    /// together: the focus rules never see the new window with the previous
+    /// application's context, which could show a layer for an instant and
+    /// hide the other layers of its exclusive groups for good.
+    pub fn set_focus(&mut self, window: Option<WindowInfo>, app: Option<FocusedApp>) {
+        let (window_changed, app_changed) = (window != self.window, app != self.app);
+        if !window_changed && !app_changed {
             return;
         }
-        if let Some(w) = &window {
-            tracing::debug!("focus : {} ({})", w.class, w.title);
+        if window_changed {
+            if let Some(w) = &window {
+                tracing::debug!("focus : {} ({})", w.class, w.title);
+            }
+            self.window = window;
+            self.scripts.set_window(self.window.clone());
         }
-        self.window = window;
-        self.scripts.set_window(self.window.clone());
+        if app_changed {
+            if let Some(a) = &app {
+                tracing::debug!("contexte de {} : {:?}", a.name, a.context);
+            }
+            self.app = app;
+            self.share_app();
+        }
         self.apply_focus_rules();
         self.scripts.tick_all_soon(Instant::now());
     }
@@ -369,16 +388,8 @@ impl Engine {
     /// The connected application that owns the focused window, and what it
     /// reports: layers with a `context` follow, scripts redraw.
     pub fn set_focused_app(&mut self, app: Option<FocusedApp>) {
-        if app == self.app {
-            return;
-        }
-        if let Some(a) = &app {
-            tracing::debug!("contexte de {} : {:?}", a.name, a.context);
-        }
-        self.app = app;
-        self.share_app();
-        self.apply_focus_rules();
-        self.scripts.tick_all_soon(Instant::now());
+        let window = self.window.clone();
+        self.set_focus(window, app);
     }
 
     pub fn focused_app(&self) -> Option<&FocusedApp> {
@@ -1792,6 +1803,47 @@ mod tests {
         e.set_focused_app(freecad(""));
         assert!(!e.stack().is_visible("Esquisse"), "edit is over");
         assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("CAO"));
+    }
+
+    /// Switching from FreeCAD in an edit to Blender out of one: the layer for
+    /// Blender's edits never shows, even for an instant, so the other layer
+    /// of its exclusive group stays shown.
+    #[test]
+    fn window_and_application_change_together() {
+        let mut p = profile();
+        p.settings.stack = vec!["Outils".into()];
+        p.settings
+            .groups
+            .insert("outils".into(), vec!["Outils".into(), "BlenderEdit".into()]);
+        p.layers.insert(
+            "Outils".into(),
+            Layer {
+                name: "Outils".into(),
+                ..Default::default()
+            },
+        );
+        p.layers.insert(
+            "BlenderEdit".into(),
+            Layer {
+                name: "BlenderEdit".into(),
+                focus: vec!["blender".into()],
+                context: toml::from_str("edit = true").unwrap(),
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let window = |class: &str| {
+            Some(WindowInfo {
+                class: class.into(),
+                ..Default::default()
+            })
+        };
+        e.set_focus(window("org.freecad.FreeCAD"), freecad(r#"edit = "Sketch""#));
+        assert!(e.stack().is_visible("Outils"));
+        let blender = Some(FocusedApp::new("blender", AppContext::new()));
+        e.set_focus(window("blender"), blender);
+        assert!(!e.stack().is_visible("BlenderEdit"));
+        assert!(e.stack().is_visible("Outils"), "never hidden by its group");
     }
 
     /// A layer the user hides while it matches stays hidden when the

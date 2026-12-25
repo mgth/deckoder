@@ -59,12 +59,10 @@ impl Apps {
         }
     }
 
-    /// `~/.cache/deckoder/apps`.
+    /// `~/.cache/deckoder/apps`: the directory whose SVGs the renderer
+    /// refuses local files.
     pub fn default_icon_dir() -> Option<PathBuf> {
-        let cache = std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-        Some(cache.join("deckoder").join("apps"))
+        deckoder_render::plugin_icons_dir()
     }
 
     pub fn handle(&mut self, event: AppEvent) -> Reply {
