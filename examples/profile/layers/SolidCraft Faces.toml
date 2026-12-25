@@ -1,0 +1,35 @@
+# SolidCraft, des faces sélectionnées : ce qui s'y applique.
+context = { app = "solidcraft", mode = "model", selection = "Face" }
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+text = "Esquisse"
+action = { type = "app", app = "solidcraft", command = "sketch.create" }
+
+[buttons."2,2"]
+text = "Pousser/tirer"
+action = { type = "app", app = "solidcraft", command = "solid.press_pull" }
+
+[buttons."2,3"]
+text = "Décaler face"
+action = { type = "app", app = "solidcraft", command = "solid.offset_face" }
+
+[buttons."2,4"]
+text = "Coque"
+action = { type = "app", app = "solidcraft", command = "solid.shell" }
+
+[buttons."2,5"]
+text = "Dépouille"
+action = { type = "app", app = "solidcraft", command = "solid.draft" }
+
+[buttons."2,6"]
+text = "Perçage"
+action = { type = "app", app = "solidcraft", command = "solid.hole" }
+
+[buttons."2,7"]
+text = "Plan décalé"
+action = { type = "app", app = "solidcraft", command = "construct.plane.offset" }
+
+[buttons."2,8"]
+text = "Désélect."
+action = { type = "app", app = "solidcraft", command = "select.clear" }

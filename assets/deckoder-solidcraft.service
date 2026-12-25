@@ -1,0 +1,18 @@
+# Service utilisateur : relie SolidCraft à deckoderd (voir docs/solidcraft.md).
+# Installé, démarré et retiré par bridges/solidcraft/install.sh.
+#   journalctl --user -u deckoder-solidcraft -f
+
+[Unit]
+Description=Deckoder : pont SolidCraft
+Documentation=https://github.com/mgth/deckoder
+PartOf=graphical-session.target
+After=graphical-session.target deckoderd.service
+
+[Service]
+Type=exec
+ExecStart=/usr/bin/python3 %h/.local/share/deckoder/bridges/solidcraft/deckoder_solidcraft.py
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,11 @@
+# SolidCraft, une boîte de dialogue ouverte (Congé, Extrusion…) : valider ou
+# abandonner depuis le deck. Sans `fill` : les autres touches restent.
+context = { app = "solidcraft", dialog = true }
+
+[buttons."1,7"]
+text = "Valider"
+action = { type = "app", app = "solidcraft", command = "ui.dialog_ok" }
+
+[buttons."1,8"]
+text = "Échap"
+action = { type = "app", app = "solidcraft", command = "bridge.escape" }

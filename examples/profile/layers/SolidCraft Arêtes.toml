@@ -1,0 +1,35 @@
+# SolidCraft, des arêtes sélectionnées : ce qui s'y applique.
+context = { app = "solidcraft", mode = "model", selection = "Edge" }
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+text = "Congé"
+action = { type = "app", app = "solidcraft", command = "solid.fillet" }
+
+[buttons."2,2"]
+text = "Chanfrein"
+action = { type = "app", app = "solidcraft", command = "solid.chamfer" }
+
+[buttons."2,3"]
+text = "Axe"
+action = { type = "app", app = "solidcraft", command = "construct.axis.edge" }
+
+[buttons."2,4"]
+text = "Balayage"
+action = { type = "app", app = "solidcraft", command = "solid.sweep" }
+
+[buttons."2,5"]
+text = "Lissage"
+action = { type = "app", app = "solidcraft", command = "solid.loft" }
+
+[buttons."2,6"]
+text = "Extrusion"
+action = { type = "app", app = "solidcraft", command = "solid.extrude" }
+
+[buttons."2,7"]
+text = "Masquer"
+action = { type = "app", app = "solidcraft", command = "ui.toggle_visibility" }
+
+[buttons."2,8"]
+text = "Désélect."
+action = { type = "app", app = "solidcraft", command = "select.clear" }

@@ -528,7 +528,8 @@ action = { type = "app", app = "freecad", command = "Sketcher_CreateLine" }
 
 Les greffons parlent au démon par `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`, en
 JSON ligne par ligne ; [`bridges/python/deckoder_bridge.py`](bridges/python/deckoder_bridge.py)
-fait ce travail en Python, sans dépendance. Le protocole, les conditions de
+fait ce travail en Python, sans dépendance. Celui de SolidCraft est prêt :
+voir [docs/solidcraft.md](docs/solidcraft.md). Le protocole, les conditions de
 contexte et l'API des scripts sont décrits dans [docs/apps.md](docs/apps.md).
 Dans l'éditeur, la section **Applications** du panneau des calques montre les
 applications connectées et leur contexte en direct, et le champ **Contexte**
