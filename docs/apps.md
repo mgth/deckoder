@@ -43,6 +43,7 @@ cache quand elles cessent de l'être (sauf s'il était déjà affiché avant). A
 | `edit = true` | `edit` est présent, quelle que soit sa valeur (ni `false`, ni `0`, ni `""`, ni `[]`) |
 | `edit = false` | `edit` est absent, ou vide |
 | `selection = "Edge"` | `selection` est une liste qui contient `"Edge"` (ou vaut `"Edge"`) |
+| `selection = []` | `selection` est absent, ou vide (rien de sélectionné) |
 
 Le calque le plus précis (celui qui a le plus de conditions) reste au-dessus
 des autres calques suivis, même quand un calque plus large s'affiche après lui.
@@ -85,8 +86,10 @@ commandes de l'application qui a le focus changent.
 
 ## Protocole (version 1)
 
-Le greffon se connecte au socket Unix `$XDG_RUNTIME_DIR/deckoder/apps.sock`
-(dossier accessible au seul utilisateur, socket en `0600`). Chaque message est
+Le greffon se connecte au socket Unix `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`
+(dossier accessible au seul utilisateur, socket en `0600`). Ce dossier `apps`
+ne contient que lui : le socket de l'éditeur et le verrou du démon restent
+un niveau au-dessus. Chaque message est
 un objet JSON sur une ligne, terminée par `\n` ; une ligne fait 4 Mio au plus.
 
 Le démon connaît le processus du greffon par le socket lui-même
@@ -138,7 +141,9 @@ ou des listes de ceux-ci.
 - Se reconnecter de temps en temps quand le démon n'est pas là, et tout
   renvoyer après une reconnexion.
 - Une application en Flatpak n'atteint le socket qu'avec
-  `--filesystem=xdg-run/deckoder`.
+  `--filesystem=xdg-run/deckoder/apps`. N'ouvrez pas tout
+  `xdg-run/deckoder` : l'application pourrait alors parler au démon comme
+  l'éditeur, et appuyer sur n'importe quelle touche du profil.
 
 ## Client Python
 

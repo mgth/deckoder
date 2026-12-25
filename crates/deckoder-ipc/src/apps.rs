@@ -1,7 +1,7 @@
 //! Protocol between `deckoderd` and the applications' plugins (FreeCAD, Blender…).
 //!
-//! One JSON object per line over `$XDG_RUNTIME_DIR/deckoder/apps.sock`, reachable
-//! by the user only. A plugin starts with [`FromApp::Hello`], then sends its
+//! One JSON object per line over `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`,
+//! reachable by the user only. A plugin starts with [`FromApp::Hello`], then sends its
 //! context and its commands whenever they change, each time in full. The daemon
 //! answers with [`ToApp::Welcome`] and sends [`ToApp::Invoke`] when a key runs one
 //! of its commands. See `docs/apps.md`.
@@ -31,9 +31,13 @@ pub const MAX_LINE: usize = 4 << 20;
 /// Largest icon, once decoded.
 pub const MAX_ICON: usize = 1 << 20;
 
-/// Socket path: `$XDG_RUNTIME_DIR/deckoder/apps.sock`, next to the editor's.
+/// Socket path: `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`. Its own directory,
+/// below the editor's: a sandboxed application (Flatpak) given this one
+/// reaches the plugins' socket, not the editor's nor the instance lock.
 pub fn socket_path() -> PathBuf {
-    crate::socket_path().with_file_name("apps.sock")
+    crate::socket_path()
+        .with_file_name("apps")
+        .join("apps.sock")
 }
 
 /// What a plugin sends.
@@ -191,7 +195,11 @@ impl AppServer {
         wrap: fn(AppEvent) -> E,
     ) -> Result<AppServer, BindError> {
         let dir = prepare_dir(path).map_err(BindError::Io)?;
-        assert_eq!(dir, lock.dir.as_path(), "lock taken for another directory");
+        assert_eq!(
+            dir.parent(),
+            Some(lock.dir.as_path()),
+            "lock taken for another directory"
+        );
         if UnixStream::connect(path).is_ok() {
             return Err(BindError::AlreadyRunning(path.into()));
         }
@@ -404,9 +412,9 @@ mod tests {
         // A runtime directory: closed to others, as the daemon requires.
         let tmp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
-        let path = tmp.path().join("d/apps.sock");
+        let path = tmp.path().join("d/apps/apps.sock");
         let (tx, rx) = channel();
-        let lock = InstanceLock::acquire(&path.with_file_name("deckoderd.sock")).unwrap();
+        let lock = InstanceLock::acquire(&tmp.path().join("d/deckoderd.sock")).unwrap();
         let server = AppServer::start(&path, &lock, tx, |e| e).unwrap();
         let next = || rx.recv_timeout(Duration::from_secs(3)).unwrap();
 

@@ -423,10 +423,10 @@ mod tests {
             std::os::unix::fs::PermissionsExt::from_mode(0o700),
         )
         .unwrap();
-        let socket = tmp.path().join("run/apps.sock");
+        let socket = tmp.path().join("run/apps/apps.sock");
         let (tx, rx) = channel();
         let lock =
-            deckoder_ipc::InstanceLock::acquire(&socket.with_file_name("deckoderd.sock")).unwrap();
+            deckoder_ipc::InstanceLock::acquire(&tmp.path().join("run/deckoderd.sock")).unwrap();
         let server = AppServer::start(&socket, &lock, tx, |e| e).unwrap();
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridges/python/deckoder_bridge.py");

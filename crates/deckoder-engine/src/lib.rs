@@ -108,8 +108,10 @@ pub struct Engine {
     secrets_retry: Option<Instant>,
     /// The window that has the focus, as reported by the desktop.
     window: Option<WindowInfo>,
-    /// Layers shown because their application has the focus; hidden when it
-    /// loses it.
+    /// Layers the focus rules want shown: hidden when they stop matching. One
+    /// that the user hides (directly or through a group) leaves the set; one
+    /// that the rules' own group hides stays, and comes back when the layer
+    /// that hid it goes.
     focus_shown: BTreeSet<String>,
     /// The layers the focus rules matched last time: only those that start
     /// matching are shown, so that one the user hid stays hidden while the
@@ -487,10 +489,32 @@ impl Engine {
             .filter(|n| !self.focus_matched.contains(*n))
             .collect();
         let floor = fresh.first().map(|n| specificity(n));
-        for name in &matching {
-            if fresh.contains(&name) && !self.stack.is_visible(name) {
+        // A layer that starts matching while shown by hand stays the user's.
+        let wanted: Vec<bool> = matching
+            .iter()
+            .map(|n| {
+                self.focus_shown.contains(n) || (fresh.contains(&n) && !self.stack.is_visible(n))
+            })
+            .collect();
+        for (i, name) in matching.iter().enumerate() {
+            if !wanted[i] {
+                if floor.is_some_and(|f| specificity(name) > f) {
+                    self.stack.raise(name);
+                }
+                continue;
+            }
+            self.focus_shown.insert(name.clone());
+            // A narrower wanted layer of one of its exclusive groups wins: this
+            // one waits, hidden, and shows again once that one goes.
+            let outranked = matching[i + 1..]
+                .iter()
+                .zip(&wanted[i + 1..])
+                .any(|(other, w)| *w && self.shares_group(name, other));
+            if outranked {
+                continue;
+            }
+            if !self.stack.is_visible(name) {
                 self.stack.apply(&self.profile, LayerOp::Show, name);
-                self.focus_shown.insert(name.clone());
             } else if floor.is_some_and(|f| specificity(name) > f) {
                 self.stack.raise(name);
             }
@@ -763,6 +787,19 @@ impl Engine {
         !effects.is_empty()
     }
 
+    fn shares_group(&self, a: &str, b: &str) -> bool {
+        self.profile
+            .groups_of(a)
+            .any(|members| members.iter().any(|m| m == b))
+    }
+
+    /// After the user changed the stack: the layers it hid, directly or
+    /// through a group, are no more the focus rules' to show again.
+    fn user_changed_stack(&mut self) {
+        let stack = &self.stack;
+        self.focus_shown.retain(|n| stack.is_visible(n));
+    }
+
     pub fn stack_mut(&mut self) -> &mut LayerStack {
         &mut self.stack
     }
@@ -770,11 +807,13 @@ impl Engine {
     /// Changes the visibility of a layer, as a `layer` action would.
     pub fn layer_op(&mut self, op: LayerOp, name: &str) {
         self.stack.apply(&self.profile, op, name);
+        self.user_changed_stack();
     }
 
     /// Takes the layer stack reported by another engine (the daemon).
     pub fn restore_stack(&mut self, order: &[String], visible: &[String]) {
         self.stack.restore(&self.profile, order, visible);
+        self.user_changed_stack();
     }
 
     /// Name of the layer that shows `pos`, if any.
@@ -1006,8 +1045,14 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Layer { op, layer } => self.stack.apply(&self.profile, *op, layer),
-            Action::UnstackTo { layer, included } => self.stack.unstack_to(layer, *included),
+            Action::Layer { op, layer } => {
+                self.stack.apply(&self.profile, *op, layer);
+                self.user_changed_stack();
+            }
+            Action::UnstackTo { layer, included } => {
+                self.stack.unstack_to(layer, *included);
+                self.user_changed_stack();
+            }
             Action::Keys { keys } => {
                 if let Err(e) = self.platform.keys(keys) {
                     tracing::warn!("{e}");
@@ -1803,6 +1848,57 @@ mod tests {
         e.set_focused_app(freecad(""));
         assert!(!e.stack().is_visible("Esquisse"), "edit is over");
         assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("CAO"));
+    }
+
+    /// A layer that its exclusive group's narrower layer hid comes back when
+    /// that one stops matching; one the user hid does not.
+    #[test]
+    fn layers_hidden_by_their_group_come_back() {
+        let mut p = profile();
+        p.settings
+            .groups
+            .insert("cao".into(), vec!["CAO".into(), "Esquisse".into()]);
+        for (name, focus, context) in [
+            ("CAO", vec!["freecad".to_string()], ""),
+            ("Esquisse", vec![], "edit = true"),
+        ] {
+            p.layers.insert(
+                name.into(),
+                Layer {
+                    name: name.into(),
+                    focus,
+                    context: toml::from_str(context).unwrap(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let fc = Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        });
+        let shown = |e: &Engine| {
+            (
+                e.stack().is_visible("CAO"),
+                e.stack().is_visible("Esquisse"),
+            )
+        };
+        e.set_focus(fc.clone(), freecad(""));
+        assert_eq!(shown(&e), (true, false));
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        assert_eq!(shown(&e), (false, true), "the sketch replaces CAO");
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        assert_eq!(shown(&e), (false, true), "still editing");
+        e.set_focused_app(freecad(""));
+        assert_eq!(shown(&e), (true, false), "CAO back after the edit");
+        // Hidden by the user: stays hidden through edits.
+        e.layer_op(LayerOp::Hide, "CAO");
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        e.set_focused_app(freecad(""));
+        assert_eq!(shown(&e), (false, false));
     }
 
     /// Switching from FreeCAD in an edit to Blender out of one: the layer for

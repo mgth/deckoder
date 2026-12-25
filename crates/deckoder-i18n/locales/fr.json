@@ -32,7 +32,7 @@
   "common.paste": "Coller",
   "common.quoted": "« {name} »",
   "common.rename": "Renommer",
-  "context.help": "Le calque s'affiche tant que l'application qui a le focus, connectée par son greffon, est dans cet état (et que « Applications » est satisfait, s'il est rempli).\n\nUne ligne par condition, comme dans le fichier du calque :\n  app = \"freecad\"            nom de l'application\n  workbench = \"SketcherWorkbench\"\n  workbench = [\"A\", \"B\"]     l'une ou l'autre\n  edit = true                présent, quelle que soit sa valeur\n  edit = false               absent\n  selection = \"Edge\"         une liste qui le contient",
+  "context.help": "Le calque s'affiche tant que l'application qui a le focus, connectée par son greffon, est dans cet état (et que « Applications » est satisfait, s'il est rempli).\n\nUne ligne par condition, comme dans le fichier du calque :\n  app = \"freecad\"            nom de l'application\n  workbench = \"SketcherWorkbench\"\n  workbench = [\"A\", \"B\"]     l'une ou l'autre\n  edit = true                présent, quelle que soit sa valeur\n  edit = false               absent\n  selection = \"Edge\"         une liste qui le contient\n  selection = []             absent, ou vide",
   "context.label": "Contexte",
   "context.take": "Reprendre le contexte de…",
   "context.take_tip": "Remplace les conditions par ce que l'application fait en ce moment ; retirez ensuite les lignes qui ne comptent pas.",

@@ -83,7 +83,8 @@ impl ContextValue {
 ///
 /// - `true` asks for the entry to be present ([`ContextValue::is_set`]), whatever
 ///   its value; `false` for it to be absent or unset;
-/// - a list gives alternatives: any of them will do;
+/// - a list gives alternatives: any of them will do; an empty one, like
+///   `false`, asks for the entry to be absent or unset (an empty selection);
 /// - any other value asks for an equal value (numbers compare as numbers), or,
 ///   when the context holds a list, for a list that contains it.
 pub fn context_matches(conditions: &AppContext, context: &AppContext) -> bool {
@@ -95,6 +96,8 @@ pub fn context_matches(conditions: &AppContext, context: &AppContext) -> bool {
 fn value_matches(want: &ContextValue, have: Option<&ContextValue>) -> bool {
     use ContextValue::*;
     match want {
+        // What the context held when the conditions were taken from it.
+        List(alternatives) if alternatives.is_empty() => have.is_none_or(|h| !h.is_set()),
         List(alternatives) => alternatives.iter().any(|w| value_matches(w, have)),
         Bool(true) => have.is_some_and(ContextValue::is_set),
         Bool(false) => have.is_none_or(|h| !h.is_set()),
@@ -167,6 +170,30 @@ mod tests {
 
     fn ctx(toml_text: &str) -> AppContext {
         toml::from_str(toml_text).unwrap()
+    }
+
+    /// Conditions taken from a context (« Reprendre le contexte de… ») are met
+    /// by that context; an empty list asks for nothing selected.
+    #[test]
+    fn a_context_meets_itself() {
+        let context = ctx(r#"
+            app = "freecad"
+            workbench = "SketcherWorkbench"
+            selection = []
+            objects = ["Edge1", "Face2"]
+            dof = 0
+            ratio = 0.5
+            edit = false
+            doc = ""
+        "#);
+        assert!(context_matches(&context, &context));
+        let nothing_selected = ctx("selection = []");
+        assert!(context_matches(&nothing_selected, &ctx("")));
+        assert!(context_matches(&nothing_selected, &ctx("selection = []")));
+        assert!(!context_matches(
+            &nothing_selected,
+            &ctx(r#"selection = ["Edge1"]"#)
+        ));
     }
 
     #[test]
