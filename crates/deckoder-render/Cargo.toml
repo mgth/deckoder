@@ -17,4 +17,5 @@ freedesktop-icons.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+libc.workspace = true
 tempfile.workspace = true

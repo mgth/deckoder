@@ -63,6 +63,9 @@ pub struct Renderer {
     icons: HashMap<(PathBuf, bool), Option<Rc<Loaded>>>,
     /// Where deckoder stores what it downloads (the icons of web sites).
     downloads: Option<PathBuf>,
+    /// Where the daemon stores the icons that application plugins send: no
+    /// more chosen by the user than a site's icon.
+    plugin_icons: Option<PathBuf>,
     /// SVG icons given as markup, by hash of the markup.
     inline: HashMap<u64, Option<Rc<Loaded>>>,
     /// Colour correction for the deck's screen, when rendering for it.
@@ -83,6 +86,7 @@ impl Renderer {
             fonts: usvg::FontdbResolver::system(),
             icons: HashMap::new(),
             downloads: default_downloads_dir(),
+            plugin_icons: plugin_icons_dir(),
             inline: HashMap::new(),
             lut: None,
             cleartype: None,
@@ -134,6 +138,15 @@ impl Renderer {
     /// to it, as any SVG viewer does.
     pub fn set_downloads_dir(&mut self, dir: Option<PathBuf>) {
         self.downloads = dir;
+        self.icons.clear();
+    }
+
+    /// Sets the directory of the icons application plugins send (by default
+    /// [`plugin_icons_dir`]). An SVG found there was written by another
+    /// program, maybe a sandboxed one: like a downloaded icon, it may only use
+    /// the images embedded in it.
+    pub fn set_plugin_icons_dir(&mut self, dir: Option<PathBuf>) {
+        self.plugin_icons = dir;
         self.icons.clear();
     }
 
@@ -317,19 +330,22 @@ impl Renderer {
             .map(|p| (p, true))
     }
 
-    /// Whether `path` is in the directory of downloads, links and `..` resolved.
-    /// When either cannot be resolved, it is counted as downloaded.
+    /// Whether `path` is in the directory of downloads or of plugin icons,
+    /// links and `..` resolved. When either cannot be resolved, it is counted
+    /// as downloaded.
     fn is_download(&self, path: &Path) -> bool {
-        let Some(dir) = &self.downloads else {
-            return false;
-        };
-        let dir = match std::fs::canonicalize(dir) {
-            Ok(d) => d,
-            // No directory, no download in it.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-            Err(_) => return true,
-        };
-        std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
+        [&self.downloads, &self.plugin_icons]
+            .into_iter()
+            .flatten()
+            .any(|dir| {
+                let dir = match std::fs::canonicalize(dir) {
+                    Ok(d) => d,
+                    // No directory, no download in it.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+                    Err(_) => return true,
+                };
+                std::fs::canonicalize(path).map_or(true, |p| p.starts_with(dir))
+            })
     }
 
     fn draw_text(
@@ -431,11 +447,50 @@ enum Resources<'a> {
 /// Directory of the site icons that deckoder downloads; the same rule as
 /// `deckoder_script::favicon::cache_dir`.
 fn default_downloads_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CACHE_HOME")
+    Some(cache_home()?.join("deckoder").join("favicons"))
+}
+
+/// Largest side of a raster icon that the user did not choose (a site's, a
+/// plugin's): a small file may announce a huge image, slow to decode and heavy
+/// to keep.
+pub const MAX_UNTRUSTED_SIDE: u32 = 1024;
+
+/// Width and height a raster image announces in its header, without decoding
+/// it; `None` if the header does not read.
+pub fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    let by_image = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    by_image.or_else(|| {
+        image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+            .ok()
+            .map(|d| d.dimensions())
+    })
+}
+
+/// Decodes an image the user did not choose, within [`MAX_UNTRUSTED_SIDE`].
+fn decode_untrusted(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_UNTRUSTED_SIDE);
+    limits.max_image_height = Some(MAX_UNTRUSTED_SIDE);
+    limits.max_alloc = Some(64 << 20);
+    reader.limits(limits);
+    reader.decode()
+}
+
+/// Directory where the daemon stores the icons that application plugins send:
+/// `$XDG_CACHE_HOME/deckoder/apps`.
+pub fn plugin_icons_dir() -> Option<PathBuf> {
+    Some(cache_home()?.join("deckoder").join("apps"))
+}
+
+fn cache_home() -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))?;
-    Some(base.join("deckoder").join("favicons"))
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
 }
 
 /// Parses an SVG; its text uses the system fonts, its images come from
@@ -485,7 +540,22 @@ fn svg_tree(
     // usvg reads only the header of a raster image; one whose pixels cannot
     // be decoded is dropped here, as resvg would skip it (with a log line at
     // each frame).
+    let untrusted = matches!(resources, Resources::Downloaded);
     resolvers.image_href.resolve_data = Box::new(move |mime, data, opt, r| {
+        // In an SVG the user did not choose, an embedded raster image is held
+        // to the same size as a raster icon: resvg would decode it whole at
+        // each frame.
+        // An image whose size cannot be read (another format) is dropped too,
+        // unless it is an SVG, drawn at the size asked.
+        let too_big = |(w, h): (u32, u32)| w > MAX_UNTRUSTED_SIDE || h > MAX_UNTRUSTED_SIDE;
+        let svg = data.starts_with(&[0x1f, 0x8b]) || data.windows(4).any(|w| w == b"<svg");
+        let refused = match raster_dimensions(&data) {
+            Some(size) => too_big(size),
+            None => !svg,
+        };
+        if untrusted && refused {
+            return None;
+        }
         let image = by_data(mime, data.clone(), opt, r).filter(decodes);
         match &image {
             None => failed(format!("image intégrée ({mime}) illisible")),
@@ -655,9 +725,13 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
                 .collect(),
         });
     }
-    let img = image::load_from_memory(&data)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
+    let img = if trusted {
+        image::load_from_memory(&data)
+    } else {
+        decode_untrusted(&data)
+    }
+    .map_err(|e| e.to_string())?
+    .to_rgba8();
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
     for px in data.as_chunks_mut::<4>().0 {
@@ -1090,6 +1164,130 @@ mod tests {
                 "{ext}: {w:?}"
             );
         }
+    }
+
+    /// A raster icon the user did not choose is not decoded past
+    /// MAX_UNTRUSTED_SIDE; the same file in the profile is.
+    #[test]
+    fn huge_untrusted_rasters_are_not_decoded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let side = MAX_UNTRUSTED_SIDE + 1;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(side, side, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(raster_dimensions(&png), Some((side, side)));
+        std::fs::write(profile.join("grand.png"), &png).unwrap();
+        std::fs::write(icons.join("grand.png"), &png).unwrap();
+        let mut r = renderer();
+        r.set_plugin_icons_dir(Some(icons.clone()));
+        let mut centre = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            r.render(&a, &profile, 48).image.get_pixel(24, 24).0
+        };
+        assert_eq!(centre("grand.png".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand.png").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        // The same image embedded in an SVG.
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/png;base64,{}"/></svg>"#,
+            base64(&png)
+        );
+        std::fs::write(profile.join("grand.svg"), &svg).unwrap();
+        std::fs::write(icons.join("grand.svg"), &svg).unwrap();
+        assert_eq!(centre("grand.svg".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand.svg").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        // And as a WebP, which the image crate does not read here.
+        let pixels = image::RgbaImage::from_pixel(side, side, image::Rgba([255, 0, 0, 255]));
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(pixels.as_raw(), side, side, image_webp::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(raster_dimensions(&webp), Some((side, side)));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/webp;base64,{}"/></svg>"#,
+            base64(&webp)
+        );
+        std::fs::write(profile.join("grand-webp.svg"), &svg).unwrap();
+        std::fs::write(icons.join("grand-webp.svg"), &svg).unwrap();
+        assert_eq!(centre("grand-webp.svg".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand-webp.svg").display().to_string()),
+            [0, 0, 0, 255]
+        );
+    }
+
+    /// An SVG a plugin sent reads no local file, neither an image nor a named
+    /// pipe that would block the render; the same SVG in the profile does.
+    #[test]
+    fn plugin_icons_read_no_local_file() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps/demo"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let secret = tmp.path().join("secret.png");
+        std::fs::write(&secret, &png).unwrap();
+        // A pipe nobody writes to: reading it would block the render.
+        let fifo = tmp.path().join("fifo");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let svg = |href: &Path| {
+            format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="{}"/></svg>"#,
+                href.display()
+            )
+        };
+        std::fs::write(icons.join("fichier.svg"), svg(&secret)).unwrap();
+        std::fs::write(icons.join("tube.svg"), svg(&fifo)).unwrap();
+        std::fs::write(profile.join("local.svg"), svg(&secret)).unwrap();
+
+        let (tx, rx) = channel();
+        let (dir, at) = (tmp.path().join("apps"), profile.clone());
+        let icons_at = icons.clone();
+        std::thread::spawn(move || {
+            let mut r = renderer();
+            r.set_plugin_icons_dir(Some(dir));
+            let mut centre = |icon: String| {
+                let a = Appearance {
+                    icon: Some(icon),
+                    icon_scale: Some(1.0),
+                    ..Default::default()
+                };
+                r.render(&a, &at, 48).image.get_pixel(24, 24).0
+            };
+            let chosen = centre("local.svg".into());
+            let file = centre(icons_at.join("fichier.svg").display().to_string());
+            let pipe = centre(icons_at.join("tube.svg").display().to_string());
+            let _ = tx.send((chosen, file, pipe));
+        });
+        let Ok((chosen, file, pipe)) = rx.recv_timeout(Duration::from_secs(10)) else {
+            // Unblock the reader before failing, so the test process ends.
+            drop(std::fs::OpenOptions::new().write(true).open(&fifo));
+            panic!("a plugin icon read the pipe");
+        };
+        assert_eq!(chosen, [255, 0, 0, 255], "an icon of the profile reads it");
+        assert_eq!(file, [0, 0, 0, 255], "a plugin icon does not");
+        assert_eq!(pipe, [0, 0, 0, 255]);
     }
 
     /// SVG markup (from a script, an appearance) with an embedded image that

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Action, Appearance, Color, Pos, Zone};
+use crate::{Action, AppContext, Appearance, Color, Pos, Zone};
 
 /// A key definition inside a layer.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -183,11 +183,35 @@ pub struct Layer {
     /// (window class or desktop entry: `kate`, `org.kde.dolphin`, `firefox`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub focus: Vec<String>,
+    /// Conditions on the state of the focused application, as its Deckoder
+    /// plugin reports it: `{ app = "freecad", workbench = "SketcherWorkbench" }`.
+    /// The layer shows while they hold (and `focus`, if set, too), and hides
+    /// when they stop holding. See [`crate::context_matches`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub context: AppContext,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub buttons: BTreeMap<Pos, Button>,
 }
 
 impl Layer {
+    /// Whether the layer follows the focused application: it has a `focus` or
+    /// a `context`.
+    pub fn follows_focus(&self) -> bool {
+        !self.focus.is_empty() || !self.context.is_empty()
+    }
+
+    /// How narrow its focus conditions are: among the layers shown together,
+    /// the narrowest go on top. First the number of conditions (`focus` counts
+    /// for one), then those on the context: with as many conditions, a layer
+    /// on what the application does is narrower than one on its window, since
+    /// it also needs the plugin.
+    pub fn focus_specificity(&self) -> (usize, usize) {
+        (
+            usize::from(!self.focus.is_empty()) + self.context.len(),
+            self.context.len(),
+        )
+    }
+
     /// Whether this layer hides what is below it at `pos`.
     pub fn covers(&self, pos: Pos) -> bool {
         self.buttons.contains_key(&pos) || self.fill.iter().any(|z| z.contains(pos))
@@ -312,8 +336,19 @@ mod tests {
                 ..Default::default()
             },
         );
+        layer.context = toml::from_str(
+            r#"app = "freecad"
+            edit = true
+            workbench = ["A", "B"]"#,
+        )
+        .unwrap();
         let text = toml::to_string(&layer).unwrap();
         let back: Layer = toml::from_str(&text).unwrap();
         assert_eq!(back, layer);
+        // Saved as the editor saves it, comments kept.
+        let original = "# Esquisses.\n[context]\napp = \"freecad\" # l'appli\n";
+        let saved = crate::layer_to_toml(&layer, Some(original));
+        assert!(saved.contains("# l'appli"), "{saved}");
+        assert_eq!(toml::from_str::<Layer>(&saved).unwrap(), layer);
     }
 }

@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{AudioDevice, VolumeChange};
+use std::collections::BTreeMap;
+
+use crate::{AudioDevice, ContextValue, VolumeChange};
 
 /// A built-in action. Written in TOML as an inline table with a `type` field:
 ///
@@ -14,6 +16,7 @@ use crate::{AudioDevice, VolumeChange};
 /// action = { type = "keys", keys = "ctrl+shift+t" }
 /// action = { type = "type", text = "Bonjour" }
 /// action = { type = "volume", change = "+5%" }
+/// action = { type = "app", app = "freecad", command = "Sketcher_CreateLine" }
 /// action = { type = "sequence", actions = [
 ///     { type = "launch", program = "kate" },
 ///     { type = "wait", seconds = 1.5 },
@@ -70,6 +73,15 @@ pub enum Action {
     /// In a sequence, wait before the next action; the deck stays responsive.
     /// Does nothing on its own.
     Wait { seconds: f64 },
+    /// Run a command of an application connected to Deckoder through its plugin
+    /// (FreeCAD…): the instance whose window has the focus, else the last one
+    /// that connected. Nothing happens if the application is not connected.
+    App {
+        app: String,
+        command: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        args: BTreeMap<String, ContextValue>,
+    },
 }
 
 /// A piece of an [`Action::Type`] text.
@@ -152,7 +164,8 @@ impl Action {
             | Action::Keys { .. }
             | Action::Type { .. }
             | Action::Volume { .. }
-            | Action::Wait { .. } => vec![],
+            | Action::Wait { .. }
+            | Action::App { .. } => vec![],
         }
     }
 }
@@ -299,6 +312,28 @@ mod tests {
 type = "volume"
 change = "+5%""#
         );
+    }
+
+    #[test]
+    fn parses_application_commands() {
+        let a = parse(r#"action = { type = "app", app = "freecad", command = "Std_ViewFitAll" }"#)
+            .unwrap();
+        assert_eq!(
+            a,
+            Action::App {
+                app: "freecad".into(),
+                command: "Std_ViewFitAll".into(),
+                args: BTreeMap::new(),
+            }
+        );
+        let with_args = parse(
+            r#"action = { type = "app", app = "blender", command = "mesh.subdivide", args = { number_cuts = 2 } }"#,
+        )
+        .unwrap();
+        let Action::App { args, .. } = with_args else {
+            unreachable!()
+        };
+        assert_eq!(args["number_cuts"], ContextValue::Int(2));
     }
 
     #[test]

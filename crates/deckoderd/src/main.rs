@@ -8,6 +8,8 @@
 //! deckoderd luau-defs [-o file]        type definitions of the script API, for luau-lsp
 //! ```
 
+mod apps;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -19,6 +21,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use deckoder_device::{DeviceCommand, DeviceEvent};
 use deckoder_engine::{Engine, Grid, Input, Network, favicon};
+use deckoder_ipc::apps::{AppEvent, AppServer, ToApp};
 use deckoder_ipc::{InstanceLock, Notice, Request, Server, ServerEvent};
 use deckoder_model::WindowInfo;
 use deckoder_model::{Pos, Profile};
@@ -293,6 +296,8 @@ fn snapshot(
 enum Event {
     Device(DeviceEvent),
     Ipc(ServerEvent),
+    /// An application's plugin.
+    App(AppEvent),
     /// The window that has the focus (KWin).
     Window(Option<WindowInfo>),
     /// The session was locked or unlocked.
@@ -383,6 +388,11 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
     let server = Server::start(&socket, &instance, tx.clone(), Event::Ipc)?;
     tracing::info!("éditeur : connexion sur {}", socket.display());
 
+    let apps_socket = deckoder_ipc::apps::socket_path();
+    let app_server = AppServer::start(&apps_socket, &instance, tx.clone(), Event::App)?;
+    let mut apps = apps::Apps::new(apps::Apps::default_icon_dir());
+    tracing::info!("applications : connexion sur {}", apps_socket.display());
+
     let (dev_tx, dev_rx) = channel();
     let first_brightness = if locked { lock_brightness } else { brightness };
     let device = (!no_device).then(|| deckoder_device::spawn(dev_tx, first_brightness));
@@ -400,8 +410,12 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
         model: None,
     };
     let mut last_stack = stack_notice(&engine);
+    let mut last_apps = Notice::Apps { apps: vec![] };
     let mut reload_at: Option<Instant> = None;
     loop {
+        // Applications' state to hand to the engine: after their messages and
+        // after the focus moves.
+        let mut apps_changed = false;
         // Wake up for the next script tick, and at least every 50 ms for the
         // file watcher.
         let wait = engine.next_tick().map_or(POLL, |t| {
@@ -430,7 +444,28 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
                 };
                 server.broadcast(&device_notice);
             }
-            Ok(Event::Window(w)) => engine.set_active_window(w),
+            Ok(Event::Window(w)) => {
+                // The application that owns the new window comes with it.
+                let app = apps.focused_app(w.as_ref());
+                engine.set_focus(w, app);
+                apps_changed = true;
+            }
+            Ok(Event::App(ev)) => {
+                let conn = match &ev {
+                    AppEvent::Connected { conn, .. }
+                    | AppEvent::Message { conn, .. }
+                    | AppEvent::Invalid { conn, .. }
+                    | AppEvent::Disconnected { conn } => *conn,
+                };
+                let reply = apps.handle(ev);
+                for m in &reply.send {
+                    app_server.send(conn, m);
+                }
+                if reply.close {
+                    app_server.close(conn);
+                }
+                apps_changed = true;
+            }
             Ok(Event::Quit) => {
                 tracing::info!("arrêt");
                 return Ok(());
@@ -447,6 +482,7 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
             Ok(Event::Ipc(ServerEvent::Connected(id))) => {
                 server.send_to(id, &device_notice);
                 server.send_to(id, &last_stack);
+                server.send_to(id, &last_apps);
             }
             Ok(Event::Ipc(ServerEvent::Disconnected(id))) => {
                 // The editor went away with keys held: no release will come.
@@ -509,7 +545,42 @@ fn run(dir: PathBuf, no_device: bool) -> Result<()> {
             server.broadcast(&notice);
         }
 
+        if apps_changed {
+            let window = engine.active_window().cloned();
+            for (app, commands) in apps.catalogs(window.as_ref()) {
+                engine.set_app_commands(&app, commands);
+            }
+            engine.set_focused_app(apps.focused_app(window.as_ref()));
+            let notice = Notice::Apps {
+                apps: apps.summaries(window.as_ref()),
+            };
+            if notice != last_apps {
+                server.broadcast(&notice);
+                last_apps = notice;
+            }
+        }
+
         engine.tick(Instant::now());
+        for inv in engine.take_app_invocations() {
+            let window = engine.active_window();
+            match apps.route(&inv.app, window) {
+                Some(conn) => {
+                    tracing::debug!("{} : {}", inv.app, inv.command);
+                    app_server.send(
+                        conn,
+                        &ToApp::Invoke {
+                            command: inv.command,
+                            args: inv.args,
+                        },
+                    );
+                }
+                None => tracing::warn!(
+                    "{} n'est pas connecté : commande {} ignorée",
+                    inv.app,
+                    inv.command
+                ),
+            }
+        }
         let stack = stack_notice(&engine);
         if stack != last_stack {
             server.broadcast(&stack);

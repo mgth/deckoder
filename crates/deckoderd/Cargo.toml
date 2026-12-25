@@ -19,6 +19,7 @@ clap.workspace = true
 notify.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -19,7 +19,9 @@ use crate::{Action, Appearance, Button, DECK_FILE, DeckSettings, LAYERS_DIR, Lay
 
 /// Top-level tables merged entry by entry instead of being replaced as a whole.
 /// Below them, every table is merged entry by entry.
-const MERGED_TABLES: [&str; 5] = ["buttons", "groups", "style", "render", "keyboard"];
+const MERGED_TABLES: [&str; 6] = [
+    "buttons", "groups", "style", "render", "keyboard", "context",
+];
 /// Button fields written as inline tables (`action = { type = … }`).
 const INLINE_FIELDS: [&str; 3] = ["action", "active", "params"];
 

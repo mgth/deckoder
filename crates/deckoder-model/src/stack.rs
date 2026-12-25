@@ -147,6 +147,14 @@ impl LayerStack {
         self.show_raw(name);
     }
 
+    /// Brings a visible layer to the top, without touching its groups; does
+    /// nothing to a hidden one.
+    pub fn raise(&mut self, name: &str) {
+        if self.is_visible(name) {
+            self.show_raw(name);
+        }
+    }
+
     fn show_raw(&mut self, name: &str) {
         let Some(i) = self.order.iter().position(|n| n == name) else {
             return;
@@ -227,6 +235,7 @@ mod tests {
             fill: fill.iter().map(|z| z.parse().unwrap()).collect(),
             background: None,
             focus: vec![],
+            context: Default::default(),
             generated: false,
             buttons: buttons
                 .iter()

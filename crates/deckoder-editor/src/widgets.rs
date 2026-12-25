@@ -2,9 +2,11 @@
 
 use std::path::Path;
 
+use deckoder_i18n::tr;
+use deckoder_ipc::AppSummary;
 use deckoder_model::{
-    Action, ActiveStyle, Appearance, AudioDevice, Button, Color, DeckSettings, LaunchMode, LayerOp,
-    MAX_WAIT_SECONDS, TextPosition, VolumeChange, is_web_url,
+    Action, ActiveStyle, AppContext, Appearance, AudioDevice, Button, Color, DeckSettings,
+    LaunchMode, LayerOp, MAX_WAIT_SECONDS, TextPosition, VolumeChange, is_web_url,
 };
 use egui::{Color32, ComboBox, RichText, Slider, TextEdit, Ui};
 
@@ -18,6 +20,8 @@ pub struct Context<'a> {
     pub profile_dir: &'a Path,
     /// Icons of web sites, for the keys that open one.
     pub favicons: Option<&'a deckoder_engine::Favicons>,
+    /// Applications connected to the daemon, for their commands.
+    pub apps: &'a [AppSummary],
 }
 
 pub fn to_egui(c: Color) -> Color32 {
@@ -281,10 +285,11 @@ enum Kind {
     Volume,
     Sequence,
     Wait,
+    App,
 }
 
 /// What a key can do.
-const KEY_KINDS: [Kind; 9] = [
+const KEY_KINDS: [Kind; 10] = [
     Kind::None,
     Kind::Launch,
     Kind::Open,
@@ -293,11 +298,12 @@ const KEY_KINDS: [Kind; 9] = [
     Kind::Keys,
     Kind::Type,
     Kind::Volume,
+    Kind::App,
     Kind::Sequence,
 ];
 
 /// What a step of a sequence can do.
-const STEP_KINDS: [Kind; 8] = [
+const STEP_KINDS: [Kind; 9] = [
     Kind::Launch,
     Kind::Open,
     Kind::Layer,
@@ -305,6 +311,7 @@ const STEP_KINDS: [Kind; 8] = [
     Kind::Keys,
     Kind::Type,
     Kind::Volume,
+    Kind::App,
     Kind::Wait,
 ];
 
@@ -323,6 +330,7 @@ fn kind_of_action(a: &Action) -> Kind {
         Action::Volume { .. } => Kind::Volume,
         Action::Sequence { .. } => Kind::Sequence,
         Action::Wait { .. } => Kind::Wait,
+        Action::App { .. } => Kind::App,
     }
 }
 
@@ -338,6 +346,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Volume => "Volume",
         Kind::Sequence => "Séquence d'actions",
         Kind::Wait => "Attendre",
+        Kind::App => tr!("app_action.kind"),
     }
 }
 
@@ -376,6 +385,11 @@ fn new_action(k: Kind, cx: &Context) -> Option<Action> {
         },
         Kind::Sequence => Action::Sequence { actions: vec![] },
         Kind::Wait => Action::Wait { seconds: 0.5 },
+        Kind::App => Action::App {
+            app: cx.apps.first().map(|a| a.app.clone()).unwrap_or_default(),
+            command: String::new(),
+            args: Default::default(),
+        },
     })
 }
 
@@ -620,6 +634,7 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             volume_change_editor(ui, change);
         }
         Some(Action::Sequence { actions }) => sequence_editor(ui, actions, cx),
+        Some(Action::App { app, command, args }) => app_command_editor(ui, app, command, args, cx),
         Some(Action::Wait { seconds }) => {
             row(ui, "Durée", |ui| {
                 ui.add(
@@ -633,6 +648,177 @@ fn action_fields(ui: &mut Ui, action: &mut Option<Action>, cx: &Context) {
             });
         }
     }
+}
+
+/// Application and command of an `app` action, picked among those the
+/// connected applications offer, or typed.
+fn app_command_editor(
+    ui: &mut Ui,
+    app: &mut String,
+    command: &mut String,
+    args: &AppContext,
+    cx: &Context,
+) {
+    // Button first, then the field takes what is left: sized by hand, the field
+    // overflowed and the panel grew.
+    let right = egui::Layout::right_to_left(egui::Align::Center);
+    row(ui, tr!("app_action.app"), |ui| {
+        ui.with_layout(right, |ui| {
+            if !cx.apps.is_empty() {
+                ui.menu_button(tr!("app_action.choose"), |ui| {
+                    for a in cx.apps {
+                        if ui.selectable_label(*app == a.app, &a.app).clicked() {
+                            *app = a.app.clone();
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            ui.add(
+                TextEdit::singleline(app)
+                    .hint_text("freecad")
+                    .desired_width(ui.available_width()),
+            )
+            .text_menu()
+            .on_hover_text(tr!("app_action.app_tip"));
+        });
+    });
+    let known = cx.apps.iter().find(|a| a.app == *app);
+    row(ui, tr!("app_action.command"), |ui| {
+        ui.with_layout(right, |ui| {
+            if let Some(a) = known {
+                ui.menu_button(tr!("app_action.choose"), |ui| {
+                    ui.set_min_width(280.0);
+                    egui::ScrollArea::vertical()
+                        .max_height(360.0)
+                        .show(ui, |ui| {
+                            for c in &a.commands {
+                                let label = if c.label.is_empty() { &c.id } else { &c.label };
+                                let r = ui
+                                    .selectable_label(*command == c.id, label)
+                                    .on_hover_text(format!("{}\n{}", c.id, c.tooltip));
+                                if r.clicked() {
+                                    *command = c.id.clone();
+                                    ui.close();
+                                }
+                            }
+                            if a.commands.is_empty() {
+                                ui.label(RichText::new(tr!("app_action.no_commands")).weak());
+                            }
+                        });
+                });
+            }
+            ui.add(
+                TextEdit::singleline(command)
+                    .hint_text("Std_ViewFitAll")
+                    .desired_width(ui.available_width()),
+            )
+            .text_menu();
+        });
+    });
+    let found = known.and_then(|a| a.commands.iter().find(|c| c.id == *command));
+    let note = match (known, found) {
+        (None, _) if app.is_empty() => tr!("app_action.app_expected").to_string(),
+        (None, _) => tr!("app_action.not_connected", app = app),
+        (Some(_), Some(c)) if !c.label.is_empty() => {
+            if c.enabled {
+                c.label.clone()
+            } else {
+                tr!("app_action.disabled", label = c.label)
+            }
+        }
+        (Some(_), Some(_)) => String::new(),
+        (Some(_), None) if command.is_empty() => tr!("app_action.command_expected").to_string(),
+        (Some(_), None) => tr!("app_action.unknown_command").to_string(),
+    };
+    if !note.is_empty() {
+        ui.label(RichText::new(note).weak());
+    }
+    if !args.is_empty() {
+        let list: Vec<String> = args
+            .iter()
+            .map(|(k, v)| format!("{k} = {}", v.display()))
+            .collect();
+        ui.label(RichText::new(tr!("app_action.args", args = list.join(", "))).weak())
+            .on_hover_text(tr!("app_action.args_tip"));
+    }
+}
+
+/// Conditions on the focused application's context, one `key = value` per
+/// line, as in the layer file. Returns the new conditions when they changed
+/// and read correctly.
+pub fn context_editor(
+    ui: &mut Ui,
+    layer: &str,
+    context: &AppContext,
+    apps: &[AppSummary],
+) -> Option<AppContext> {
+    let id = ui.make_persistent_id(("layer-context", layer));
+    let written = context_text(context);
+    let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or(written);
+    let mut out = None;
+    row(ui, tr!("context.label"), |ui| {
+        let r = ui
+            .add(
+                TextEdit::multiline(&mut text)
+                    .desired_rows(2)
+                    .code_editor()
+                    .hint_text("app = \"freecad\"\nworkbench = \"SketcherWorkbench\"")
+                    .desired_width(ui.available_width()),
+            )
+            .text_menu()
+            .on_hover_text(tr!("context.help"));
+        let parsed = parse_context(&text);
+        if r.changed()
+            && let Ok(c) = &parsed
+            && c != context
+        {
+            out = Some(c.clone());
+        }
+        if let Err(e) = &parsed {
+            ui.label(RichText::new(e).color(Color32::from_rgb(240, 90, 90)));
+        }
+        if r.has_focus() {
+            ui.data_mut(|d| d.insert_temp(id, text.clone()));
+        } else {
+            ui.data_mut(|d| d.remove::<String>(id));
+        }
+    });
+    if !apps.is_empty() {
+        row(ui, "", |ui| {
+            ui.menu_button(tr!("context.take"), |ui| {
+                for a in apps {
+                    let mut c = a.context.clone();
+                    c.insert(
+                        deckoder_model::APP_KEY.into(),
+                        deckoder_model::ContextValue::Text(a.app.clone()),
+                    );
+                    if ui.button(&a.app).on_hover_text(context_text(&c)).clicked() {
+                        ui.data_mut(|d| d.remove::<String>(id));
+                        out = Some(c);
+                        ui.close();
+                    }
+                }
+            })
+            .response
+            .on_hover_text(tr!("context.take_tip"));
+        });
+    }
+    out
+}
+
+fn context_text(c: &AppContext) -> String {
+    if c.is_empty() {
+        return String::new();
+    }
+    toml::to_string(c).unwrap_or_default().trim_end().to_owned()
+}
+
+fn parse_context(text: &str) -> Result<AppContext, String> {
+    toml::from_str::<AppContext>(text).map_err(|e| {
+        let msg = e.message().to_owned();
+        tr!("context.unreadable", error = msg)
+    })
 }
 
 /// State of the icon of a web key's site, and a button to download it again.
@@ -1088,11 +1274,32 @@ mod tests {
                         device: AudioDevice::Output,
                         change: VolumeChange::Up(5),
                     },
+                    Action::App {
+                        app: "freecad".into(),
+                        command: "Sketcher_CreateLine".into(),
+                        args: [("n".to_string(), deckoder_model::ContextValue::Int(2))].into(),
+                    },
                 ],
             }),
             ..Default::default()
         };
         let mut settings = DeckSettings::default();
+        let apps = vec![AppSummary {
+            app: "freecad".into(),
+            commands: vec![deckoder_model::AppCommand {
+                id: "Sketcher_CreateLine".into(),
+                label: "Ligne avec un libellé un peu long".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+            context: toml::from_str(r#"workbench = "SketcherWorkbench""#).unwrap(),
+            ..Default::default()
+        }];
+        let mut context: AppContext = toml::from_str(
+            r#"app = "freecad"
+edit = true"#,
+        )
+        .unwrap();
         let ctx = egui::Context::default();
         let mut widths = Vec::new();
         for _ in 0..30 {
@@ -1109,6 +1316,7 @@ mod tests {
                     defaults: &defaults,
                     profile_dir: &dir,
                     favicons: None,
+                    apps: &apps,
                 };
                 let r = egui::Panel::right("inspector")
                     .resizable(true)
@@ -1119,6 +1327,10 @@ mod tests {
                         action_editor(ui, &mut button.action, &cx);
                         active_editor(ui, &mut button, &cx);
                         settings_editor(ui, &mut settings);
+                        focus_editor(ui, "Esquisse", &["freecad".into()]);
+                        if let Some(c) = context_editor(ui, "Esquisse", &context, &apps) {
+                            context = c;
+                        }
                     });
                 widths.push(r.response.rect.width());
             });

@@ -794,6 +794,7 @@ name = "deckoder-ipc"
 version = "0.1.0"
 dependencies = [
  "deckoder-model",
+ "libc",
  "serde",
  "serde_json",
  "tempfile",
@@ -836,6 +837,7 @@ dependencies = [
  "gif",
  "image",
  "image-webp",
+ "libc",
  "resvg",
  "tempfile",
  "tracing",
@@ -862,6 +864,7 @@ name = "deckoderd"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "clap",
  "ctrlc",
  "deckoder-device",

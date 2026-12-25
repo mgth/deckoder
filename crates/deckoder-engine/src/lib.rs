@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use deckoder_model::{
-    Action, Appearance, Cell, LAYERS_DIR, LaunchMode, Layer, LayerOp, LayerStack, MAX_WAIT_SECONDS,
-    Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, Typed, WindowInfo, is_web_url, typed_parts,
-    valid_layer_name,
+    Action, AppCommand, AppContext, Appearance, Cell, FocusedApp, LAYERS_DIR, LaunchMode, Layer,
+    LayerOp, LayerStack, MAX_WAIT_SECONDS, Pos, Profile, SCRIPT_EXT, SCRIPTS_DIR, Typed,
+    WindowInfo, context_matches, is_web_url, typed_parts, valid_layer_name,
 };
 use deckoder_platform::{LaunchRequest, Platform};
 use deckoder_render::Renderer;
@@ -41,6 +41,15 @@ pub use deckoder_script::Network;
 pub use deckoder_script::favicon::{self, FaviconStatus, Favicons};
 use deckoder_script::{Binding, ScriptHost};
 use image::{Rgba, RgbaImage};
+
+/// A command of a connected application that a key ran; the daemon sends it to
+/// the application.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppInvocation {
+    pub app: String,
+    pub command: String,
+    pub args: AppContext,
+}
 
 /// Size of the deck being driven.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,9 +108,15 @@ pub struct Engine {
     secrets_retry: Option<Instant>,
     /// The window that has the focus, as reported by the desktop.
     window: Option<WindowInfo>,
-    /// Layers shown because their application has the focus; hidden when it
-    /// loses it.
+    /// Layers the focus rules want shown: hidden when they stop matching. One
+    /// that the user hides (directly or through a group) leaves the set; one
+    /// that the rules' own group hides stays, and comes back when the layer
+    /// that hid it goes.
     focus_shown: BTreeSet<String>,
+    /// The layers the focus rules matched last time: only those that start
+    /// matching are shown, so that one the user hid stays hidden while the
+    /// application's context changes.
+    focus_matched: BTreeSet<String>,
     /// The session is locked: keys do nothing, and nothing is launched or typed.
     locked: bool,
     /// Keys are rendered for the deck's screen (LUT, ClearType).
@@ -121,6 +136,13 @@ pub struct Engine {
     favicons: Rc<Favicons>,
     /// Set when the program stops: nothing more is launched, opened or typed.
     stop: Option<Arc<AtomicBool>>,
+    /// The connected application whose window has the focus.
+    app: Option<FocusedApp>,
+    /// Commands of the applications, by application; kept after they leave,
+    /// for the icons of their keys.
+    app_commands: HashMap<String, Vec<AppCommand>>,
+    /// Application commands run since the daemon last took them.
+    invocations: Vec<AppInvocation>,
 }
 
 impl Engine {
@@ -207,6 +229,7 @@ impl Engine {
             secrets_retry: None,
             window,
             focus_shown: BTreeSet::new(),
+            focus_matched: BTreeSet::new(),
             locked: false,
             device_colors: false,
             color_errors: Vec::new(),
@@ -215,6 +238,9 @@ impl Engine {
             pressed: HashMap::new(),
             favicons: Rc::default(),
             stop,
+            app: None,
+            app_commands: HashMap::new(),
+            invocations: Vec::new(),
         };
         // As in a reload: generation, focus rules, then the scripts.
         engine.generate_layers();
@@ -330,16 +356,78 @@ impl Engine {
     /// The window that has the focus changed: layers linked to applications
     /// follow, scripts redraw.
     pub fn set_active_window(&mut self, window: Option<WindowInfo>) {
-        if window == self.window {
+        let app = self.app.clone();
+        self.set_focus(window, app);
+    }
+
+    /// The focused window and the connected application that owns it, applied
+    /// together: the focus rules never see the new window with the previous
+    /// application's context, which could show a layer for an instant and
+    /// hide the other layers of its exclusive groups for good.
+    pub fn set_focus(&mut self, window: Option<WindowInfo>, app: Option<FocusedApp>) {
+        let (window_changed, app_changed) = (window != self.window, app != self.app);
+        if !window_changed && !app_changed {
             return;
         }
-        if let Some(w) = &window {
-            tracing::debug!("focus : {} ({})", w.class, w.title);
+        if window_changed {
+            if let Some(w) = &window {
+                tracing::debug!("focus : {} ({})", w.class, w.title);
+            }
+            self.window = window;
+            self.scripts.set_window(self.window.clone());
         }
-        self.window = window;
-        self.scripts.set_window(self.window.clone());
+        if app_changed {
+            if let Some(a) = &app {
+                tracing::debug!("contexte de {} : {:?}", a.name, a.context);
+            }
+            self.app = app;
+            self.share_app();
+        }
         self.apply_focus_rules();
         self.scripts.tick_all_soon(Instant::now());
+    }
+
+    /// The connected application that owns the focused window, and what it
+    /// reports: layers with a `context` follow, scripts redraw.
+    pub fn set_focused_app(&mut self, app: Option<FocusedApp>) {
+        let window = self.window.clone();
+        self.set_focus(window, app);
+    }
+
+    pub fn focused_app(&self) -> Option<&FocusedApp> {
+        self.app.as_ref()
+    }
+
+    /// The commands an application offers now. Keys that run one of them show
+    /// its icon.
+    pub fn set_app_commands(&mut self, app: &str, commands: Vec<AppCommand>) {
+        if self.app_commands.get(app) == Some(&commands) {
+            return;
+        }
+        self.app_commands.insert(app.to_owned(), commands);
+        if self.app.as_ref().is_some_and(|a| a.name == app) {
+            self.share_app();
+            self.scripts.tick_all_soon(Instant::now());
+        }
+    }
+
+    /// The commands of `app` known so far.
+    pub fn app_commands(&self, app: &str) -> &[AppCommand] {
+        self.app_commands.get(app).map_or(&[], Vec::as_slice)
+    }
+
+    /// Application commands that keys ran since the last call.
+    pub fn take_app_invocations(&mut self) -> Vec<AppInvocation> {
+        std::mem::take(&mut self.invocations)
+    }
+
+    /// Hands the focused application to the scripts, for `app.*`.
+    fn share_app(&mut self) {
+        let shared = self.app.as_ref().map(|a| {
+            let commands = self.app_commands.get(&a.name).cloned().unwrap_or_default();
+            (a.clone(), commands)
+        });
+        self.scripts.set_app(shared);
     }
 
     /// While the session is locked, keys are ignored and scripts cannot launch,
@@ -370,8 +458,9 @@ impl Engine {
         self.window.as_ref()
     }
 
-    /// Shows the layers whose `focus` names the active application; hides those
-    /// it showed for an application that lost the focus.
+    /// Shows the layers whose `focus` names the active application and whose
+    /// `context` its plugin's state meets; hides those it showed once they stop
+    /// matching. Among the layers shown together, the narrowest go on top.
     fn apply_focus_rules(&mut self) {
         let matching = self.focus_matching();
         let gone: Vec<String> = self
@@ -384,25 +473,73 @@ impl Engine {
             self.focus_shown.remove(&name);
             self.stack.apply(&self.profile, LayerOp::Hide, &name);
         }
-        for name in matching {
-            if !self.stack.is_visible(&name) {
-                self.stack.apply(&self.profile, LayerOp::Show, &name);
-                self.focus_shown.insert(name);
+        // Only the layers that start matching are shown: one the user hid while
+        // it matched stays hidden, however often the application's context
+        // changes, until it stops matching. `matching` goes from the broadest
+        // to the narrowest: from the broadest newcomer on, the narrower layers
+        // that are already shown go back above it.
+        let specificity = |name: &str| {
+            self.profile
+                .layers
+                .get(name)
+                .map_or((0, 0), Layer::focus_specificity)
+        };
+        let fresh: Vec<&String> = matching
+            .iter()
+            .filter(|n| !self.focus_matched.contains(*n))
+            .collect();
+        let floor = fresh.first().map(|n| specificity(n));
+        // A layer that starts matching while shown by hand stays the user's.
+        let wanted: Vec<bool> = matching
+            .iter()
+            .map(|n| {
+                self.focus_shown.contains(n) || (fresh.contains(&n) && !self.stack.is_visible(n))
+            })
+            .collect();
+        for (i, name) in matching.iter().enumerate() {
+            if !wanted[i] {
+                if floor.is_some_and(|f| specificity(name) > f) {
+                    self.stack.raise(name);
+                }
+                continue;
+            }
+            self.focus_shown.insert(name.clone());
+            // A narrower wanted layer of one of its exclusive groups wins: this
+            // one waits, hidden, and shows again once that one goes.
+            let outranked = matching[i + 1..]
+                .iter()
+                .zip(&wanted[i + 1..])
+                .any(|(other, w)| *w && self.shares_group(name, other));
+            if outranked {
+                continue;
+            }
+            if !self.stack.is_visible(name) {
+                self.stack.apply(&self.profile, LayerOp::Show, name);
+            } else if floor.is_some_and(|f| specificity(name) > f) {
+                self.stack.raise(name);
             }
         }
+        self.focus_matched = matching.into_iter().collect();
     }
 
-    /// The layers whose `focus` names the active window.
-    fn focus_matching(&self) -> BTreeSet<String> {
-        let Some(w) = &self.window else {
-            return BTreeSet::new();
-        };
-        self.profile
+    /// The layers whose `focus` names the active window and whose `context`
+    /// the focused application meets, the narrowest last.
+    fn focus_matching(&self) -> Vec<String> {
+        let (window, app) = (self.window.as_ref(), self.app.as_ref());
+        let mut matching: Vec<&Layer> = self
+            .profile
             .layers
             .values()
-            .filter(|l| l.focus.iter().any(|p| w.matches(p)))
-            .map(|l| l.name.clone())
-            .collect()
+            .filter(|l| {
+                l.follows_focus()
+                    && (l.focus.is_empty()
+                        || window.is_some_and(|w| l.focus.iter().any(|p| w.matches(p))))
+                    && (l.context.is_empty()
+                        || app.is_some_and(|a| context_matches(&l.context, &a.context)))
+            })
+            .collect();
+        matching.sort_by_key(|l| l.focus_specificity());
+        matching.into_iter().map(|l| l.name.clone()).collect()
     }
 
     /// Uses `sources` instead of the script files of the same name (an editor's
@@ -650,18 +787,53 @@ impl Engine {
         !effects.is_empty()
     }
 
+    fn shares_group(&self, a: &str, b: &str) -> bool {
+        self.profile
+            .groups_of(a)
+            .any(|members| members.iter().any(|m| m == b))
+    }
+
+    /// After the user changed the stack (`before`: the layers visible until
+    /// then): those it hid, directly or through a group, are no more the
+    /// focus rules' to show again. One that was waiting hidden already, behind
+    /// a narrower layer of its group, still waits, and shows at once if the
+    /// user just hid that narrower layer; unless the user just showed another
+    /// layer of that group: their choice wins.
+    fn user_changed_stack(&mut self, before: &[String]) {
+        let shown_now: Vec<String> = self
+            .stack
+            .visible()
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .collect();
+        let wanted: Vec<String> = self.focus_shown.iter().cloned().collect();
+        for n in wanted {
+            let visible = self.stack.is_visible(&n);
+            let hidden_by_user = !visible && before.contains(&n);
+            let replaced = !visible && shown_now.iter().any(|s| self.shares_group(&n, s));
+            if hidden_by_user || replaced {
+                self.focus_shown.remove(&n);
+            }
+        }
+        self.apply_focus_rules();
+    }
+
     pub fn stack_mut(&mut self) -> &mut LayerStack {
         &mut self.stack
     }
 
     /// Changes the visibility of a layer, as a `layer` action would.
     pub fn layer_op(&mut self, op: LayerOp, name: &str) {
+        let before = self.stack.visible();
         self.stack.apply(&self.profile, op, name);
+        self.user_changed_stack(&before);
     }
 
     /// Takes the layer stack reported by another engine (the daemon).
     pub fn restore_stack(&mut self, order: &[String], visible: &[String]) {
+        let before = self.stack.visible();
         self.stack.restore(&self.profile, order, visible);
+        self.user_changed_stack(&before);
     }
 
     /// Name of the layer that shows `pos`, if any.
@@ -893,8 +1065,16 @@ impl Engine {
                     tracing::warn!("{e}");
                 }
             }
-            Action::Layer { op, layer } => self.stack.apply(&self.profile, *op, layer),
-            Action::UnstackTo { layer, included } => self.stack.unstack_to(layer, *included),
+            Action::Layer { op, layer } => {
+                let before = self.stack.visible();
+                self.stack.apply(&self.profile, *op, layer);
+                self.user_changed_stack(&before);
+            }
+            Action::UnstackTo { layer, included } => {
+                let before = self.stack.visible();
+                self.stack.unstack_to(layer, *included);
+                self.user_changed_stack(&before);
+            }
             Action::Keys { keys } => {
                 if let Err(e) = self.platform.keys(keys) {
                     tracing::warn!("{e}");
@@ -921,6 +1101,11 @@ impl Engine {
                 self.run_steps(actions.iter().cloned().collect(), Instant::now())
             }
             Action::Wait { .. } => {}
+            Action::App { app, command, args } => self.invocations.push(AppInvocation {
+                app: app.clone(),
+                command: command.clone(),
+                args: args.clone(),
+            }),
         }
     }
 
@@ -978,6 +1163,11 @@ impl Engine {
                         |p| p.display().to_string(),
                     ))
                 }
+                Some(Action::App { app, command, .. }) => self
+                    .app_commands(app)
+                    .iter()
+                    .find(|c| c.id == *command)
+                    .and_then(|c| c.icon.clone()),
                 _ => None,
             };
         }
@@ -1621,6 +1811,411 @@ mod tests {
         e.set_active_window(Some(w("kate")));
         e.set_active_window(None);
         assert!(e.stack().is_visible("Dev"));
+    }
+
+    fn freecad(context: &str) -> Option<FocusedApp> {
+        Some(FocusedApp::new("freecad", toml::from_str(context).unwrap()))
+    }
+
+    /// Layers follow the state the focused application's plugin reports; the
+    /// narrowest of those shown together goes on top.
+    #[test]
+    fn context_layers_follow_the_focused_application() {
+        let mut p = profile();
+        let mut cad = Layer {
+            name: "CAO".into(),
+            focus: vec!["freecad".into()],
+            ..Default::default()
+        };
+        cad.buttons
+            .insert("2,1".parse().unwrap(), Button::default());
+        let mut sketch = Layer {
+            name: "Esquisse".into(),
+            context: toml::from_str(
+                r#"app = "freecad"
+                edit = true"#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        sketch
+            .buttons
+            .insert("2,1".parse().unwrap(), Button::default());
+        p.layers.insert("CAO".into(), cad);
+        p.layers.insert("Esquisse".into(), sketch);
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_active_window(Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        }));
+        assert!(e.stack().is_visible("CAO"));
+        assert!(!e.stack().is_visible("Esquisse"), "no plugin yet");
+
+        e.set_focused_app(freecad(r#"workbench = "PartDesignWorkbench""#));
+        assert!(!e.stack().is_visible("Esquisse"));
+        e.set_focused_app(freecad(r#"edit = "Sketch001""#));
+        assert!(e.stack().is_visible("Esquisse"));
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("Esquisse"));
+
+        // Both shown at once: the narrower on top, whatever their names.
+        e.set_active_window(None);
+        e.set_focused_app(None);
+        assert!(!e.stack().is_visible("CAO") && !e.stack().is_visible("Esquisse"));
+        e.set_active_window(Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        }));
+        e.set_focused_app(freecad(r#"edit = "Sketch001""#));
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("Esquisse"));
+        e.set_focused_app(freecad(""));
+        assert!(!e.stack().is_visible("Esquisse"), "edit is over");
+        assert_eq!(e.layer_at("2,1".parse().unwrap()), Some("CAO"));
+    }
+
+    /// A layer that its exclusive group's narrower layer hid comes back when
+    /// that one stops matching; one the user hid does not.
+    #[test]
+    fn layers_hidden_by_their_group_come_back() {
+        let mut p = profile();
+        p.settings.groups.insert(
+            "cao".into(),
+            vec!["CAO".into(), "Esquisse".into(), "Dev".into()],
+        );
+        for (name, focus, context) in [
+            ("CAO", vec!["freecad".to_string()], ""),
+            ("Esquisse", vec![], "edit = true"),
+            ("Contraintes", vec![], ""),
+        ] {
+            p.layers.insert(
+                name.into(),
+                Layer {
+                    name: name.into(),
+                    focus,
+                    context: toml::from_str(context).unwrap(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let fc = Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        });
+        let shown = |e: &Engine| {
+            (
+                e.stack().is_visible("CAO"),
+                e.stack().is_visible("Esquisse"),
+            )
+        };
+        e.set_focus(fc.clone(), freecad(""));
+        assert_eq!(shown(&e), (true, false));
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        assert_eq!(shown(&e), (false, true), "the sketch replaces CAO");
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        assert_eq!(shown(&e), (false, true), "still editing");
+        // A layer of no group opened and closed during the edit: CAO still
+        // waits.
+        e.layer_op(LayerOp::Show, "Contraintes");
+        e.layer_op(LayerOp::Hide, "Contraintes");
+        e.set_focused_app(freecad(""));
+        assert_eq!(shown(&e), (true, false), "CAO back after the edit");
+        // The user closes the sketch layer during an edit: CAO at once.
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        e.layer_op(LayerOp::Hide, "Esquisse");
+        assert_eq!(shown(&e), (true, false), "CAO when the sketch layer closes");
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        assert_eq!(shown(&e), (true, false), "the sketch layer stays closed");
+        e.set_focused_app(freecad(""));
+        // During an edit the user shows Dev, of the same group: Dev stays,
+        // through the edit and after it.
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        assert_eq!(shown(&e), (false, true));
+        e.layer_op(LayerOp::Show, "Dev");
+        assert!(e.stack().is_visible("Dev"), "the user's choice");
+        assert_eq!(shown(&e), (false, false));
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch"
+            selection = ["Edge"]"#,
+        ));
+        e.set_focused_app(freecad(""));
+        assert!(e.stack().is_visible("Dev"));
+        assert_eq!(shown(&e), (false, false));
+        e.layer_op(LayerOp::Hide, "Dev");
+        e.set_focus(None, None);
+        e.set_focus(fc.clone(), freecad(""));
+        // Hidden by the user: stays hidden through edits.
+        e.layer_op(LayerOp::Hide, "CAO");
+        e.set_focused_app(freecad(r#"edit = "Sketch""#));
+        e.set_focused_app(freecad(""));
+        assert_eq!(shown(&e), (false, false));
+    }
+
+    /// With as many conditions, a layer on the context goes before one on the
+    /// window, whatever their names.
+    #[test]
+    fn context_outranks_window_at_equal_count() {
+        for window_layer in ["Atelier", "Pièce"] {
+            let mut p = profile();
+            p.settings
+                .groups
+                .insert("cao".into(), vec![window_layer.into(), "Esquisse".into()]);
+            for (name, focus, context) in [
+                (window_layer, vec!["freecad".to_string()], ""),
+                ("Esquisse", vec![], "edit = true"),
+            ] {
+                p.layers.insert(
+                    name.into(),
+                    Layer {
+                        name: name.into(),
+                        focus,
+                        context: toml::from_str(context).unwrap(),
+                        ..Default::default()
+                    },
+                );
+            }
+            let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+            let fc = Some(WindowInfo {
+                class: "org.freecad.FreeCAD".into(),
+                ..Default::default()
+            });
+            e.set_focus(fc, freecad(r#"edit = "Sketch""#));
+            assert!(e.stack().is_visible("Esquisse"), "{window_layer}");
+            assert!(!e.stack().is_visible(window_layer), "{window_layer}");
+            e.set_focused_app(freecad(""));
+            assert!(e.stack().is_visible(window_layer), "{window_layer}");
+        }
+    }
+
+    /// Switching from FreeCAD in an edit to Blender out of one: the layer for
+    /// Blender's edits never shows, even for an instant, so the other layer
+    /// of its exclusive group stays shown.
+    #[test]
+    fn window_and_application_change_together() {
+        let mut p = profile();
+        p.settings.stack = vec!["Outils".into()];
+        p.settings
+            .groups
+            .insert("outils".into(), vec!["Outils".into(), "BlenderEdit".into()]);
+        p.layers.insert(
+            "Outils".into(),
+            Layer {
+                name: "Outils".into(),
+                ..Default::default()
+            },
+        );
+        p.layers.insert(
+            "BlenderEdit".into(),
+            Layer {
+                name: "BlenderEdit".into(),
+                focus: vec!["blender".into()],
+                context: toml::from_str("edit = true").unwrap(),
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let window = |class: &str| {
+            Some(WindowInfo {
+                class: class.into(),
+                ..Default::default()
+            })
+        };
+        e.set_focus(window("org.freecad.FreeCAD"), freecad(r#"edit = "Sketch""#));
+        assert!(e.stack().is_visible("Outils"));
+        let blender = Some(FocusedApp::new("blender", AppContext::new()));
+        e.set_focus(window("blender"), blender);
+        assert!(!e.stack().is_visible("BlenderEdit"));
+        assert!(e.stack().is_visible("Outils"), "never hidden by its group");
+    }
+
+    /// A layer the user hides while it matches stays hidden when the
+    /// application's context changes; it comes back once it matched no more.
+    #[test]
+    fn hidden_focus_layers_stay_hidden_while_the_context_changes() {
+        let mut p = profile();
+        for (name, focus, context) in [
+            ("CAO", vec!["freecad".to_string()], ""),
+            ("Esquisse", vec![], "edit = true"),
+        ] {
+            p.layers.insert(
+                name.into(),
+                Layer {
+                    name: name.into(),
+                    focus,
+                    context: toml::from_str(context).unwrap(),
+                    ..Default::default()
+                },
+            );
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        let fc = Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        });
+        e.set_active_window(fc.clone());
+        e.set_focused_app(freecad(r#"edit = "Sketch001""#));
+        assert!(e.stack().is_visible("CAO") && e.stack().is_visible("Esquisse"));
+        e.layer_op(LayerOp::Hide, "CAO");
+        e.layer_op(LayerOp::Hide, "Esquisse");
+        e.set_focused_app(freecad(
+            r#"edit = "Sketch001"
+            selection = ["Edge"]"#,
+        ));
+        assert!(!e.stack().is_visible("CAO"), "hidden by the user");
+        assert!(!e.stack().is_visible("Esquisse"), "hidden by the user");
+        // The edit ends, then starts again: the layer comes back.
+        e.set_focused_app(freecad(""));
+        e.set_focused_app(freecad(r#"edit = "Sketch002""#));
+        assert!(e.stack().is_visible("Esquisse"));
+        assert!(!e.stack().is_visible("CAO"), "still matching all along");
+    }
+
+    /// A broader layer that starts matching later does not go above a
+    /// narrower one already shown.
+    #[test]
+    fn narrower_layers_stay_above_broader_newcomers() {
+        let mut p = profile();
+        let at: Pos = "2,1".parse().unwrap();
+        for (name, context) in [
+            (
+                "Edit",
+                r#"app = "freecad"
+                edit = true"#,
+            ),
+            ("Part", r#"workbench = "PartDesignWorkbench""#),
+        ] {
+            let mut l = Layer {
+                name: name.into(),
+                context: toml::from_str(context).unwrap(),
+                ..Default::default()
+            };
+            l.buttons.insert(at, Button::default());
+            p.layers.insert(name.into(), l);
+        }
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_active_window(Some(WindowInfo {
+            class: "org.freecad.FreeCAD".into(),
+            ..Default::default()
+        }));
+        e.set_focused_app(freecad(
+            r#"workbench = "SketcherWorkbench"
+            edit = "Sketch001""#,
+        ));
+        assert_eq!(e.layer_at(at), Some("Edit"));
+        e.set_focused_app(freecad(
+            r#"workbench = "PartDesignWorkbench"
+            edit = "Sketch001""#,
+        ));
+        assert!(e.stack().is_visible("Part"));
+        assert_eq!(e.layer_at(at), Some("Edit"), "the narrower stays on top");
+    }
+
+    /// An `app` key hands its command to the daemon, shows the command's icon,
+    /// and does nothing while the session is locked.
+    #[test]
+    fn app_keys_run_commands_of_the_application() {
+        let mut p = profile();
+        let at: Pos = "1,2".parse().unwrap();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            button(Action::App {
+                app: "freecad".into(),
+                command: "Std_ViewFitAll".into(),
+                args: Default::default(),
+            }),
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        assert_eq!(e.appearance(at).unwrap().icon, None, "catalog unknown yet");
+        e.set_app_commands(
+            "freecad",
+            vec![AppCommand {
+                id: "Std_ViewFitAll".into(),
+                label: "Tout afficher".into(),
+                icon: Some("/cache/fit.png".into()),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            e.appearance(at).unwrap().icon.as_deref(),
+            Some("/cache/fit.png")
+        );
+        e.press(at);
+        assert_eq!(
+            e.take_app_invocations(),
+            [AppInvocation {
+                app: "freecad".into(),
+                command: "Std_ViewFitAll".into(),
+                args: Default::default(),
+            }]
+        );
+        assert!(e.take_app_invocations().is_empty());
+        e.set_locked(true);
+        e.press(at);
+        assert!(e.take_app_invocations().is_empty());
+    }
+
+    /// Scripts read the focused application's context and commands, and run
+    /// its commands.
+    #[test]
+    fn scripts_see_the_focused_application() {
+        let mut p = profile();
+        let at: Pos = "1,2".parse().unwrap();
+        p.layers.get_mut("Main").unwrap().buttons.insert(
+            at,
+            Button {
+                script: Some("cao".into()),
+                ..Default::default()
+            },
+        );
+        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        e.set_script_sources(HashMap::from([(
+            "cao".to_string(),
+            r#"return {
+                tick = function(key)
+                    local c = app.context()
+                    if c == nil then key.text = "—" return end
+                    local line = app.command("Sketcher_ToggleConstruction")
+                    key.text = c.app .. " " .. tostring(c.dof) .. " " .. #app.commands()
+                        .. (if line and line.checked then " C" else "")
+                end,
+                press = function(key) app.invoke("Sketcher_Trim", { count = 2 }) end,
+            }"#
+            .to_string(),
+        )]));
+        let text = |e: &Engine| e.appearance(at).unwrap().text.unwrap_or_default();
+        e.tick(Instant::now());
+        assert_eq!(text(&e), "—");
+        e.set_app_commands(
+            "freecad",
+            vec![AppCommand {
+                id: "Sketcher_ToggleConstruction".into(),
+                checked: Some(true),
+                enabled: true,
+                ..Default::default()
+            }],
+        );
+        e.set_focused_app(freecad("dof = 3"));
+        e.tick(Instant::now());
+        assert_eq!(text(&e), "freecad 3 1 C");
+        e.press(at);
+        let inv = e.take_app_invocations();
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].command, "Sketcher_Trim");
+        assert_eq!(
+            inv[0].args["count"],
+            deckoder_model::ContextValue::Int(2),
+            "whole numbers stay whole"
+        );
+        // Nothing focused: invoke fails, the key says so.
+        e.set_focused_app(None);
+        e.press(at);
+        assert!(e.take_app_invocations().is_empty());
+        assert!(e.script_error(at).unwrap().contains("aucune application"));
     }
 
     #[test]

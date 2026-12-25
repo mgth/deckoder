@@ -200,6 +200,10 @@ s'en sert pour son voyant et ses barres.
 | `deck.sleep_inhibitors()` | programmes qui empêchent la mise en veille, le premier d'abord (`app`, `reason`) : vide si elle est autorisée, `nil` si l'état est inconnu |
 | `deck.now()` | secondes écoulées, à virgule |
 
+`app.context()`, `app.commands()`, `app.command(id)` et `app.invoke(id, args?)`
+lisent l'état de l'application connectée qui a le focus et lancent ses
+commandes : voir [Applications connectées](#applications-connectées).
+
 La bibliothèque standard de Luau est disponible (`string`, `math`, `table`,
 `os.date`, `os.time`…), sans accès aux fichiers. Chaque script a ses propres
 variables globales. Un appel qui dure plus de 250 ms est interrompu, et la
@@ -388,6 +392,7 @@ thème), `icon_scale`, `text` (`\n` pour plusieurs lignes), `text_position`
 | `volume` | `change` (`"+5%"`, `"-5%"`, `"50%"`, `"mute"`, `"unmute"`, `"toggle_mute"`), `device` (`output`, `input`) | volume par défaut (PipeWire) |
 | `sequence` | `actions` | enchaîne plusieurs actions |
 | `wait` | `seconds` | dans une séquence, attend avant l'action suivante (10 min au plus) ; le deck reste utilisable |
+| `app` | `app`, `command`, `args` | lance une commande d'une [application connectée](#applications-connectées) ; la touche prend l'icône de la commande |
 
 Une séquence s'écrit en table, une action par ligne :
 
@@ -455,6 +460,10 @@ applications a le focus, et le cache quand elle le perd (sauf s'il était déjà
 affiché avant). Les noms sont des classes de fenêtre ou des entrées de bureau ;
 `kate` vaut aussi pour `org.kde.kate`.
 
+`context = { app = "freecad", edit = true }` affiche le calque tant que
+l'application connectée qui a le focus est dans cet état : voir
+[Applications connectées](#applications-connectées).
+
 ### Couleurs de l'écran
 
 Comme Automation, le démon peut corriger les couleurs pour l'écran du deck :
@@ -502,6 +511,29 @@ Sous Plasma 6 (Wayland), le démon :
 Sans KWin, `single` et `toggle` se contentent de ne pas lancer de seconde
 instance.
 
+## Applications connectées
+
+Une application peut se relier au démon par un greffon : elle lui dit ce que
+l'utilisateur fait (atelier, objet en cours d'édition, sélection…) et quelles
+commandes proposer, et reçoit celles que les touches lancent. Le deck affiche
+alors les calques qui correspondent à ce qu'on fait dans l'application.
+
+```toml
+# layers/Esquisse.toml : tant qu'une esquisse est en cours d'édition dans FreeCAD
+context = { app = "freecad", edit = true }
+
+[buttons."4,1"]
+action = { type = "app", app = "freecad", command = "Sketcher_CreateLine" }
+```
+
+Les greffons parlent au démon par `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`, en
+JSON ligne par ligne ; [`bridges/python/deckoder_bridge.py`](bridges/python/deckoder_bridge.py)
+fait ce travail en Python, sans dépendance. Le protocole, les conditions de
+contexte et l'API des scripts sont décrits dans [docs/apps.md](docs/apps.md).
+Dans l'éditeur, la section **Applications** du panneau des calques montre les
+applications connectées et leur contexte en direct, et le champ **Contexte**
+d'un calque peut reprendre l'état actuel de l'une d'elles.
+
 ## Crates
 
 | Crate | Rôle |
@@ -512,13 +544,17 @@ instance.
 | `deckoder-platform` | programmes, fenêtres (KWin), clavier virtuel (uinput, xkbcommon), volume (wpctl), verrouillage |
 | `deckoder-script` | scripts Luau (mlua) : touches animées, API `deck` et `net`, types de boutons, calques générés |
 | `deckoder-engine` | actions, pile de calques, scripts, images à mettre à jour |
-| `deckoder-ipc` | socket Unix entre le démon et l'éditeur |
+| `deckoder-ipc` | sockets Unix du démon : avec l'éditeur, et avec les greffons des applications |
 | `deckoder-i18n` | textes de l'interface : un catalogue JSON par langue, `tr!`, langue du système |
 | `deckoderd` | le démon |
 | `deckoder-editor` | l'éditeur (`deckoder`) |
 
 ## Pas encore là
 
+- Le greffon FreeCAD (atelier, édition, sélection, commandes des barres
+  d'outils visibles) ; il n'y a pour l'instant que le client Python et une
+  application de démonstration.
+- Un calque qui se remplit tout seul avec les commandes du contexte courant.
 - Traduire le reste de l'éditeur : seule la fenêtre principale (`app.rs`)
   passe par `tr!` ; l'inspecteur, le panneau de code, les messages du modèle
   et du démon sont encore en français. Puis les autres langues de

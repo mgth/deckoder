@@ -8,6 +8,10 @@
 //!
 //! The profile itself does not travel here: both sides read the same files, and the
 //! daemon reloads them when the editor saves.
+//!
+//! Applications' plugins have their own socket and protocol: see [`apps`].
+
+pub mod apps;
 
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{BufRead, BufReader, Write};
@@ -20,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use deckoder_model::runtime::{check_private_dir, make_private_dir, runtime_dir_path};
-use deckoder_model::{LayerOp, Pos};
+use deckoder_model::{AppCommand, AppContext, LayerOp, Pos};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,6 +57,25 @@ pub enum Notice {
     },
     /// The daemon loaded the profile (`ok`) or kept the previous one (`!ok`).
     Profile { ok: bool, message: String },
+    /// Applications connected through their plugin.
+    Apps { apps: Vec<AppSummary> },
+}
+
+/// An application connected through its plugin, as the editor shows it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AppSummary {
+    pub app: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// Its window has the focus.
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub context: AppContext,
+    #[serde(default)]
+    pub commands: Vec<AppCommand>,
 }
 
 /// Socket path: `$XDG_RUNTIME_DIR/deckoder/deckoderd.sock`. Without
