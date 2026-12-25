@@ -126,7 +126,7 @@ class Bridge:
     def set_context(self, context):
         """What the user is doing now, in full: a dict of booleans, numbers,
         strings and lists of them. Sent only when it changed."""
-        context = dict(context)
+        context = _frozen(context)
         if context == self._context:
             return
         self._context = context
@@ -136,7 +136,7 @@ class Bridge:
         """The commands worth showing now, in full: dicts with `id`, and
         optionally `label`, `tooltip`, `icon` (an icon id), `enabled`
         (True by default) and `checked`. Sent only when they changed."""
-        commands = [dict(c) for c in commands]
+        commands = _frozen(list(commands))
         if commands == self._commands:
             return
         self._commands = commands
@@ -210,6 +210,33 @@ DEMO_ICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
 <circle cx="8" cy="8" r="7" fill="#3daee9"/></svg>"""
 
 
+def _frozen(value):
+    """A deep copy, in the form it is sent: a list the plugin changes in place
+    afterwards is not the one kept to compare with the next call."""
+    return json.loads(json.dumps(value))
+
+
+def _changes_in_place_are_sent():
+    """Selftest: a list changed in place between two calls is sent again."""
+    ours, theirs = socket.socketpair()
+    bridge = Bridge("x", lambda command, args: None)
+    bridge.sock = ours
+    selection = []
+    bridge.set_context({"selection": selection})
+    selection.append("Edge")
+    bridge.set_context({"selection": selection})
+    bridge.close()
+    theirs.settimeout(2)
+    received = b""
+    while True:
+        data = theirs.recv(65536)
+        if not data:
+            break
+        received += data
+    theirs.close()
+    return received.count(b'"type":"context"') == 2
+
+
 def _poll_survives_a_close():
     """Selftest: a command whose reply finds the daemon gone closes the
     bridge; poll() then returns instead of watching a socket that is no more."""
@@ -258,7 +285,8 @@ def demo(selftest=False):
             state["on"] = not state["on"]
             bridge.set_commands(commands())
 
-    if selftest and not (_poll_survives_a_close() and _send_survives_a_gone_daemon()):
+    checks = (_poll_survives_a_close, _send_survives_a_gone_daemon, _changes_in_place_are_sent)
+    if selftest and not all(check() for check in checks):
         return 1
     bridge = Bridge("demo", on_invoke, version="1")
     bridge.send_icon("dot", "svg", DEMO_ICON)

@@ -168,6 +168,18 @@ impl Apps {
                         format.extension()
                     ));
                 }
+                if format == deckoder_ipc::apps::IconFormat::Png {
+                    let max = deckoder_render::MAX_UNTRUSTED_SIDE;
+                    match deckoder_render::raster_dimensions(&bytes) {
+                        Some((w, h)) if w <= max && h <= max => {}
+                        Some((w, h)) => {
+                            return Reply::error(format!(
+                                "icône « {id} » : {w}×{h} pixels, {max} au plus de côté"
+                            ));
+                        }
+                        None => return Reply::error(format!("icône « {id} » : PNG illisible")),
+                    }
+                }
                 let Some(dir) = icon_dir else {
                     return Reply::default();
                 };
@@ -299,7 +311,51 @@ mod tests {
     use super::*;
     use deckoder_model::ContextValue;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfake";
+    /// A PNG of `w`×`h` pixels as its header says; its pixels hold one only,
+    /// enough to read the header (the daemon decodes nothing).
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut c = !0u32;
+            for &b in bytes {
+                c ^= u32::from(b);
+                for _ in 0..8 {
+                    c = if c & 1 != 0 {
+                        0xEDB8_8320 ^ (c >> 1)
+                    } else {
+                        c >> 1
+                    };
+                }
+            }
+            !c
+        }
+        fn chunk(out: &mut Vec<u8>, kind: &[u8], data: &[u8]) {
+            out.extend((data.len() as u32).to_be_bytes());
+            let start = out.len();
+            out.extend(kind);
+            out.extend(data);
+            let crc = crc32(&out[start..]);
+            out.extend(crc.to_be_bytes());
+        }
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend(w.to_be_bytes());
+        ihdr.extend(h.to_be_bytes());
+        ihdr.extend([8, 6, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        // zlib, one stored block: filter byte and one RGBA pixel.
+        let raw = [0u8, 255, 0, 0, 255];
+        let (mut a, mut b) = (1u32, 0u32);
+        for &x in &raw {
+            a = (a + u32::from(x)) % 65521;
+            b = (b + a) % 65521;
+        }
+        let mut idat = vec![0x78, 0x01, 0x01, 5, 0, 0xfa, 0xff];
+        idat.extend(raw);
+        idat.extend(((b << 16) | a).to_be_bytes());
+        chunk(&mut out, b"IDAT", &idat);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
 
     fn hello(app: &str) -> FromApp {
         FromApp::Hello {
@@ -520,7 +576,12 @@ mod tests {
 
         let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
         for (id, format, data, why) in [
-            ("../x", deckoder_ipc::apps::IconFormat::Png, b64(PNG), "id"),
+            (
+                "../x",
+                deckoder_ipc::apps::IconFormat::Png,
+                b64(&png(1, 1)),
+                "id",
+            ),
             (
                 "new",
                 deckoder_ipc::apps::IconFormat::Png,
@@ -532,6 +593,18 @@ mod tests {
                 deckoder_ipc::apps::IconFormat::Png,
                 b64(b"<svg/>"),
                 "format",
+            ),
+            (
+                "new",
+                deckoder_ipc::apps::IconFormat::Png,
+                b64(&png(11000, 11000)),
+                "dimensions",
+            ),
+            (
+                "new",
+                deckoder_ipc::apps::IconFormat::Png,
+                b64(b"\x89PNG\r\n\x1a\nfake"),
+                "header",
             ),
         ] {
             let r = msg(
@@ -551,12 +624,12 @@ mod tests {
             FromApp::Icon {
                 id: "new".into(),
                 format: deckoder_ipc::apps::IconFormat::Png,
-                data: b64(PNG),
+                data: b64(&png(1, 1)),
             },
         );
         assert!(r.send.is_empty());
         let path = PathBuf::from(icon(&apps).unwrap());
         assert!(path.starts_with(tmp.path().join("freecad")));
-        assert_eq!(std::fs::read(&path).unwrap(), PNG);
+        assert_eq!(std::fs::read(&path).unwrap(), png(1, 1));
     }
 }

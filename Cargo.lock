@@ -875,7 +875,6 @@ dependencies = [
  "deckoder-render",
  "deckoder-script",
  "notify",
- "serde_json",
  "tempfile",
  "tracing",
  "tracing-subscriber",

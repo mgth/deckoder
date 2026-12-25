@@ -450,6 +450,32 @@ fn default_downloads_dir() -> Option<PathBuf> {
     Some(cache_home()?.join("deckoder").join("favicons"))
 }
 
+/// Largest side of a raster icon that the user did not choose (a site's, a
+/// plugin's): a small file may announce a huge image, slow to decode and heavy
+/// to keep.
+pub const MAX_UNTRUSTED_SIDE: u32 = 1024;
+
+/// Width and height a raster image announces in its header, without decoding
+/// it; `None` if the header does not read.
+pub fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+/// Decodes an image the user did not choose, within [`MAX_UNTRUSTED_SIDE`].
+fn decode_untrusted(data: &[u8]) -> image::ImageResult<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_UNTRUSTED_SIDE);
+    limits.max_image_height = Some(MAX_UNTRUSTED_SIDE);
+    limits.max_alloc = Some(64 << 20);
+    reader.limits(limits);
+    reader.decode()
+}
+
 /// Directory where the daemon stores the icons that application plugins send:
 /// `$XDG_CACHE_HOME/deckoder/apps`.
 pub fn plugin_icons_dir() -> Option<PathBuf> {
@@ -680,9 +706,13 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
                 .collect(),
         });
     }
-    let img = image::load_from_memory(&data)
-        .map_err(|e| e.to_string())?
-        .to_rgba8();
+    let img = if trusted {
+        image::load_from_memory(&data)
+    } else {
+        decode_untrusted(&data)
+    }
+    .map_err(|e| e.to_string())?
+    .to_rgba8();
     let (w, h) = img.dimensions();
     let mut data = img.into_raw();
     for px in data.as_chunks_mut::<4>().0 {
@@ -1115,6 +1145,40 @@ mod tests {
                 "{ext}: {w:?}"
             );
         }
+    }
+
+    /// A raster icon the user did not choose is not decoded past
+    /// MAX_UNTRUSTED_SIDE; the same file in the profile is.
+    #[test]
+    fn huge_untrusted_rasters_are_not_decoded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profile, icons) = (tmp.path().join("profil"), tmp.path().join("apps"));
+        for d in [&profile, &icons] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let side = MAX_UNTRUSTED_SIDE + 1;
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(side, side, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(raster_dimensions(&png), Some((side, side)));
+        std::fs::write(profile.join("grand.png"), &png).unwrap();
+        std::fs::write(icons.join("grand.png"), &png).unwrap();
+        let mut r = renderer();
+        r.set_plugin_icons_dir(Some(icons.clone()));
+        let mut centre = |icon: String| {
+            let a = Appearance {
+                icon: Some(icon),
+                icon_scale: Some(1.0),
+                ..Default::default()
+            };
+            r.render(&a, &profile, 48).image.get_pixel(24, 24).0
+        };
+        assert_eq!(centre("grand.png".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand.png").display().to_string()),
+            [0, 0, 0, 255]
+        );
     }
 
     /// An SVG a plugin sent reads no local file, neither an image nor a named
