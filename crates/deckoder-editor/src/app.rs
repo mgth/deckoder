@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use deckoder_engine::{Engine, Grid, Network, favicon};
 use deckoder_i18n::{Message, msg, tr};
 use deckoder_ipc::Request;
-use deckoder_model::{Button, Color, LayerOp, Pos, Profile};
+use deckoder_model::{Button, Color, FocusedApp, LayerOp, Pos, Profile};
 use deckoder_platform::RecordingPlatform;
 use egui::{
     Align2, Color32, FontId, Key, KeyboardShortcut, Modifiers, Rect, RichText, Sense, Stroke,
@@ -958,6 +958,14 @@ impl EditorApp {
         for a in &state.apps {
             self.engine.set_app_commands(&a.app, a.commands.clone());
         }
+        // In Test mode the preview knows what the focused application is doing,
+        // as the deck does: its scripts read `app.context()`, its layers follow
+        // the context. While editing, the layers stay where the user put them.
+        let focused = (self.mode == Mode::Test)
+            .then(|| state.apps.iter().find(|a| a.focused))
+            .flatten()
+            .map(|a| FocusedApp::new(&a.app, a.context.clone()));
+        self.engine.set_focused_app(focused);
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -1176,7 +1184,10 @@ impl EditorApp {
         self.sync_engine();
         self.sync_network();
         self.engine.press(pos);
+        let invoked = self.engine.take_app_invocations();
         if self.live.is_connected() {
+            // deckoderd runs the same key, and hands the command to the
+            // application itself.
             self.recorder.launched.lock().unwrap().clear();
             self.recorder.opened.lock().unwrap().clear();
             if self.live.send(&Request::Press { pos }) {
@@ -1197,6 +1208,12 @@ impl EditorApp {
             self.info(msg!("status.would_launch", program = p));
         } else if let Some(t) = opened.first() {
             self.info(msg!("status.would_open", target = t));
+        } else if let Some(i) = invoked.first() {
+            self.info(msg!(
+                "status.would_invoke",
+                command = i.command,
+                app = i.app
+            ));
         }
     }
 
@@ -2474,6 +2491,9 @@ impl EditorApp {
         self.sync_network();
         let now = Instant::now();
         self.engine.tick(now);
+        // Commands a script hands to an application outside a press: deckoderd
+        // runs the same scripts, the preview drops them.
+        self.engine.take_app_invocations();
         if let Some(next) = self.engine.next_tick() {
             ctx.request_repaint_after(next.saturating_duration_since(now));
         }
@@ -2680,6 +2700,30 @@ mod tests {
         assert_eq!(key_text(&mut app, pos).as_deref(), Some("1"));
         app.open_profile(b.path().into());
         assert_eq!(key_text(&mut app, pos).as_deref(), Some("0"));
+    }
+
+    /// Without deckoderd, an `app` key pressed in the preview says what it
+    /// would run, and the preview keeps no command waiting.
+    #[test]
+    fn preview_says_which_command_an_app_key_would_run() {
+        let sockets = tempfile::tempdir().unwrap();
+        let profile = counter_profile();
+        std::fs::write(
+            profile.path().join("layers/Main.toml"),
+            "[buttons.\"1,1\"]\n\
+             action = { type = \"app\", app = \"freecad\", command = \"Std_ViewFitAll\" }\n",
+        )
+        .unwrap();
+        let mut app = editor(profile.path(), &sockets);
+        let pos = Pos::new(0, 0);
+        app.press(pos);
+        app.release(pos);
+        let status = app.status.message.text().to_string();
+        assert!(
+            status.contains("Std_ViewFitAll") && status.contains("freecad"),
+            "{status}"
+        );
+        assert!(app.engine.take_app_invocations().is_empty());
     }
 
     /// Files dropped on a generated layer are refused before anything is

@@ -103,8 +103,10 @@ impl IconFormat {
         match self {
             IconFormat::Png => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
             IconFormat::Svg => {
-                let head = String::from_utf8_lossy(&bytes[..bytes.len().min(512)]);
-                head.contains("<svg")
+                // Anywhere in the file: a licence comment, a DOCTYPE or
+                // metadata may come before the root. The renderer checks the
+                // rest.
+                bytes.windows(4).any(|w| w == b"<svg")
             }
         }
     }
@@ -390,6 +392,11 @@ mod tests {
         assert!(!IconFormat::Png.accepts(b"<svg/>"));
         assert!(IconFormat::Svg.accepts(b"<?xml version='1.0'?>\n<svg xmlns=''/>"));
         assert!(!IconFormat::Svg.accepts(b"\x89PNG"));
+        let long_header = format!(
+            "<?xml version=\"1.0\"?>\n<!--{}-->\n<svg/>",
+            "x".repeat(4000)
+        );
+        assert!(IconFormat::Svg.accepts(long_header.as_bytes()));
     }
 
     #[test]

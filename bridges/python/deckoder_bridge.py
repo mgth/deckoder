@@ -161,9 +161,9 @@ class Bridge:
 
     def poll(self):
         """Reads what the daemon sent, without blocking, and handles it."""
-        if not self.sock:
-            return
-        while True:
+        # A command may end the connection (its reply finds the daemon gone):
+        # each turn checks that the socket is still there.
+        while self.sock:
             try:
                 ready, _, _ = select.select([self.sock], [], [], 0)
             except (OSError, ValueError):
@@ -179,7 +179,7 @@ class Bridge:
                 self.close()
                 return
             self._buffer += data
-            while b"\n" in self._buffer:
+            while self.sock and b"\n" in self._buffer:
                 line, self._buffer = self._buffer.split(b"\n", 1)
                 if line.strip():
                     self._handle(line)
@@ -208,6 +208,18 @@ DEMO_ICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
 <circle cx="8" cy="8" r="7" fill="#3daee9"/></svg>"""
 
 
+def _poll_survives_a_close():
+    """Selftest: a command whose reply finds the daemon gone closes the
+    bridge; poll() then returns instead of watching a socket that is no more."""
+    ours, theirs = socket.socketpair()
+    bridge = Bridge("x", lambda command, args: bridge.close())
+    bridge.sock = ours
+    theirs.sendall(b'{"type":"invoke","command":"a"}\n{"type":"invoke","command":"b"}\n')
+    bridge.poll()
+    theirs.close()
+    return not bridge.connected
+
+
 def demo(selftest=False):
     """A small application: its `mode` changes every 3 seconds, `demo.toggle`
     switches a state shown as `checked`. With `selftest`, it stops after the
@@ -227,6 +239,8 @@ def demo(selftest=False):
             state["on"] = not state["on"]
             bridge.set_commands(commands())
 
+    if selftest and not _poll_survives_a_close():
+        return 1
     bridge = Bridge("demo", on_invoke, version="1")
     bridge.send_icon("dot", "svg", DEMO_ICON)
     bridge.set_commands(commands())

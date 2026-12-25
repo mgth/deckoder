@@ -44,8 +44,12 @@ cache quand elles cessent de l'être (sauf s'il était déjà affiché avant). A
 | `edit = false` | `edit` est absent, ou vide |
 | `selection = "Edge"` | `selection` est une liste qui contient `"Edge"` (ou vaut `"Edge"`) |
 
-Quand plusieurs calques s'affichent en même temps, le plus précis (celui qui a
-le plus de conditions) passe au-dessus.
+Le calque le plus précis (celui qui a le plus de conditions) reste au-dessus
+des autres calques suivis, même quand un calque plus large s'affiche après lui.
+
+Un calque que vous cachez pendant qu'il correspond reste caché tant qu'il
+correspond, même si le contexte de l'application change. Il revient la
+prochaine fois qu'il se met à correspondre.
 
 Dans l'éditeur, le champ **Contexte** du calque prend une condition par ligne ;
 « Reprendre le contexte de… » le remplit avec l'état actuel d'une application

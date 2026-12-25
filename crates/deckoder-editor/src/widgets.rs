@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use deckoder_i18n::tr;
 use deckoder_ipc::AppSummary;
 use deckoder_model::{
     Action, ActiveStyle, AppContext, Appearance, AudioDevice, Button, Color, DeckSettings,
@@ -345,7 +346,7 @@ fn kind_label(k: Kind) -> &'static str {
         Kind::Volume => "Volume",
         Kind::Sequence => "Séquence d'actions",
         Kind::Wait => "Attendre",
-        Kind::App => "Commande d'une application",
+        Kind::App => tr!("app_action.kind"),
     }
 }
 
@@ -661,10 +662,10 @@ fn app_command_editor(
     // Button first, then the field takes what is left: sized by hand, the field
     // overflowed and the panel grew.
     let right = egui::Layout::right_to_left(egui::Align::Center);
-    row(ui, "Application", |ui| {
+    row(ui, tr!("app_action.app"), |ui| {
         ui.with_layout(right, |ui| {
             if !cx.apps.is_empty() {
-                ui.menu_button("Choisir", |ui| {
+                ui.menu_button(tr!("app_action.choose"), |ui| {
                     for a in cx.apps {
                         if ui.selectable_label(*app == a.app, &a.app).clicked() {
                             *app = a.app.clone();
@@ -679,14 +680,14 @@ fn app_command_editor(
                     .desired_width(ui.available_width()),
             )
             .text_menu()
-            .on_hover_text("Nom que l'application donne à Deckoder par son greffon");
+            .on_hover_text(tr!("app_action.app_tip"));
         });
     });
     let known = cx.apps.iter().find(|a| a.app == *app);
-    row(ui, "Commande", |ui| {
+    row(ui, tr!("app_action.command"), |ui| {
         ui.with_layout(right, |ui| {
             if let Some(a) = known {
-                ui.menu_button("Choisir", |ui| {
+                ui.menu_button(tr!("app_action.choose"), |ui| {
                     ui.set_min_width(280.0);
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
@@ -702,9 +703,7 @@ fn app_command_editor(
                                 }
                             }
                             if a.commands.is_empty() {
-                                ui.label(
-                                    RichText::new("Aucune commande proposée pour l'instant").weak(),
-                                );
+                                ui.label(RichText::new(tr!("app_action.no_commands")).weak());
                             }
                         });
                 });
@@ -719,24 +718,18 @@ fn app_command_editor(
     });
     let found = known.and_then(|a| a.commands.iter().find(|c| c.id == *command));
     let note = match (known, found) {
-        (None, _) if app.is_empty() => "Nom de l'application attendu.".to_string(),
-        (None, _) => format!(
-            "« {app} » n'est pas connecté : la commande ne pourra pas être choisie dans une liste, \
-             mais la touche marchera quand il le sera."
-        ),
+        (None, _) if app.is_empty() => tr!("app_action.app_expected").to_string(),
+        (None, _) => tr!("app_action.not_connected", app = app),
         (Some(_), Some(c)) if !c.label.is_empty() => {
-            let state = if c.enabled {
-                ""
+            if c.enabled {
+                c.label.clone()
             } else {
-                " (inactive en ce moment)"
-            };
-            format!("{}{state}", c.label)
+                tr!("app_action.disabled", label = c.label)
+            }
         }
         (Some(_), Some(_)) => String::new(),
-        (Some(_), None) if command.is_empty() => "Choisissez une commande.".to_string(),
-        (Some(_), None) => {
-            "Commande absente de celles que l'application propose en ce moment.".to_string()
-        }
+        (Some(_), None) if command.is_empty() => tr!("app_action.command_expected").to_string(),
+        (Some(_), None) => tr!("app_action.unknown_command").to_string(),
     };
     if !note.is_empty() {
         ui.label(RichText::new(note).weak());
@@ -746,8 +739,8 @@ fn app_command_editor(
             .iter()
             .map(|(k, v)| format!("{k} = {}", v.display()))
             .collect();
-        ui.label(RichText::new(format!("Arguments : {}", list.join(", "))).weak())
-            .on_hover_text("Ils se modifient dans le fichier du calque");
+        ui.label(RichText::new(tr!("app_action.args", args = list.join(", "))).weak())
+            .on_hover_text(tr!("app_action.args_tip"));
     }
 }
 
@@ -764,7 +757,7 @@ pub fn context_editor(
     let written = context_text(context);
     let mut text = ui.data(|d| d.get_temp::<String>(id)).unwrap_or(written);
     let mut out = None;
-    row(ui, "Contexte", |ui| {
+    row(ui, tr!("context.label"), |ui| {
         let r = ui
             .add(
                 TextEdit::multiline(&mut text)
@@ -774,7 +767,7 @@ pub fn context_editor(
                     .desired_width(ui.available_width()),
             )
             .text_menu()
-            .on_hover_text(CONTEXT_HELP);
+            .on_hover_text(tr!("context.help"));
         let parsed = parse_context(&text);
         if r.changed()
             && let Ok(c) = &parsed
@@ -793,7 +786,7 @@ pub fn context_editor(
     });
     if !apps.is_empty() {
         row(ui, "", |ui| {
-            ui.menu_button("Reprendre le contexte de…", |ui| {
+            ui.menu_button(tr!("context.take"), |ui| {
                 for a in apps {
                     let mut c = a.context.clone();
                     c.insert(
@@ -808,24 +801,11 @@ pub fn context_editor(
                 }
             })
             .response
-            .on_hover_text(
-                "Remplace les conditions par ce que l'application fait en ce moment ; \
-                 retirez ensuite les lignes qui ne comptent pas.",
-            );
+            .on_hover_text(tr!("context.take_tip"));
         });
     }
     out
 }
-
-const CONTEXT_HELP: &str = "Le calque s'affiche tant que l'application qui a le focus, connectée \
-par son greffon, est dans cet état (et que « Applications » est satisfait, s'il est rempli).\n\n\
-Une ligne par condition, comme dans le fichier du calque :\n\
-  app = \"freecad\"            nom de l'application\n\
-  workbench = \"SketcherWorkbench\"\n\
-  workbench = [\"A\", \"B\"]     l'une ou l'autre\n\
-  edit = true                présent, quelle que soit sa valeur\n\
-  edit = false               absent\n\
-  selection = \"Edge\"         une liste qui le contient";
 
 fn context_text(c: &AppContext) -> String {
     if c.is_empty() {
@@ -837,7 +817,7 @@ fn context_text(c: &AppContext) -> String {
 fn parse_context(text: &str) -> Result<AppContext, String> {
     toml::from_str::<AppContext>(text).map_err(|e| {
         let msg = e.message().to_owned();
-        format!("Conditions illisibles : {msg}")
+        tr!("context.unreadable", error = msg)
     })
 }
 
