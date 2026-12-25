@@ -793,11 +793,14 @@ impl Engine {
             .any(|members| members.iter().any(|m| m == b))
     }
 
-    /// After the user changed the stack: the layers it hid, directly or
-    /// through a group, are no more the focus rules' to show again.
-    fn user_changed_stack(&mut self) {
+    /// After the user changed the stack (`before`: the layers visible until
+    /// then): those it hid, directly or through a group, are no more the
+    /// focus rules' to show again. One that was waiting hidden already, behind
+    /// a narrower layer of its group, still waits.
+    fn user_changed_stack(&mut self, before: &[String]) {
         let stack = &self.stack;
-        self.focus_shown.retain(|n| stack.is_visible(n));
+        self.focus_shown
+            .retain(|n| stack.is_visible(n) || !before.contains(n));
     }
 
     pub fn stack_mut(&mut self) -> &mut LayerStack {
@@ -806,14 +809,16 @@ impl Engine {
 
     /// Changes the visibility of a layer, as a `layer` action would.
     pub fn layer_op(&mut self, op: LayerOp, name: &str) {
+        let before = self.stack.visible();
         self.stack.apply(&self.profile, op, name);
-        self.user_changed_stack();
+        self.user_changed_stack(&before);
     }
 
     /// Takes the layer stack reported by another engine (the daemon).
     pub fn restore_stack(&mut self, order: &[String], visible: &[String]) {
+        let before = self.stack.visible();
         self.stack.restore(&self.profile, order, visible);
-        self.user_changed_stack();
+        self.user_changed_stack(&before);
     }
 
     /// Name of the layer that shows `pos`, if any.
@@ -1046,12 +1051,14 @@ impl Engine {
                 }
             }
             Action::Layer { op, layer } => {
+                let before = self.stack.visible();
                 self.stack.apply(&self.profile, *op, layer);
-                self.user_changed_stack();
+                self.user_changed_stack(&before);
             }
             Action::UnstackTo { layer, included } => {
+                let before = self.stack.visible();
                 self.stack.unstack_to(layer, *included);
-                self.user_changed_stack();
+                self.user_changed_stack(&before);
             }
             Action::Keys { keys } => {
                 if let Err(e) = self.platform.keys(keys) {
@@ -1892,6 +1899,9 @@ mod tests {
             selection = ["Edge"]"#,
         ));
         assert_eq!(shown(&e), (false, true), "still editing");
+        // Another layer opened and closed during the edit: CAO still waits.
+        e.layer_op(LayerOp::Show, "Dev");
+        e.layer_op(LayerOp::Hide, "Dev");
         e.set_focused_app(freecad(""));
         assert_eq!(shown(&e), (true, false), "CAO back after the edit");
         // Hidden by the user: stays hidden through edits.
