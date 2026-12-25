@@ -458,11 +458,15 @@ pub const MAX_UNTRUSTED_SIDE: u32 = 1024;
 /// Width and height a raster image announces in its header, without decoding
 /// it; `None` if the header does not read.
 pub fn raster_dimensions(data: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(data))
+    let by_image = image::ImageReader::new(std::io::Cursor::new(data))
         .with_guessed_format()
-        .ok()?
-        .into_dimensions()
         .ok()
+        .and_then(|r| r.into_dimensions().ok());
+    by_image.or_else(|| {
+        image_webp::WebPDecoder::new(std::io::Cursor::new(data))
+            .ok()
+            .map(|d| d.dimensions())
+    })
 }
 
 /// Decodes an image the user did not choose, within [`MAX_UNTRUSTED_SIDE`].
@@ -541,8 +545,15 @@ fn svg_tree(
         // In an SVG the user did not choose, an embedded raster image is held
         // to the same size as a raster icon: resvg would decode it whole at
         // each frame.
+        // An image whose size cannot be read (another format) is dropped too,
+        // unless it is an SVG, drawn at the size asked.
         let too_big = |(w, h): (u32, u32)| w > MAX_UNTRUSTED_SIDE || h > MAX_UNTRUSTED_SIDE;
-        if untrusted && raster_dimensions(&data).is_some_and(too_big) {
+        let svg = data.starts_with(&[0x1f, 0x8b]) || data.windows(4).any(|w| w == b"<svg");
+        let refused = match raster_dimensions(&data) {
+            Some(size) => too_big(size),
+            None => !svg,
+        };
+        if untrusted && refused {
             return None;
         }
         let image = by_data(mime, data.clone(), opt, r).filter(decodes);
@@ -1197,6 +1208,24 @@ mod tests {
         assert_eq!(centre("grand.svg".into()), [255, 0, 0, 255]);
         assert_eq!(
             centre(icons.join("grand.svg").display().to_string()),
+            [0, 0, 0, 255]
+        );
+        // And as a WebP, which the image crate does not read here.
+        let pixels = image::RgbaImage::from_pixel(side, side, image::Rgba([255, 0, 0, 255]));
+        let mut webp = Vec::new();
+        image_webp::WebPEncoder::new(&mut webp)
+            .encode(pixels.as_raw(), side, side, image_webp::ColorType::Rgba8)
+            .unwrap();
+        assert_eq!(raster_dimensions(&webp), Some((side, side)));
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10"><image width="10" height="10" xlink:href="data:image/webp;base64,{}"/></svg>"#,
+            base64(&webp)
+        );
+        std::fs::write(profile.join("grand-webp.svg"), &svg).unwrap();
+        std::fs::write(icons.join("grand-webp.svg"), &svg).unwrap();
+        assert_eq!(centre("grand-webp.svg".into()), [255, 0, 0, 255]);
+        assert_eq!(
+            centre(icons.join("grand-webp.svg").display().to_string()),
             [0, 0, 0, 255]
         );
     }
