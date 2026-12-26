@@ -849,7 +849,7 @@ const UNTRUSTED_SVG_TIME: Duration = Duration::from_secs(1);
 const MAX_OVERDUE: usize = 4;
 
 /// Draws the SVGs that the user did not choose, once each and in another
-/// thread: masks, patterns, filters or long texts make a small file take
+/// thread: masks, filters or long texts make a small file take
 /// minutes, during which the daemon would answer nothing.
 #[derive(Default)]
 struct Untrusted {
@@ -903,9 +903,49 @@ impl Untrusted {
     }
 }
 
+/// Whether something in `group` is painted with a pattern, in its masks, its
+/// texts and the SVG images it embeds too.
+fn has_pattern(group: &usvg::Group) -> bool {
+    let is_pattern = |p: Option<&usvg::Paint>| matches!(p, Some(usvg::Paint::Pattern(_)));
+    // `Node::subroots` stops at the mask of a mask.
+    let mut mask = group.mask();
+    while let Some(m) = mask {
+        if has_pattern(m.root()) {
+            return true;
+        }
+        mask = m.mask();
+    }
+    let mut clip = group.clip_path();
+    while let Some(c) = clip {
+        if has_pattern(c.root()) {
+            return true;
+        }
+        clip = c.clip_path();
+    }
+    group.children().iter().any(|node| {
+        let mut found = match node {
+            usvg::Node::Group(g) => has_pattern(g),
+            usvg::Node::Path(p) => {
+                is_pattern(p.fill().map(|f| f.paint())) || is_pattern(p.stroke().map(|s| s.paint()))
+            }
+            usvg::Node::Image(_) | usvg::Node::Text(_) => false,
+        };
+        if !found {
+            node.subroots(|g| found = found || has_pattern(g));
+        }
+        found
+    })
+}
+
 /// An SVG that the user did not choose, drawn at [`UNTRUSTED_SVG_SIDE`].
 fn rasterize(svg: &[u8], fonts: &usvg::FontdbResolver) -> Result<Pixmap, String> {
     let (tree, _) = svg_tree(svg, Resources::Downloaded, fonts)?;
+    // resvg draws a pattern's tile whole, whatever its size: a failed
+    // allocation would abort the daemon. The other images it makes are no
+    // larger than a few times the icon.
+    if has_pattern(tree.root()) {
+        return Err("SVG refusé : motif de remplissage (pattern)".into());
+    }
     let (w, h) = (tree.size().width(), tree.size().height());
     let k = UNTRUSTED_SVG_SIDE / w.max(h);
     let side = |l: f32| (l * k).round().max(1.0) as u32;
@@ -1575,13 +1615,6 @@ mod tests {
                 ),
             ),
             (
-                "pattern",
-                each(
-                    &format!(r#"<pattern id="r" width="1" height="1">{shapes}</pattern>"#),
-                    r##"fill="url(#r)""##,
-                ),
-            ),
-            (
                 "filter",
                 each(
                     &format!(
@@ -1620,6 +1653,60 @@ mod tests {
                 refused == 0 || again < UNTRUSTED_SVG_TIME,
                 "{name}: tried again, {again:?}"
             );
+        }
+    }
+
+    /// Patterns are refused wherever something is painted with one, not where
+    /// they are only defined: the tile here would take 4 GB.
+    #[test]
+    fn untrusted_svgs_have_no_patterns() {
+        let svg = |body: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><defs><pattern id="p" patternUnits="userSpaceOnUse" width="5000" height="5000"><rect width="5000" height="5000"/></pattern></defs>{body}</svg>"##
+            )
+        };
+        let rect = |attributes: &str| format!(r#"<rect width="48" height="48" {attributes}/>"#);
+        let painted = rect(r##"fill="url(#p)""##);
+        let fonts = usvg::FontdbResolver::system();
+        let draw = |svg: &str| rasterize(svg.as_bytes(), &fonts).map(|_| ());
+        assert_eq!(draw(&svg(&rect(""))), Ok(()), "defined only");
+        for (name, body) in [
+            ("fill", painted.clone()),
+            ("stroke", rect(r##"stroke="url(#p)""##)),
+            ("style", rect(r##"style="fill: url('#p')""##)),
+            ("text", r##"<text y="40" fill="url(#p)">a</text>"##.into()),
+            (
+                "mask",
+                format!(
+                    r##"<mask id="m">{painted}</mask>{}"##,
+                    rect(r##"mask="url(#m)""##)
+                ),
+            ),
+            (
+                "mask of a mask of a mask",
+                format!(
+                    r##"<mask id="a">{painted}</mask><mask id="b" mask="url(#a)">{0}</mask><mask id="c" mask="url(#b)">{0}</mask>{1}"##,
+                    rect(r#"fill="white""#),
+                    rect(r##"mask="url(#c)""##)
+                ),
+            ),
+            (
+                "filter",
+                format!(
+                    r##"<g id="g">{painted}</g><filter id="f"><feImage href="#g"/></filter>{}"##,
+                    rect(r##"filter="url(#f)""##)
+                ),
+            ),
+            (
+                "embedded",
+                format!(
+                    r#"<image width="48" height="48" href="data:image/svg+xml;base64,{}"/>"#,
+                    base64(svg(&painted).as_bytes())
+                ),
+            ),
+        ] {
+            let e = draw(&svg(&body)).expect_err(name);
+            assert!(e.contains("motif"), "{name}: {e}");
         }
     }
 
