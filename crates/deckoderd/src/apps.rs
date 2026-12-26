@@ -1,7 +1,7 @@
 //! The applications connected through their plugin: who they are, what they
 //! report, which one owns the focused window, and where their commands go.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
@@ -12,6 +12,10 @@ use deckoder_ipc::apps::{
     valid_icon_id,
 };
 use deckoder_model::{AppCommand, AppContext, FocusedApp, WindowInfo};
+
+/// Most icons a connection may have; also how many files the icon directory of
+/// an application keeps, those in use aside. FreeCAD has about a thousand.
+const MAX_ICONS: usize = 4096;
 
 /// One plugin's connection.
 #[derive(Default)]
@@ -180,19 +184,23 @@ impl Apps {
                         None => return Reply::error(format!("icône « {id} » : PNG illisible")),
                     }
                 }
-                let Some(dir) = icon_dir else {
+                if conn.icons.len() >= MAX_ICONS && !conn.icons.contains_key(&id) {
+                    return Reply::error(format!("icône « {id} » : déjà {MAX_ICONS} icônes"));
+                }
+                let Some(dir) = icon_dir.map(|d| d.join(app)) else {
                     return Reply::default();
                 };
-                match store_icon(&dir.join(app), &id, format.extension(), &bytes) {
-                    Ok(path) => {
-                        conn.icons.insert(id, path);
-                        Reply::default()
+                match store_icon(&dir, &id, format.extension(), &bytes) {
+                    Ok((path, new)) => {
+                        conn.icons.insert(id.clone(), path);
+                        if new {
+                            let used = self.conns.values().flat_map(|c| c.icons.values());
+                            prune_icons(&dir, &id, &used.collect(), MAX_ICONS);
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!("icône {id} de {app} : {e}");
-                        Reply::default()
-                    }
+                    Err(e) => tracing::warn!("icône {id} de {app} : {e}"),
                 }
+                Reply::default()
             }
         }
     }
@@ -292,18 +300,45 @@ fn commands_of(c: &Conn) -> Vec<AppCommand> {
 }
 
 /// Writes an icon as `<id>-<hash>.<ext>` in `dir`: a changed image gets a new
-/// name, so keys showing the old one are drawn again.
-fn store_icon(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+/// name, so keys showing the old one are drawn again. Also returns whether the
+/// file is a new one.
+fn store_icon(dir: &Path, id: &str, ext: &str, bytes: &[u8]) -> std::io::Result<(PathBuf, bool)> {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
     let path = dir.join(format!("{id}-{:016x}.{ext}", h.finish()));
-    if !path.exists() {
+    let new = !path.exists();
+    if new {
         std::fs::create_dir_all(dir)?;
         let tmp = path.with_extension(format!("{ext}.tmp"));
         std::fs::write(&tmp, bytes)?;
         std::fs::rename(&tmp, &path)?;
     }
-    Ok(path)
+    Ok((path, new))
+}
+
+/// Deletes from `dir` the previous images of the icon `id`, then the oldest
+/// files past `max`; never those in `used`. The others are kept: the keys of
+/// an application that left still show them.
+fn prune_icons(dir: &Path, id: &str, used: &HashSet<&PathBuf>, max: usize) {
+    let is_of_id = |name: &str| {
+        name.strip_prefix(id)
+            .and_then(|n| n.strip_prefix('-'))
+            .and_then(|n| n.split_once('.'))
+            .is_some_and(|(hash, _)| {
+                hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    };
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let (replaced, mut others): (Vec<_>, Vec<_>) = files
+        .filter(|f| !used.contains(&f.path()))
+        .partition(|f| f.file_name().to_str().is_some_and(is_of_id));
+    others.sort_by_cached_key(|f| f.metadata().and_then(|m| m.modified()).ok());
+    let excess = others.len().saturating_sub(max);
+    for f in replaced.iter().chain(&others[..excess]) {
+        if let Err(e) = std::fs::remove_file(f.path()) {
+            tracing::warn!("ancienne icône {} : {e}", f.path().display());
+        }
+    }
 }
 
 #[cfg(test)]
@@ -550,6 +585,64 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success(), "selftest : {status}");
         assert_eq!(reported, Some(ContextValue::Text("demo.hello".into())));
+    }
+
+    /// A changed icon replaces its file, unless another instance of the
+    /// application still shows the old one; what a previous run left goes too.
+    #[test]
+    fn replaced_icons_leave_no_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("freecad");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("etat-0123456789abcdef.png");
+        let others = ["etat-2-0123456789abcdef.svg", "etat-final.png"].map(|f| dir.join(f));
+        for f in others.iter().chain([&old]) {
+            std::fs::write(f, "x").unwrap();
+        }
+        let mut apps = Apps::new(Some(tmp.path().to_path_buf()));
+        connect(&mut apps, 1, 100, "freecad");
+        connect(&mut apps, 2, 200, "freecad");
+        let send = |apps: &mut Apps, conn, side| {
+            let r = msg(
+                apps,
+                conn,
+                FromApp::Icon {
+                    id: "etat".into(),
+                    format: deckoder_ipc::apps::IconFormat::Png,
+                    data: base64::engine::general_purpose::STANDARD.encode(png(side, 1)),
+                },
+            );
+            assert!(r.send.is_empty());
+            apps.conns[&conn].icons["etat"].clone()
+        };
+        let first = send(&mut apps, 1, 1);
+        assert_eq!(send(&mut apps, 2, 1), first);
+        assert!(!old.exists() && others.iter().all(|f| f.exists()));
+        let second = send(&mut apps, 1, 2);
+        assert!(first.exists() && second.exists(), "2 still shows the first");
+        let third = send(&mut apps, 2, 3);
+        assert!(!first.exists() && second.exists() && third.exists());
+    }
+
+    /// Icons under ever new ids: the oldest files go, never those in use.
+    #[test]
+    fn the_oldest_icons_go_past_the_limit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files: Vec<PathBuf> = (0..6u32)
+            .map(|i| {
+                let (path, new) =
+                    store_icon(tmp.path(), &format!("i{i}"), "png", &png(1, 1)).unwrap();
+                assert!(new);
+                let at = std::time::SystemTime::UNIX_EPOCH
+                    + std::time::Duration::from_secs(u64::from(i));
+                let f = std::fs::File::options().write(true).open(&path).unwrap();
+                f.set_modified(at).unwrap();
+                path
+            })
+            .collect();
+        prune_icons(tmp.path(), "autre", &HashSet::from([&files[0]]), 3);
+        let left: Vec<bool> = files.iter().map(|f| f.exists()).collect();
+        assert_eq!(left, [true, false, false, true, true, true]);
     }
 
     #[test]

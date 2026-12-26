@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<package format="1" xmlns="https://wiki.freecad.org/Package_Metadata">
+  <name>Deckoder</name>
+  <description>Montre sur le Stream Deck les commandes utiles à ce que vous faites dans FreeCAD, par le démon deckoderd</description>
+  <version>0.1.0</version>
+  <date>2026-12-26</date>
+  <maintainer email="mgth@users.noreply.github.com">mgth</maintainer>
+  <license file="LICENSE">GPL-3.0-or-later</license>
+  <url type="repository" branch="main">https://github.com/mgth/deckoder</url>
+  <freecadmin>1.0.0</freecadmin>
+  <content>
+    <other>
+      <name>Deckoder</name>
+      <subdirectory>./</subdirectory>
+    </other>
+  </content>
+</package>

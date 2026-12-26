@@ -520,11 +520,14 @@ alors les calques qui correspondent à ce qu'on fait dans l'application.
 
 ```toml
 # layers/Esquisse.toml : tant qu'une esquisse est en cours d'édition dans FreeCAD
-context = { app = "freecad", edit = true }
+context = { app = "freecad", edit_type = "Sketcher::SketchObject" }
 
 [buttons."4,1"]
 action = { type = "app", app = "freecad", command = "Sketcher_CreateLine" }
 ```
+
+Le greffon de FreeCAD s'installe comme un module de FreeCAD : voir
+[docs/freecad.md](docs/freecad.md).
 
 Les greffons parlent au démon par `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`, en
 JSON ligne par ligne ; [`bridges/python/deckoder_bridge.py`](bridges/python/deckoder_bridge.py)
@@ -552,9 +555,7 @@ d'un calque peut reprendre l'état actuel de l'une d'elles.
 
 ## Pas encore là
 
-- Le greffon FreeCAD (atelier, édition, sélection, commandes des barres
-  d'outils visibles) ; il n'y a pour l'instant que le client Python et une
-  application de démonstration.
+- Un greffon pour une deuxième application, après celui de FreeCAD.
 - Un calque qui se remplit tout seul avec les commandes du contexte courant.
 - Traduire le reste de l'éditeur : seule la fenêtre principale (`app.rs`)
   passe par `tr!` ; l'inspecteur, le panneau de code, les messages du modèle
