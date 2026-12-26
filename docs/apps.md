@@ -88,6 +88,9 @@ verrouillée.
 Les touches à script sont redessinées (`tick`) quand le contexte ou les
 commandes de l'application qui a le focus changent.
 
+SolidCraft a déjà son pont, avec des calques d'exemple : voir
+[solidcraft.md](solidcraft.md).
+
 ## Protocole (version 1)
 
 Le greffon se connecte au socket Unix `$XDG_RUNTIME_DIR/deckoder/apps/apps.sock`

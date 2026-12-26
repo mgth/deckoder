@@ -1,0 +1,67 @@
+# SolidCraft, une esquisse ouverte : dessin, puis contraintes.
+context = { app = "solidcraft", mode = "sketch" }
+fill = ["2,1-3,8"]
+
+[buttons."2,1"]
+text = "Ligne"
+action = { type = "app", app = "solidcraft", command = "sketch.line" }
+
+[buttons."2,2"]
+text = "Rectangle"
+action = { type = "app", app = "solidcraft", command = "sketch.rectangle.two_point" }
+
+[buttons."2,3"]
+text = "Cercle"
+action = { type = "app", app = "solidcraft", command = "sketch.circle.center" }
+
+[buttons."2,4"]
+text = "Arc"
+action = { type = "app", app = "solidcraft", command = "sketch.arc.three_point" }
+
+[buttons."2,5"]
+text = "Cote"
+action = { type = "app", app = "solidcraft", command = "sketch.dimension" }
+
+[buttons."2,6"]
+text = "Couper"
+action = { type = "app", app = "solidcraft", command = "sketch.trim" }
+
+[buttons."2,7"]
+text = "Décaler"
+action = { type = "app", app = "solidcraft", command = "sketch.offset" }
+
+[buttons."2,8"]
+text = "Projeter"
+action = { type = "app", app = "solidcraft", command = "sketch.project" }
+
+[buttons."3,1"]
+text = "Horiz./Vert."
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.horizontal_vertical" }
+
+[buttons."3,2"]
+text = "Coïncident"
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.coincident" }
+
+[buttons."3,3"]
+text = "Tangent"
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.tangent" }
+
+[buttons."3,4"]
+text = "Égal"
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.equal" }
+
+[buttons."3,5"]
+text = "Perpend."
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.perpendicular" }
+
+[buttons."3,6"]
+text = "Symétrie"
+action = { type = "app", app = "solidcraft", command = "sketch.constraint.symmetry" }
+
+[buttons."3,7"]
+text = "Constr."
+action = { type = "app", app = "solidcraft", command = "sketch.construction" }
+
+[buttons."3,8"]
+text = "Terminer"
+action = { type = "app", app = "solidcraft", command = "sketch.finish" }

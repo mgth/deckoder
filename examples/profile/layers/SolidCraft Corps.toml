@@ -1,0 +1,35 @@
+# SolidCraft, des corps sélectionnés : ce qui s'y applique.
+context = { app = "solidcraft", mode = "model", selection = "Body" }
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+text = "Déplacer"
+action = { type = "app", app = "solidcraft", command = "solid.move" }
+
+[buttons."2,2"]
+text = "Combiner"
+action = { type = "app", app = "solidcraft", command = "solid.combine" }
+
+[buttons."2,3"]
+text = "Miroir"
+action = { type = "app", app = "solidcraft", command = "solid.mirror" }
+
+[buttons."2,4"]
+text = "Échelle"
+action = { type = "app", app = "solidcraft", command = "solid.scale" }
+
+[buttons."2,5"]
+text = "Scinder"
+action = { type = "app", app = "solidcraft", command = "solid.split_body" }
+
+[buttons."2,6"]
+text = "Apparence"
+action = { type = "app", app = "solidcraft", command = "appearance.assign" }
+
+[buttons."2,7"]
+text = "Masquer"
+action = { type = "app", app = "solidcraft", command = "ui.toggle_visibility" }
+
+[buttons."2,8"]
+text = "Supprimer"
+action = { type = "app", app = "solidcraft", command = "timeline.delete" }

@@ -1,0 +1,67 @@
+# SolidCraft, hors esquisse : créer et modifier des solides.
+context = { app = "solidcraft", mode = "model" }
+fill = ["2,1-3,8"]
+
+[buttons."2,1"]
+text = "Esquisse"
+action = { type = "app", app = "solidcraft", command = "sketch.create" }
+
+[buttons."2,2"]
+text = "Extrusion"
+action = { type = "app", app = "solidcraft", command = "solid.extrude" }
+
+[buttons."2,3"]
+text = "Révolution"
+action = { type = "app", app = "solidcraft", command = "solid.revolve" }
+
+[buttons."2,4"]
+text = "Perçage"
+action = { type = "app", app = "solidcraft", command = "solid.hole" }
+
+[buttons."2,5"]
+text = "Congé"
+action = { type = "app", app = "solidcraft", command = "solid.fillet" }
+
+[buttons."2,6"]
+text = "Chanfrein"
+action = { type = "app", app = "solidcraft", command = "solid.chamfer" }
+
+[buttons."2,7"]
+text = "Coque"
+action = { type = "app", app = "solidcraft", command = "solid.shell" }
+
+[buttons."2,8"]
+text = "Pousser/tirer"
+action = { type = "app", app = "solidcraft", command = "solid.press_pull" }
+
+[buttons."3,1"]
+text = "Boîte"
+action = { type = "app", app = "solidcraft", command = "solid.box" }
+
+[buttons."3,2"]
+text = "Cylindre"
+action = { type = "app", app = "solidcraft", command = "solid.cylinder" }
+
+[buttons."3,3"]
+text = "Combiner"
+action = { type = "app", app = "solidcraft", command = "solid.combine" }
+
+[buttons."3,4"]
+text = "Miroir"
+action = { type = "app", app = "solidcraft", command = "solid.mirror" }
+
+[buttons."3,5"]
+text = "Réseau rect."
+action = { type = "app", app = "solidcraft", command = "solid.pattern.rectangular" }
+
+[buttons."3,6"]
+text = "Réseau circ."
+action = { type = "app", app = "solidcraft", command = "solid.pattern.circular" }
+
+[buttons."3,7"]
+text = "Plan décalé"
+action = { type = "app", app = "solidcraft", command = "construct.plane.offset" }
+
+[buttons."3,8"]
+text = "Paramètres"
+action = { type = "app", app = "solidcraft", command = "parameters.change" }

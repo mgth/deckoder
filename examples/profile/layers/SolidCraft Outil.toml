@@ -1,0 +1,6 @@
+# SolidCraft, un outil en main (Ligne, Cote…) : le quitter.
+context = { app = "solidcraft", tool = true }
+
+[buttons."1,8"]
+text = "Échap"
+action = { type = "app", app = "solidcraft", command = "bridge.escape" }
