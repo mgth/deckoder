@@ -193,7 +193,7 @@ class Window:
 
     def _handle(self, reply):
         if self._waiting is None or reply.get("id") != self._waiting[0]:
-            if reply.get("ok") is False and "id" not in reply:
+            if reply.get("ok") is False and reply.get("id") is None:
                 # Refused before reading the request: wrong token, too many connections.
                 log("SolidCraft refuse la connexion : %s" % reply.get("error"))
                 self.refused = True
@@ -432,8 +432,13 @@ class SolidCraftBridge:
         if self.window and self.deck.connected and not self.window.busy:
             deadline = min(deadline, self._poll_at)
         sockets = [s for s in (self.window, self.deck) if s and s.fileno() >= 0]
-        ready, _, _ = select.select(sockets, [], [], max(0.0, deadline - time.monotonic()))
-        if self.deck in ready:
+        # A client library that does not block keeps what the daemon has not
+        # taken yet, and poll() sends the rest.
+        wants_write = getattr(self.deck, "wants_write", None)
+        writers = [self.deck] if wants_write and self.deck.connected and wants_write() else []
+        timeout = max(0.0, deadline - time.monotonic())
+        ready, writable, _ = select.select(sockets, writers, [], timeout)
+        if self.deck in ready or writable:
             self.deck.poll()
         if self.window:
             if self.window in ready:

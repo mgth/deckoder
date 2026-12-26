@@ -276,7 +276,8 @@ class Finding(unittest.TestCase):
 
 class EndToEnd(unittest.TestCase):
     def setUp(self):
-        for name, value in (("RETRY", 0.05), ("POLL_ACTIVE", 0.01), ("POLL_IDLE", 0.01), ("MAX_SHARE", 1.0)):
+        fast = {"RETRY": 0.05, "RETRY_REFUSED": 1.0, "POLL_ACTIVE": 0.01, "POLL_IDLE": 0.01, "MAX_SHARE": 1.0}
+        for name, value in fast.items():
             self.addCleanup(setattr, bridge, name, getattr(bridge, name))
             setattr(bridge, name, value)
         self.addCleanup(setattr, bridge, "log", bridge.log)
@@ -360,6 +361,20 @@ class EndToEnd(unittest.TestCase):
         wait_for(lambda: "tool" not in daemon.context(), "contexte de la nouvelle fenêtre")
         daemon.invoke("view.fit")
         wait_for(lambda: app.calls, "commande après redémarrage")
+
+    def test_a_refused_token_is_not_tried_again_at_once(self):
+        daemon = self.daemon()
+        app = self.solidcraft()
+        wait_for(daemon.context, "contexte")
+        app.stop()
+        app = FakeSolidCraft.__new__(FakeSolidCraft)
+        app.TOKEN = "cd" * 32
+        app.__init__(self.control)
+        self.addCleanup(app.stop)
+        write_control_files(Path(self.control), app.port, "wrong")
+        wait_for(lambda: any("refuse" in line for line in self.logged), "refus")
+        time.sleep(0.3)
+        self.assertEqual(len(app.conns), 1)
 
     def test_a_key_pressed_during_a_long_computation_is_dropped(self):
         self.addCleanup(setattr, bridge, "STALE_INVOKE", bridge.STALE_INVOKE)
