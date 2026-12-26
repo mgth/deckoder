@@ -7,11 +7,12 @@
 
 pub mod color;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
 use image::RgbaImage;
@@ -61,10 +62,11 @@ struct Loaded {
 pub struct Renderer {
     options: RenderOptions,
     icon_theme: String,
-    fonts: usvg::FontdbResolver,
+    fonts: Arc<usvg::FontdbResolver>,
     /// Loaded icons by resolved path and whether their SVG may read local files;
     /// `None` for files that failed to load.
     icons: HashMap<(PathBuf, bool), Option<Rc<Loaded>>>,
+    untrusted: Untrusted,
     /// Where deckoder stores what it downloads (the icons of web sites).
     downloads: Option<PathBuf>,
     /// Where the daemon stores the icons that application plugins send: no
@@ -87,7 +89,8 @@ impl Renderer {
         Self {
             options,
             icon_theme,
-            fonts: usvg::FontdbResolver::system(),
+            fonts: Arc::new(usvg::FontdbResolver::system()),
+            untrusted: Untrusted::default(),
             icons: HashMap::new(),
             downloads: default_downloads_dir(),
             plugin_icons: plugin_icons_dir(),
@@ -256,11 +259,11 @@ impl Renderer {
         {
             self.icons.retain(|(_, trusted), _| *trusted);
         }
-        let fonts = &self.fonts;
+        let (fonts, untrusted) = (&self.fonts, &mut self.untrusted);
         let entry = self
             .icons
             .entry((path.clone(), trusted))
-            .or_insert_with(|| match load_icon(&path, trusted, fonts) {
+            .or_insert_with(|| match load_icon(&path, trusted, fonts, untrusted) {
                 Ok(loaded) => {
                     // Logged here, once per load, not at each frame drawn.
                     for p in &loaded.problems {
@@ -433,7 +436,7 @@ impl Renderer {
         }
         svg.push_str("</text></svg>");
         let resolvers = usvg::Resolvers {
-            font: &self.fonts,
+            font: &*self.fonts,
             ..Default::default()
         };
         usvg::Tree::from_str(&svg, &usvg::Options::default(), &resolvers)
@@ -474,9 +477,20 @@ const MAX_UNTRUSTED_IMAGES: usize = 16;
 /// ask for a million of them. The largest icon FreeCAD has takes 600.
 const MAX_UNTRUSTED_ELEMENTS: usize = 2048;
 
+/// Whether a value (`marker-end`, `style`) or a style sheet puts markers on
+/// paths. Merely defining some, as Inkscape does, is no use of them.
+fn uses_markers(css: &str) -> bool {
+    css.split([';', '{', '}']).any(|declaration| {
+        declaration
+            .split_once("marker")
+            .is_some_and(|(_, value)| value.contains("url("))
+    })
+}
+
 /// Elements of an SVG document once each `<use>` is replaced by what it
-/// repeats, as usvg does; `None` past [`MAX_UNTRUSTED_ELEMENTS`], or if some
-/// repeat themselves. A document that does not parse has none: usvg refuses it.
+/// repeats, as usvg does; `None` past [`MAX_UNTRUSTED_ELEMENTS`], if some
+/// repeat themselves, or if paths have markers, which usvg repeats at each of
+/// their points. A document that does not parse has none: usvg refuses it.
 fn expanded_elements(svg: &[u8]) -> Option<usize> {
     use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
 
@@ -529,6 +543,17 @@ fn expanded_elements(svg: &[u8]) -> Option<usize> {
     };
     let mut by_id = HashMap::new();
     for node in doc.descendants() {
+        let marked = node.attributes().any(|a| match a.name() {
+            "style" => uses_markers(a.value()),
+            name => name.starts_with("marker") && a.value().contains("url("),
+        });
+        let sheet = node.tag_name().name() == "style"
+            && node
+                .descendants()
+                .any(|n| n.is_text() && n.text().is_some_and(uses_markers));
+        if marked || sheet {
+            return None;
+        }
         if let Some(id) = node.attribute("id") {
             // The first one, as usvg.
             by_id.entry(id).or_insert(node);
@@ -613,7 +638,7 @@ fn svg_tree(
         }
         if !spend_elements(data) {
             return Err(format!(
-                "SVG refusé : plus de {MAX_UNTRUSTED_ELEMENTS} éléments à dessiner"
+                "SVG refusé : plus de {MAX_UNTRUSTED_ELEMENTS} éléments à dessiner, ou des marqueurs"
             ));
         }
     }
@@ -815,10 +840,89 @@ fn decodes(image: &usvg::ImageKind) -> bool {
     }
 }
 
+/// Side of the image kept of an SVG that the user did not choose: about what a
+/// key draws it at, supersampled.
+const UNTRUSTED_SVG_SIDE: f32 = 320.0;
+/// Time such an SVG has to be drawn; a real icon takes a few milliseconds.
+const UNTRUSTED_SVG_TIME: Duration = Duration::from_secs(1);
+/// Drawings past their time that may still run before others are refused.
+const MAX_OVERDUE: usize = 4;
+
+/// Draws the SVGs that the user did not choose, once each and in another
+/// thread: masks, patterns, filters or long texts make a small file take
+/// minutes, during which the daemon would answer nothing.
+#[derive(Default)]
+struct Untrusted {
+    /// Hashes of the SVGs that ran out of time: not tried again, even when the
+    /// icons are read again.
+    refused: HashSet<u64>,
+    /// Threads that draw; one past its time cannot be stopped.
+    running: Arc<AtomicUsize>,
+}
+
+impl Untrusted {
+    fn draw(&mut self, svg: Vec<u8>, fonts: &Arc<usvg::FontdbResolver>) -> Result<Pixmap, String> {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        svg.hash(&mut h);
+        let key = h.finish();
+        let too_slow = || Err("SVG refusé : trop long à dessiner".to_string());
+        if self.refused.contains(&key) {
+            return too_slow();
+        }
+        if self.running.load(Ordering::Relaxed) >= MAX_OVERDUE {
+            return Err("SVG refusé : d'autres sont encore en cours de dessin".into());
+        }
+        if svg.windows(5).any(|w| w == b"<text") {
+            // The system fonts, loaded at the first text, do not count.
+            let text = br#"<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>"#;
+            let _ = svg_tree(text, Resources::Inline, fonts);
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (fonts, running) = (fonts.clone(), self.running.clone());
+        running.fetch_add(1, Ordering::Relaxed);
+        let thread = std::thread::Builder::new()
+            .name("deckoder-svg".into())
+            // Nested elements recurse: as much as a main thread has.
+            .stack_size(8 << 20)
+            .spawn(move || {
+                let drawn = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    rasterize(&svg, &fonts)
+                }));
+                running.fetch_sub(1, Ordering::Relaxed);
+                let _ = tx.send(drawn.unwrap_or_else(|_| Err("SVG illisible".into())));
+            });
+        if let Err(e) = thread {
+            self.running.fetch_sub(1, Ordering::Relaxed);
+            return Err(e.to_string());
+        }
+        rx.recv_timeout(UNTRUSTED_SVG_TIME).unwrap_or_else(|_| {
+            self.refused.insert(key);
+            too_slow()
+        })
+    }
+}
+
+/// An SVG that the user did not choose, drawn at [`UNTRUSTED_SVG_SIDE`].
+fn rasterize(svg: &[u8], fonts: &usvg::FontdbResolver) -> Result<Pixmap, String> {
+    let (tree, _) = svg_tree(svg, Resources::Downloaded, fonts)?;
+    let (w, h) = (tree.size().width(), tree.size().height());
+    let k = UNTRUSTED_SVG_SIDE / w.max(h);
+    let side = |l: f32| (l * k).round().max(1.0) as u32;
+    let mut pix = Pixmap::new(side(w), side(h)).ok_or("image vide")?;
+    resvg::render(&tree, Transform::from_scale(k, k), &mut pix.as_mut());
+    Ok(pix)
+}
+
 /// Loads an SVG or raster icon; SVG text uses the system fonts. An SVG reads
 /// the local images it refers to only if `trusted`; those it could not load
 /// are named in the problems, after the icon's path.
-fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result<Loaded, String> {
+fn load_icon(
+    path: &Path,
+    trusted: bool,
+    fonts: &Arc<usvg::FontdbResolver>,
+    untrusted: &mut Untrusted,
+) -> Result<Loaded, String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -828,7 +932,12 @@ fn load_icon(path: &Path, trusted: bool, fonts: &usvg::FontdbResolver) -> Result
     if ext == "svg" || ext == "svgz" {
         let resources = match path.parent() {
             Some(dir) if trusted => Resources::Local(dir),
-            _ => Resources::Downloaded,
+            _ => {
+                return untrusted.draw(data, fonts).map(|p| Loaded {
+                    icon: Icon::Raster(p),
+                    problems: Vec::new(),
+                });
+            }
         };
         let (tree, problems) = svg_tree(&data, resources, fonts)?;
         return Ok(Loaded {
@@ -1438,6 +1547,105 @@ mod tests {
         assert_eq!(expanded_elements(cycle.as_bytes()), None);
         let deep = "<g>".repeat(5000) + &"</g>".repeat(5000);
         assert_eq!(expanded_elements(deep.as_bytes()), None);
+    }
+
+    /// Small SVGs that take long to draw, by references repeated for each
+    /// shape or by a long text, hold up the caller for a bounded time, once.
+    #[test]
+    fn untrusted_svgs_are_drawn_in_a_bounded_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shapes = r#"<rect width="48" height="48" fill="red" opacity=".9"/>"#.repeat(400);
+        let each = |def: &str, attribute: &str| {
+            let users = format!(r#"<rect width="48" height="48" {attribute}/>"#).repeat(400);
+            format!("<defs>{def}</defs>{users}")
+        };
+        let cases = [
+            (
+                "clip",
+                each(
+                    &format!(r#"<clipPath id="r">{shapes}</clipPath>"#),
+                    r##"clip-path="url(#r)""##,
+                ),
+            ),
+            (
+                "mask",
+                each(
+                    &format!(r#"<mask id="r">{shapes}</mask>"#),
+                    r##"mask="url(#r)""##,
+                ),
+            ),
+            (
+                "pattern",
+                each(
+                    &format!(r#"<pattern id="r" width="1" height="1">{shapes}</pattern>"#),
+                    r##"fill="url(#r)""##,
+                ),
+            ),
+            (
+                "filter",
+                each(
+                    &format!(
+                        r##"<g id="g">{shapes}</g><filter id="r"><feImage href="#g"/></filter>"##
+                    ),
+                    r##"filter="url(#r)""##,
+                ),
+            ),
+            ("text", format!("<text>{}</text>", "é".repeat(250_000))),
+        ];
+        for (name, body) in cases {
+            let svg = format!(
+                r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48">{body}</svg>"#
+            );
+            let path = tmp.path().join(format!("{name}.svg"));
+            std::fs::write(&path, svg).unwrap();
+            let mut r = renderer();
+            r.set_plugin_icons_dir(Some(tmp.path().to_path_buf()));
+            // The fonts are loaded first, in their own time.
+            let _ = r.text_tree("a", TextPosition::Top, 9.0, Color::WHITE, false, 48.0);
+            let a = Appearance {
+                icon: Some(path.display().to_string()),
+                ..Default::default()
+            };
+            let draw = |r: &mut Renderer| {
+                let start = std::time::Instant::now();
+                r.render(&a, tmp.path(), 48);
+                start.elapsed()
+            };
+            let first = draw(&mut r);
+            assert!(first < UNTRUSTED_SVG_TIME * 4, "{name}: {first:?}");
+            let refused = r.untrusted.refused.len();
+            r.clear_cache();
+            let again = draw(&mut r);
+            assert!(
+                refused == 0 || again < UNTRUSTED_SVG_TIME,
+                "{name}: tried again, {again:?}"
+            );
+        }
+    }
+
+    /// Markers are refused where a path uses them, not where they are only
+    /// defined.
+    #[test]
+    fn untrusted_svgs_have_no_markers() {
+        let svg = |style: &str, path: &str| {
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><style>{style}</style><marker id="m"><path d="M0 0h9"/></marker><path d="M0 0h9v9" {path}/></svg>"##
+            )
+        };
+        for (style, path) in [
+            ("", r##"marker-mid="url(#m)""##),
+            ("", r##"style="fill:red;marker:url(#m)""##),
+            ("path { marker-end : url(#m) }", ""),
+            ("path{/**/marker-end:url(#m)}", ""),
+        ] {
+            assert_eq!(
+                expanded_elements(svg(style, path).as_bytes()),
+                None,
+                "{style} {path}"
+            );
+        }
+        let unused = svg("path{marker:none}", r##"style="marker:none;fill:url(#x)""##);
+        assert_eq!(expanded_elements(unused.as_bytes()), Some(5));
     }
 
     /// A plugin that keeps changing an icon does not fill the memory; the

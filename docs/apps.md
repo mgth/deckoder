@@ -142,8 +142,9 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
   4096 au plus.
   Un SVG doit être autonome : comme pour l'icône d'un site, ses images ne
   viennent que d'URL `data:` qu'il contient, jamais d'un fichier. Il est refusé
-  s'il est compressé (SVGZ) ou s'il dessine plus de 2048 éléments, répétitions
-  de `<use>` comprises ; seules ses 16 premières images sont dessinées.
+  s'il est compressé (SVGZ), s'il dessine plus de 2048 éléments, répétitions de
+  `<use>` comprises, s'il pose des marqueurs (`marker-end`…) ou s'il prend plus
+  d'une seconde à dessiner ; seules ses 16 premières images sont dessinées.
 - N'envoyer le contexte et les commandes que lorsqu'ils changent, et les
   regrouper (par exemple une fois par passage de la boucle d'événements) : une
   sélection qui change dix fois de suite ne mérite qu'un message.
