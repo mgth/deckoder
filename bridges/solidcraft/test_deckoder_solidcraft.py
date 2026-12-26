@@ -83,7 +83,8 @@ class LineServer:
 class FakeSolidCraft(LineServer):
     TOKEN = "ab" * 32
 
-    def __init__(self, directory):
+    def __init__(self, directory, announced=TOKEN):
+        """`announced`: the token its file gives, right or not."""
         listener = socket.create_server(("127.0.0.1", 0))
         self.port = listener.getsockname()[1]
         self.directory = Path(directory)
@@ -93,7 +94,7 @@ class FakeSolidCraft(LineServer):
         self.hold = threading.Event()
         self.hold.set()
         super().__init__(listener)
-        write_control_files(self.directory, self.port, self.TOKEN)
+        write_control_files(self.directory, self.port, announced)
 
     def on_line(self, conn, message):
         if message.get("token") != self.TOKEN:
@@ -250,6 +251,16 @@ class Installing(unittest.TestCase):
             edited.write_text("edited")
             install()
             self.assertEqual(edited.read_text(), "edited")
+
+            # A layer nobody edited follows the examples; `Modèle` here was
+            # installed by an earlier version.
+            for path in (layers, program / "layers"):
+                (path / "SolidCraft Modèle.toml").write_text("earlier")
+            install()
+            example = (LAYERS / "SolidCraft Modèle.toml").read_text(encoding="utf-8")
+            self.assertEqual((layers / "SolidCraft Modèle.toml").read_text(encoding="utf-8"), example)
+            for path in (layers, program / "layers"):
+                (path / "SolidCraft Modèle.toml").write_text("earlier")
             install("--remove")
             self.assertEqual({p.name for p in layers.iterdir()}, {"Main.toml", "SolidCraft.toml"})
             self.assertFalse(program.exists())
@@ -367,14 +378,23 @@ class EndToEnd(unittest.TestCase):
         app = self.solidcraft()
         wait_for(daemon.context, "contexte")
         app.stop()
-        app = FakeSolidCraft.__new__(FakeSolidCraft)
-        app.TOKEN = "cd" * 32
-        app.__init__(self.control)
+        app = FakeSolidCraft(self.control, announced="wrong")
         self.addCleanup(app.stop)
-        write_control_files(Path(self.control), app.port, "wrong")
         wait_for(lambda: any("refuse" in line for line in self.logged), "refus")
         time.sleep(0.3)
         self.assertEqual(len(app.conns), 1)
+
+    def test_the_deck_follows_at_once_after_a_computation(self):
+        bridge.MAX_SHARE = 0.01  # a wait of 0.3 s would then pause for MAX_PAUSE
+        app, daemon = self.solidcraft(), self.daemon()
+        wait_for(daemon.context, "contexte")
+        time.sleep(0.1)
+        app.hold.clear()
+        time.sleep(0.3)
+        app.hold.set()
+        time.sleep(0.05)
+        app.design = {**app.design, "active_sketch": 1}
+        wait_for(lambda: daemon.context()["mode"] == "sketch", "esquisse", timeout=2)
 
     def test_a_key_pressed_during_a_long_computation_is_dropped(self):
         self.addCleanup(setattr, bridge, "STALE_INVOKE", bridge.STALE_INVOKE)

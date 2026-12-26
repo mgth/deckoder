@@ -46,6 +46,8 @@ POLL_IDLE = 1.0
 ACTIVE_FOR = 10.0
 # A design slow to answer is asked less: at most this share of the time.
 MAX_SHARE = 0.1
+# ... but never less often than this.
+MAX_PAUSE = 5.0
 # How often an absent SolidCraft, or an absent daemon, is looked for.
 RETRY = 2.0
 # After a refusal (wrong token, too many connections): not every RETRY.
@@ -291,6 +293,7 @@ class SolidCraftBridge:
         self._poll_at = 0.0
         self._active_until = 0.0
         self._seen = None
+        self._durations = collections.deque(maxlen=2)
         self._ui = None
         self._catalog = None
         self._catalog_mode = None
@@ -309,6 +312,7 @@ class SolidCraftBridge:
         except OSError:
             return
         self._catalog = self._catalog_mode = self._asked_mode = self._seen = None
+        self._durations.clear()
         self._poll_at = 0.0
         self.window.request("control.capabilities", on_reply=self._on_capabilities)
         self._ask()
@@ -335,7 +339,7 @@ class SolidCraftBridge:
 
     def _on_ui(self, reply, seconds):
         if not reply.get("ok"):
-            self._schedule(seconds)
+            self._schedule()
             return
         self._ui = reply.get("result") or {}
         self.window.request(
@@ -346,6 +350,7 @@ class SolidCraftBridge:
 
     def _on_design(self, reply, seconds):
         if reply.get("ok"):
+            self._durations.append(seconds)
             design = reply.get("result") or {}
             context = context_of(self._ui, design)
             # The pointer and the camera say that the user is there, before
@@ -356,12 +361,15 @@ class SolidCraftBridge:
                 self._active_until = time.monotonic() + ACTIVE_FOR
             self.deck.set_context(context)
             self._offer(context)
-        self._schedule(seconds)
+        self._schedule()
 
-    def _schedule(self, seconds):
+    def _schedule(self):
         now = time.monotonic()
         pause = POLL_ACTIVE if now < self._active_until else POLL_IDLE
-        self._poll_at = now + max(pause, seconds / MAX_SHARE)
+        # One slow reply most often waited behind a computation, whose result
+        # is to be shown at once; only a design slow twice in a row is slow.
+        cost = min(self._durations, default=0.0)
+        self._poll_at = now + max(pause, min(cost / MAX_SHARE, MAX_PAUSE))
 
     def _offer(self, context):
         # What is enabled depends on the mode; the list is long (over 1 MB):
