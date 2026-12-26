@@ -144,8 +144,9 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
   viennent que d'URL `data:` qu'il contient, jamais d'un fichier. Il est refusé
   s'il est compressé (SVGZ), s'il dessine plus de 2048 éléments, répétitions de
   `<use>` comprises, s'il utilise des marqueurs (`marker-end`…) ou un motif
-  (`pattern`), ou s'il prend plus d'une seconde à dessiner ; seules ses 16
-  premières images sont dessinées.
+  (`pattern`), un filtre de plus de 8 étapes, plus de 4 filtres imbriqués ou un
+  filtre sur un groupe très incliné, ou s'il prend plus d'une seconde à
+  dessiner ; seules ses 16 premières images sont dessinées.
 - N'envoyer le contexte et les commandes que lorsqu'ils changent, et les
   regrouper (par exemple une fois par passage de la boucle d'événements) : une
   sélection qui change dix fois de suite ne mérite qu'un message.

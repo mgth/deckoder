@@ -487,10 +487,14 @@ fn uses_markers(css: &str) -> bool {
     })
 }
 
+/// Steps (`feOffset`…) of a filter in an untrusted SVG, real icons having 5 at
+/// most: resvg keeps an image of several times the icon for each.
+const MAX_FILTER_STEPS: usize = 8;
+
 /// Elements of an SVG document once each `<use>` is replaced by what it
 /// repeats, as usvg does; `None` past [`MAX_UNTRUSTED_ELEMENTS`], if some
-/// repeat themselves, or if paths have markers, which usvg repeats at each of
-/// their points. A document that does not parse has none: usvg refuses it.
+/// repeat themselves, if paths have markers, which usvg repeats at each of
+/// their points, or if a filter has more than [`MAX_FILTER_STEPS`]. A document that does not parse has none: usvg refuses it.
 fn expanded_elements(svg: &[u8]) -> Option<usize> {
     use usvg::roxmltree::{Document, Node, NodeId, ParsingOptions};
 
@@ -551,7 +555,9 @@ fn expanded_elements(svg: &[u8]) -> Option<usize> {
             && node
                 .descendants()
                 .any(|n| n.is_text() && n.text().is_some_and(uses_markers));
-        if marked || sheet {
+        let steps = node.children().filter(|n| n.is_element()).count();
+        let long_filter = node.tag_name().name() == "filter" && steps > MAX_FILTER_STEPS;
+        if marked || sheet || long_filter {
             return None;
         }
         if let Some(id) = node.attribute("id") {
@@ -638,7 +644,7 @@ fn svg_tree(
         }
         if !spend_elements(data) {
             return Err(format!(
-                "SVG refusé : plus de {MAX_UNTRUSTED_ELEMENTS} éléments à dessiner, ou des marqueurs"
+                "SVG refusé : plus de {MAX_UNTRUSTED_ELEMENTS} éléments à dessiner, des marqueurs ou un filtre de plus de {MAX_FILTER_STEPS} étapes"
             ));
         }
     }
@@ -903,48 +909,98 @@ impl Untrusted {
     }
 }
 
-/// Whether something in `group` is painted with a pattern, in its masks, its
-/// texts and the SVG images it embeds too.
-fn has_pattern(group: &usvg::Group) -> bool {
-    let is_pattern = |p: Option<&usvg::Paint>| matches!(p, Some(usvg::Paint::Pattern(_)));
-    // `Node::subroots` stops at the mask of a mask.
-    let mut mask = group.mask();
-    while let Some(m) = mask {
-        if has_pattern(m.root()) {
-            return true;
-        }
-        mask = m.mask();
-    }
-    let mut clip = group.clip_path();
-    while let Some(c) = clip {
-        if has_pattern(c.root()) {
-            return true;
-        }
-        clip = c.clip_path();
-    }
-    group.children().iter().any(|node| {
-        let mut found = match node {
-            usvg::Node::Group(g) => has_pattern(g),
-            usvg::Node::Path(p) => {
-                is_pattern(p.fill().map(|f| f.paint())) || is_pattern(p.stroke().map(|s| s.paint()))
+/// Filters inside one another in an untrusted SVG: each holds an image of
+/// several times the icon (up to 10 MB) while those inside it are drawn, and
+/// one more for each of its steps ([`MAX_FILTER_STEPS`]).
+const MAX_NESTED_FILTERS: usize = 4;
+/// How much skewed groups may stretch the image of a filter, in each direction.
+const MAX_FILTER_STRETCH: f32 = 4.0;
+
+/// Looks for what makes resvg allocate images far larger than the icon: a
+/// failed allocation would abort the daemon. The images of the groups, masks
+/// and clip paths are no larger than the one they are drawn on.
+#[derive(Clone, Copy)]
+struct Memory {
+    /// From the current group to the image it is drawn on.
+    transform: Transform,
+    filters: usize,
+    stretch: f32,
+}
+
+impl Memory {
+    /// Why `group` is refused, for itself or for what it contains: its masks,
+    /// its texts and the SVG images it embeds too.
+    fn refusal(mut self, group: &usvg::Group) -> Option<&'static str> {
+        self.transform = self.transform.pre_concat(group.transform());
+        if !group.filters().is_empty() {
+            // As resvg does: a filter applies in the group's own axes, scaled,
+            // and the image's bounds are converted to these axes. They grow
+            // without limit as a skew brings the axes together.
+            let t = self.transform;
+            let (sx, sy) = (t.sx.hypot(t.ky), t.kx.hypot(t.sy));
+            let axes = Transform::from_row(t.sx / sx, t.ky / sx, t.kx / sy, t.sy / sy, 0.0, 0.0);
+            // resvg does not draw the group either.
+            let inverse = axes.invert()?;
+            self.transform = inverse.pre_concat(t);
+            self.filters += 1;
+            self.stretch *= (inverse.sx.abs() + inverse.kx.abs())
+                .max(inverse.ky.abs() + inverse.sy.abs())
+                .max(1.0);
+            if self.filters > MAX_NESTED_FILTERS {
+                return Some("trop de filtres imbriqués");
             }
-            usvg::Node::Image(_) | usvg::Node::Text(_) => false,
-        };
-        if !found {
-            node.subroots(|g| found = found || has_pattern(g));
+            if self.stretch.is_nan() || self.stretch > MAX_FILTER_STRETCH {
+                return Some("filtre trop incliné");
+            }
         }
-        found
-    })
+        // `Node::subroots` stops at the mask of a mask.
+        let mut mask = group.mask();
+        while let Some(m) = mask {
+            if let Some(why) = self.refusal(m.root()) {
+                return Some(why);
+            }
+            mask = m.mask();
+        }
+        let mut clip = group.clip_path();
+        while let Some(c) = clip {
+            if let Some(why) = self.refusal(c.root()) {
+                return Some(why);
+            }
+            clip = c.clip_path();
+        }
+        group.children().iter().find_map(|node| {
+            let mut why = match node {
+                usvg::Node::Group(g) => self.refusal(g),
+                usvg::Node::Path(p) => {
+                    let paints = [p.fill().map(|f| f.paint()), p.stroke().map(|s| s.paint())];
+                    // A pattern's tile is drawn whole, whatever its size.
+                    paints
+                        .iter()
+                        .any(|p| matches!(p, Some(usvg::Paint::Pattern(_))))
+                        .then_some("motif de remplissage (pattern)")
+                }
+                usvg::Node::Image(_) | usvg::Node::Text(_) => None,
+            };
+            node.subroots(|g| {
+                if why.is_none() {
+                    why = self.refusal(g);
+                }
+            });
+            why
+        })
+    }
 }
 
 /// An SVG that the user did not choose, drawn at [`UNTRUSTED_SVG_SIDE`].
 fn rasterize(svg: &[u8], fonts: &usvg::FontdbResolver) -> Result<Pixmap, String> {
     let (tree, _) = svg_tree(svg, Resources::Downloaded, fonts)?;
-    // resvg draws a pattern's tile whole, whatever its size: a failed
-    // allocation would abort the daemon. The other images it makes are no
-    // larger than a few times the icon.
-    if has_pattern(tree.root()) {
-        return Err("SVG refusé : motif de remplissage (pattern)".into());
+    let memory = Memory {
+        transform: Transform::identity(),
+        filters: 0,
+        stretch: 1.0,
+    };
+    if let Some(why) = memory.refusal(tree.root()) {
+        return Err(format!("SVG refusé : {why}"));
     }
     let (w, h) = (tree.size().width(), tree.size().height());
     let k = UNTRUSTED_SVG_SIDE / w.max(h);
@@ -1707,6 +1763,57 @@ mod tests {
         ] {
             let e = draw(&svg(&body)).expect_err(name);
             assert!(e.contains("motif"), "{name}: {e}");
+        }
+    }
+
+    /// Filters keep working, but not where resvg would need images far larger
+    /// than the icon: terabytes for the skew here, gigabytes for the nesting.
+    #[test]
+    fn untrusted_svgs_have_bounded_filters() {
+        let fonts = usvg::FontdbResolver::system();
+        let draw = |body: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><filter id="f"><feGaussianBlur stdDeviation="1"/></filter>{body}</svg>"##
+            );
+            rasterize(svg.as_bytes(), &fonts).map(|_| ())
+        };
+        let rect = r#"<rect width="9000" height="9000" fill="red"/>"#;
+        let nested = |n: usize, attributes: &str| {
+            let group = format!(r##"<g filter="url(#f)" {attributes}>{rect}"##);
+            format!("{}{}", group.repeat(n), "</g>".repeat(n))
+        };
+        assert_eq!(draw(&nested(1, "")), Ok(()));
+        assert_eq!(draw(&nested(MAX_NESTED_FILTERS, "")), Ok(()));
+        assert_eq!(draw(&nested(1, r#"transform="rotate(30)""#)), Ok(()));
+        assert_eq!(draw(&nested(1, r#"transform="skewX(30)""#)), Ok(()));
+        for (name, body, why) in [
+            ("nested", nested(500, ""), "imbriqués"),
+            (
+                "steps",
+                format!(
+                    r##"<filter id="s">{}</filter><g filter="url(#s)">{rect}</g>"##,
+                    r#"<feOffset in="SourceGraphic" dx="1"/>"#.repeat(600)
+                ),
+                "8 étapes",
+            ),
+            (
+                "skewed",
+                nested(1, r#"transform="skewX(89.99)""#),
+                "incliné",
+            ),
+            (
+                "skewed little by little",
+                nested(3, r#"transform="skewX(50)""#),
+                "incliné",
+            ),
+            (
+                "skewed around",
+                format!(r#"<g transform="skewX(89.99)">{}</g>"#, nested(1, "")),
+                "incliné",
+            ),
+        ] {
+            let e = draw(&body).expect_err(name);
+            assert!(e.contains(why), "{name}: {e}");
         }
     }
 
