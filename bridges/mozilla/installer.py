@@ -79,6 +79,35 @@ def layers():
         print("ajouté : %s" % target)
 
 
+def remove_layers():
+    """Removes the example files left as they were, but for the scripts and
+    icons that a layer still in the profile uses."""
+    # The layers first: what they alone used goes after them.
+    files = sorted(example_files(), key=lambda f: f[1].parent.name != "layers")
+    for source, target in files:
+        if not target.is_file():
+            continue
+        if target.read_bytes() != source.read_bytes():
+            print("gardé, modifié : %s" % target)
+        elif target.parent.name != "layers" and used(target):
+            print("gardé, encore utilisé : %s" % target)
+        else:
+            target.unlink()
+            print("retiré : %s" % target)
+
+
+def used(path):
+    """Whether a layer of the profile names this script or icon."""
+    name = path.stem if path.parent.name == "scripts" else "icons/" + path.name
+    quoted = ('"%s"' % name, "'%s'" % name)
+    texts = (
+        p.read_text(encoding="utf-8", errors="replace")
+        for p in (path.parents[1] / "layers").iterdir()
+        if p.is_file() and p.suffix in (".toml", ".luau")
+    )
+    return any(q in text for text in texts for q in quoted)
+
+
 def owned(path):
     """Whether the native host's manifest there is the one `install` writes."""
     try:
@@ -121,14 +150,7 @@ def uninstall():
         if path.exists():
             path.unlink()
             print("retiré : %s" % path)
-    for source, target in example_files():
-        if not target.is_file():
-            continue
-        if target.read_bytes() == source.read_bytes():
-            target.unlink()
-            print("retiré : %s" % target)
-        else:
-            print("gardé, modifié : %s" % target)
+    remove_layers()
     try:
         data_dir().rmdir()
     except OSError:

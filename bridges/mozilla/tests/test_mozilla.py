@@ -167,6 +167,17 @@ class Install(unittest.TestCase):
         self.run_quietly("uninstall")
         self.assertEqual(self.files(), [".config/deckoder/layers/Firefox.toml"])
 
+    def test_a_layer_left_keeps_the_script_and_icon_it_uses(self):
+        self.run_quietly("layers")
+        profile = self.home / ".config/deckoder"
+        with open(profile / "layers/Firefox.toml", "a") as f:
+            f.write("# retouché")
+        self.run_quietly("uninstall")
+        self.assertEqual(
+            [f.removeprefix(".config/deckoder/") for f in self.files()],
+            ["icons/favori.svg", "layers/Firefox.toml", "scripts/commande.luau"],
+        )
+
     def test_addons_are_whole(self):
         for app in installer.APPS:
             with zipfile.ZipFile(installer.pack(app, self.home)) as z:

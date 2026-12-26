@@ -2165,7 +2165,12 @@ mod tests {
     fn example_layers_follow_firefox_and_thunderbird() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/profile");
         let p = Profile::load(&dir).unwrap();
-        let mut e = Engine::new(p, Grid::XL, Box::new(RecordingPlatform::default()));
+        // The profile's other scripts reach neither the network nor the
+        // machine's keyring.
+        let rec = Arc::new(RecordingPlatform::default());
+        *rec.secrets.lock().unwrap() = Some(HashMap::new());
+        let network = Network::Offline("test".into());
+        let mut e = Engine::with_window(p, Grid::XL, Box::new(Shared(rec)), network, None);
         let app = |name: &str, context: &str| {
             Some(FocusedApp::new(name, toml::from_str(context).unwrap()))
         };

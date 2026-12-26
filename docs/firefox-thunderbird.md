@@ -61,7 +61,8 @@ thèmes** → roue dentée → **Installer un module depuis un fichier** →
   un compte sur addons.mozilla.org et y envoyer l'extension en distribution
   « non listée » (`web-ext sign`) ; le fichier signé s'installe ensuite d'un
   clic. Firefox Developer Edition et ESR acceptent une extension non signée avec
-  `xpinstall.signatures.required` à `false`.
+  `xpinstall.signatures.required` à `false`, mais seulement si leur fenêtre
+  s'appelle `firefox` (voir [Limites](#limites)).
 
 Les versions Flatpak et Snap ne sont pas prises en charge : elles lancent les
 ponts autrement.
@@ -162,10 +163,15 @@ python3 bridges/mozilla/installer.py layers
 
 les ajoute à `~/.config/deckoder` avec leurs scripts et leurs icônes, sans
 toucher aux fichiers qui y sont déjà. `installer.py uninstall` retire ceux qui
-n'ont pas été modifiés depuis.
+n'ont pas été modifiés depuis, et garde les scripts et les icônes dont un calque
+du profil se sert encore.
 
 ## Limites
 
+- La fenêtre doit avoir pour classe, ou pour fichier `.desktop`, `firefox` ou
+  `thunderbird` (ou un nom qui finit par `.firefox`, `.thunderbird`). Avec
+  `firefox-esr` (Debian) ou `firefoxdeveloperedition`, l'extension se connecte
+  mais les calques à contexte ne s'affichent pas.
 - Le démon associe l'extension à la fenêtre active par le nom de
   l'application, le pont étant un autre processus. Avec deux profils de Firefox
   ouverts en même temps, chacun avec l'extension, les touches vont au dernier
