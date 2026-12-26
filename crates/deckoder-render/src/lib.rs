@@ -1645,6 +1645,10 @@ mod tests {
         assert_eq!(expanded_elements(deep.as_bytes()), None);
     }
 
+    /// For the texts of test SVGs: without a family, usvg wants Times New Roman,
+    /// which not every machine has.
+    const FONT: &str = r#"font-family="'DejaVu Sans', sans-serif""#;
+
     /// Small SVGs that take long to draw, by references repeated for each
     /// shape or by a long text, hold up the caller for a bounded time, once.
     #[test]
@@ -1679,7 +1683,10 @@ mod tests {
                     r##"filter="url(#r)""##,
                 ),
             ),
-            ("text", format!("<text>{}</text>", "é".repeat(250_000))),
+            (
+                "text",
+                format!("<text {FONT}>{}</text>", "é".repeat(250_000)),
+            ),
         ];
         for (name, body) in cases {
             let svg = format!(
@@ -1730,7 +1737,6 @@ mod tests {
             ("fill", painted.clone()),
             ("stroke", rect(r##"stroke="url(#p)""##)),
             ("style", rect(r##"style="fill: url('#p')""##)),
-            ("text", r##"<text y="40" fill="url(#p)">a</text>"##.into()),
             (
                 "mask",
                 format!(
@@ -1763,6 +1769,13 @@ mod tests {
         ] {
             let e = draw(&svg(&body)).expect_err(name);
             assert!(e.contains("motif"), "{name}: {e}");
+        }
+        // usvg drops a text for which it finds no font, and its pattern too.
+        let text = |fill: &str| svg(&format!(r#"<text y="40" {FONT} fill="{fill}">a</text>"#));
+        let plain = rasterize(text("red").as_bytes(), &fonts).unwrap();
+        if plain.data().iter().any(|&b| b != 0) {
+            let e = draw(&text("url(#p)")).expect_err("text");
+            assert!(e.contains("motif"), "text: {e}");
         }
     }
 
