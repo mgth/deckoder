@@ -1,0 +1,38 @@
+# Firefox, par le greffon de bridges/mozilla (docs/firefox-thunderbird.md).
+# `page` est absent dans une fenêtre privée : le calque se cache alors.
+context = { app = "firefox", page = true }
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+text = "Retour"
+action = { type = "app", app = "firefox", command = "back" }
+
+[buttons."2,2"]
+text = "Avancer"
+action = { type = "app", app = "firefox", command = "forward" }
+
+[buttons."2,3"]
+text = "Recharger"
+action = { type = "app", app = "firefox", command = "reload" }
+
+[buttons."2,4"]
+script = "commande"
+params = { commande = "reader" }
+
+[buttons."2,5"]
+script = "commande"
+params = { commande = "mute", texte = "Son" }
+
+[buttons."2,6"]
+script = "commande"
+params = { commande = "pin" }
+
+[buttons."2,7"]
+script = "commande"
+params = { commande = "reopen", texte = "Rouvrir" }
+
+# Un raccourci de Firefox : lire les marque-pages demanderait une permission.
+[buttons."2,8"]
+icon = "icons/favori.svg"
+text = "Favori"
+action = { type = "keys", keys = "ctrl+d" }

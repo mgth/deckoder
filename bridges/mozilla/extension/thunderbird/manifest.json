@@ -1,0 +1,17 @@
+{
+  "manifest_version": 2,
+  "name": "Deckoder pour Thunderbird",
+  "description": "Affiche sur le Stream Deck les fonctions utiles du message en cours, par Deckoder.",
+  "version": "1.0",
+  "browser_specific_settings": {
+    "gecko": { "id": "deckoder@deckoder", "strict_min_version": "140.0" }
+  },
+  "permissions": [
+    "nativeMessaging",
+    "accountsRead",
+    "messagesRead",
+    "messagesUpdate",
+    "messagesMove"
+  ],
+  "background": { "scripts": ["deckoder.js", "thunderbird.js"], "persistent": true }
+}

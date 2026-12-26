@@ -2159,6 +2159,63 @@ mod tests {
         assert!(e.take_app_invocations().is_empty());
     }
 
+    /// The example layers for Firefox and Thunderbird follow the context, and
+    /// their scripts show the state of a command.
+    #[test]
+    fn example_layers_follow_firefox_and_thunderbird() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/profile");
+        let p = Profile::load(&dir).unwrap();
+        // The profile's other scripts reach neither the network nor the
+        // machine's keyring.
+        let rec = Arc::new(RecordingPlatform::default());
+        *rec.secrets.lock().unwrap() = Some(HashMap::new());
+        let network = Network::Offline("test".into());
+        let mut e = Engine::with_window(p, Grid::XL, Box::new(Shared(rec)), network, None);
+        let app = |name: &str, context: &str| {
+            Some(FocusedApp::new(name, toml::from_str(context).unwrap()))
+        };
+        let command = |id: &str, enabled, checked| AppCommand {
+            id: id.into(),
+            label: id.to_uppercase(),
+            enabled,
+            checked,
+            ..Default::default()
+        };
+        e.set_app_commands(
+            "firefox",
+            vec![
+                command("reader", false, None),
+                command("pin", true, Some(true)),
+            ],
+        );
+        e.set_focused_app(app("firefox", "page = \"web\"\nsound_tabs = 0"));
+        e.tick(Instant::now());
+        assert!(e.stack().is_visible("Firefox"));
+        assert!(!e.stack().is_visible("Firefox son"));
+        let reader = e.appearance("2,4".parse().unwrap()).unwrap();
+        assert_eq!(reader.text.as_deref(), Some("READER"));
+        assert!(reader.text_color.is_some(), "greyed: nothing to do");
+        let pin = e.appearance("2,6".parse().unwrap()).unwrap();
+        assert!(pin.background.is_some(), "active");
+        e.press("2,6".parse().unwrap());
+        assert_eq!(e.take_app_invocations()[0].command, "pin");
+
+        e.set_focused_app(app("firefox", "page = \"web\"\nsound_tabs = 1"));
+        assert!(e.stack().is_visible("Firefox son"));
+        // A private window: the add-on says nothing of it.
+        e.set_focused_app(app("firefox", ""));
+        assert!(!e.stack().is_visible("Firefox"));
+
+        e.set_focused_app(app("thunderbird", "unread = 2\nselected = 1"));
+        e.tick(Instant::now());
+        assert!(e.stack().is_visible("Thunderbird message"));
+        let unread = e.appearance("2,1".parse().unwrap()).unwrap();
+        assert_eq!(unread.text.as_deref(), Some("2 non lus"));
+        e.set_focused_app(app("thunderbird", "unread = 2\nview = \"compose\""));
+        assert!(!e.stack().is_visible("Thunderbird message"));
+        assert!(e.stack().is_visible("Thunderbird rédaction"));
+    }
+
     /// Scripts read the focused application's context and commands, and run
     /// its commands.
     #[test]

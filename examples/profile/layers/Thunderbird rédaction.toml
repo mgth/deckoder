@@ -1,0 +1,18 @@
+# Pendant la rédaction d'un message : des raccourcis de Thunderbird, le greffon
+# n'a pas le droit d'envoyer. Ctrl+Entrée demande une confirmation avant l'envoi.
+context = { app = "thunderbird", view = "compose" }
+
+[buttons."3,1"]
+icon = "icons/envoyer.svg"
+text = "Envoyer"
+action = { type = "keys", keys = "ctrl+Return" }
+
+[buttons."3,2"]
+icon = "icons/brouillon.svg"
+text = "Brouillon"
+action = { type = "keys", keys = "ctrl+s" }
+
+[buttons."3,3"]
+icon = "icons/joindre.svg"
+text = "Joindre"
+action = { type = "keys", keys = "ctrl+shift+a" }

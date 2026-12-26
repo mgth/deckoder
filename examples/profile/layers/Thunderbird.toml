@@ -1,0 +1,28 @@
+# Thunderbird, par le greffon de bridges/mozilla (docs/firefox-thunderbird.md).
+context = { app = "thunderbird" }
+fill = ["2,1-2,8"]
+
+[buttons."2,1"]
+script = "nonlus"
+
+# Un raccourci de Thunderbird : relever tous les comptes.
+[buttons."2,2"]
+icon = "icons/relever.svg"
+text = "Relever"
+action = { type = "keys", keys = "shift+F5" }
+
+[buttons."2,3"]
+text = "Écrire"
+action = { type = "app", app = "thunderbird", command = "write" }
+
+[buttons."2,4"]
+text = "Agenda"
+action = { type = "app", app = "thunderbird", command = "calendar" }
+
+[buttons."2,5"]
+text = "Tâches"
+action = { type = "app", app = "thunderbird", command = "tasks" }
+
+[buttons."2,6"]
+text = "Contacts"
+action = { type = "app", app = "thunderbird", command = "contacts" }
