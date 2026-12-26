@@ -534,6 +534,9 @@ Dans l'éditeur, la section **Applications** du panneau des calques montre les
 applications connectées et leur contexte en direct, et le champ **Contexte**
 d'un calque peut reprendre l'état actuel de l'une d'elles.
 
+Pour Firefox et Thunderbird, le greffon est fourni : voir
+[docs/firefox-thunderbird.md](docs/firefox-thunderbird.md).
+
 ## Crates
 
 | Crate | Rôle |

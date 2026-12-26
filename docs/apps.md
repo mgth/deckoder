@@ -17,6 +17,8 @@ Le deck s'en sert de trois façons :
 Le protocole ne permet pas d'exécuter du code arbitraire : le greffon n'expose
 que des commandes nommées, qu'il exécute lui-même.
 
+Greffons fournis : [Firefox et Thunderbird](firefox-thunderbird.md).
+
 ## Côté profil
 
 ### Calques

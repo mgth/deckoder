@@ -1,0 +1,16 @@
+# En plus du calque Firefox, tant qu'un onglet joue du son (ou est coupé),
+# même en arrière-plan. Les autres touches de la ligne restent visibles.
+context = { app = "firefox", page = true, sound_tabs = true }
+
+[buttons."3,6"]
+icon = "icons/lecture-pause.svg"
+text = "Pause"
+action = { type = "keys", keys = "XF86AudioPlay" }
+
+[buttons."3,7"]
+script = "commande"
+params = { commande = "goto_sound", texte = "Y aller" }
+
+[buttons."3,8"]
+script = "commande"
+params = { commande = "mute_all" }

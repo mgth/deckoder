@@ -1,0 +1,36 @@
+# Dès qu'un message est choisi dans la liste, ou ouvert.
+context = { app = "thunderbird", selected = true }
+fill = ["3,1-3,8"]
+
+[buttons."3,1"]
+script = "commande"
+params = { commande = "reply" }
+
+[buttons."3,2"]
+script = "commande"
+params = { commande = "reply_all", texte = "À tous" }
+
+[buttons."3,3"]
+script = "commande"
+params = { commande = "forward" }
+
+[buttons."3,4"]
+script = "commande"
+params = { commande = "archive" }
+
+[buttons."3,5"]
+script = "commande"
+params = { commande = "read" }
+
+[buttons."3,6"]
+script = "commande"
+params = { commande = "junk" }
+
+[buttons."3,7"]
+script = "commande"
+params = { commande = "flag", texte = "Suivre" }
+
+# « Important », si vous n'avez pas renommé l'étiquette.
+[buttons."3,8"]
+script = "commande"
+params = { commande = "tag1", texte = "Important" }

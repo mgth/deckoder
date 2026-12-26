@@ -45,3 +45,6 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      - name: Tests du greffon Firefox et Thunderbird
+        run: python3 -m unittest discover -s bridges/mozilla/tests
