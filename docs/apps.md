@@ -168,7 +168,7 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
     (`a b c d`), ou des milliers de sélecteurs pour les mêmes déclarations ;
   - un nombre qui peut atteindre 10⁹ dans un tracé, une taille ou un rayon, ou
     100 000 dans `font-size` ou `stroke-width`, cent fois moins avec une unité
-    (`mm`, `in`…) ; s'il a des traits, et des courbes dont une coordonnée
+    (`mm`, `in`…), un pourcentage comptant pour sa part du `viewBox` ; s'il a des traits, et des courbes dont une coordonnée
     atteint le million, un `stroke-width` de 100 ou plus (1 avec une unité), ou
     de longs tracés ;
   - un rayon, un `stroke-width`, ou la taille d'un `<svg>` intérieur, d'un

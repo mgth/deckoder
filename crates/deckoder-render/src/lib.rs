@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use deckoder_model::{Appearance, Color, RenderOptions, TextPosition};
 use image::RgbaImage;
-use resvg::tiny_skia::{self, Mask, MaskType, Pixmap, PixmapPaint, Transform};
+use resvg::tiny_skia::{self, Mask, MaskType, PathSegment, Pixmap, PixmapPaint, Point, Transform};
 use resvg::usvg;
 
 const SUPERSAMPLE: u32 = 3;
@@ -509,11 +509,21 @@ fn id_key(id: &str) -> &str {
 /// The parts of an SVG that a value refers to: each `url(#id)`, or `url (#id)`
 /// as usvg takes it in a filter.
 fn references(value: &str) -> impl Iterator<Item = &str> {
-    value.split("url").skip(1).filter_map(|v| {
-        let v = v.trim_start().strip_prefix('(')?;
-        v.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '\'' | '"'))
-            .strip_prefix('#')
-            .map(id_key)
+    let mut rest = value;
+    std::iter::from_fn(move || {
+        while let Some(at) = rest.find("url") {
+            rest = rest[at + 3..].trim_start();
+            let quote = |c: char| c.is_whitespace() || matches!(c, '\'' | '"');
+            if let Some(link) = rest.strip_prefix('(')
+                && let Some(id) = link.trim_start_matches(quote).strip_prefix('#')
+            {
+                let key = id_key(id);
+                // Not inside the id, which may have `url` in it.
+                rest = &id.trim_start()[key.len()..];
+                return Some(key);
+            }
+        }
+        None
     })
 }
 
@@ -615,6 +625,8 @@ struct Expanded {
     elements: usize,
     /// Memory for its outlines and texts.
     bytes: usize,
+    /// Most elements inside one another, itself included.
+    height: usize,
     /// Length of its curved outlines of a million units or more.
     large: usize,
 }
@@ -645,12 +657,17 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
     /// Rules of all the style sheets, each tried on each element.
     const MAX_RULES: usize = 4096;
 
+    /// Elements referred to, and how many times each.
+    type Targets<'a, 'i> = Vec<(Node<'a, 'i>, usize)>;
+
     struct Count<'a, 'i> {
         /// The first with each id: what a `<use>` copies.
         first: HashMap<&'a str, Node<'a, 'i>>,
         /// All of them by [`id_key`]: usvg takes the last for the rest.
         by_id: HashMap<&'a str, Vec<Node<'a, 'i>>>,
         sheet: simplecss::StyleSheet<'a>,
+        /// Digits of the largest viewport, [`whole_digits`].
+        viewport: usize,
         /// Digits of the widest stroke.
         widest: Cell<usize>,
         /// Whether there are strokes.
@@ -661,9 +678,20 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
     }
 
     impl<'a, 'i> Count<'a, 'i> {
-        /// What `node` refers to or copies, and how many functions its filters
-        /// have: each is a filter.
-        fn targets(&self, node: Node<'a, 'i>) -> Result<(Vec<Node<'a, 'i>>, usize), &'static str> {
+        /// [`whole_digits`] of a size, a percentage being of a viewport.
+        fn digits(&self, value: &str) -> usize {
+            match value.trim_end().strip_suffix('%') {
+                // Of 100 % at most, past that see [`grows`].
+                Some(n) => (self.viewport + whole_digits(n))
+                    .saturating_sub(2)
+                    .min(self.viewport),
+                None => whole_digits(value),
+            }
+        }
+
+        /// What `node` refers to or copies, how many times, and how many functions
+        /// its filters have: each is a filter.
+        fn targets(&self, node: Node<'a, 'i>) -> Result<(Targets<'a, 'i>, usize), &'static str> {
             let tag = node.tag_name().name();
             // Attributes, then what the style sheets and `style` say, whichever
             // wins.
@@ -676,7 +704,7 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
             let style = node.attribute("style").unwrap_or_default();
             values.extend(simplecss::DeclarationTokenizer::from(style).map(|d| (d.name, d.value)));
             let mut length = 0;
-            let (mut ids, mut links, mut functions) = (HashSet::new(), HashSet::new(), 0);
+            let (mut ids, mut links, mut functions) = (HashMap::new(), HashSet::new(), 0);
             for (name, value) in values {
                 // `style` is read already; usvg leaves the others: a diagram
                 // that draw.io keeps, the steps of an animation.
@@ -703,7 +731,8 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                             .map(whole_digits)
                             .max()
                             .unwrap_or(0),
-                        _ => whole_digits(value),
+                        "font-size" => whole_digits(value),
+                        _ => self.digits(value),
                     };
                     if digits > 5 || (name == "stroke-width" && grows(value)) {
                         return Err("texte ou trait trop grand");
@@ -716,13 +745,21 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                     return Err("marqueurs");
                 }
                 // One element would refer to what another names.
-                if matches!(name, "mask" | "clip-path" | "filter") && value.contains("inherit") {
+                if matches!(name, "mask" | "clip-path" | "filter") && value.trim() == "inherit" {
                     return Err("masque, découpe ou filtre hérité (inherit)");
                 }
                 if name == "filter" {
                     functions += value.matches('(').count();
                 }
-                ids.extend(references(value));
+                for id in references(value) {
+                    let times = ids.entry(id).or_insert(0);
+                    // Only a list of filters applies one again.
+                    *times = if name == "filter" {
+                        *times + 1
+                    } else {
+                        (*times).max(1)
+                    };
+                }
                 if name == "href"
                     && let Some(id) = value.trim_start().strip_prefix('#')
                 {
@@ -733,17 +770,18 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
             let mut found: Vec<_> = match tag {
                 "use" | "tref" => links
                     .iter()
-                    .filter_map(|id| self.first.get(id.split(' ').next()?).copied())
+                    .filter_map(|id| self.first.get(id.split(' ').next()?))
+                    .map(|n| (*n, 1))
                     .collect(),
                 "feImage" | "filter" | "pattern" | "textPath" => {
-                    links.into_iter().flat_map(named).collect()
+                    links.into_iter().flat_map(named).map(|n| (n, 1)).collect()
                 }
                 _ => Vec::new(),
             };
             found.extend(
                 ids.into_iter()
-                    .flat_map(named)
-                    .filter(|n| DEFINITIONS.contains(&n.tag_name().name())),
+                    .flat_map(|(id, times)| named(id).map(move |n| (n, times)))
+                    .filter(|(n, _)| DEFINITIONS.contains(&n.tag_name().name())),
             );
             Ok((found, functions))
         }
@@ -757,11 +795,18 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
             copied: bool,
             depth: usize,
         ) -> Result<Expanded, &'static str> {
+            const TOO_DEEP: &str = "plus de 256 éléments imbriqués";
             if depth > MAX_DEPTH {
-                return Err("plus de 256 éléments imbriqués");
+                return Err(TOO_DEEP);
             }
             if let Some(known) = self.known.get(&(node.id(), copied)) {
-                return known.ok_or("élément qui se contient lui-même");
+                let known = known.ok_or("élément qui se contient lui-même")?;
+                // It may be deeper here than where it was counted.
+                return if depth + known.height > MAX_DEPTH + 1 {
+                    Err(TOO_DEEP)
+                } else {
+                    Ok(known)
+                };
             }
             self.known.insert((node.id(), copied), None);
             let tag = node.tag_name().name();
@@ -774,7 +819,7 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
             // All that a `text` contains, or that a `tref` copies: elsewhere,
             // editors keep data of theirs.
             let texts = (tag == "text").then_some(node).into_iter();
-            let named = targets.iter().copied().filter(|_| tag == "tref");
+            let named = targets.iter().map(|t| t.0).filter(|_| tag == "tref");
             let text = texts
                 .chain(named)
                 .flat_map(|n| n.descendants())
@@ -785,7 +830,7 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
             let large = known_attributes(node)
                 .filter(|(name, value)| match *name {
                     "d" => value.contains(curved) && whole_digits(value) > 6,
-                    "r" | "rx" | "ry" => whole_digits(value) > 6,
+                    "r" | "rx" | "ry" => self.digits(value) > 6,
                     _ => false,
                 })
                 .map(|(name, value)| match name {
@@ -795,35 +840,36 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                 .sum();
             let mut total = Expanded {
                 elements: 1 + functions,
+                height: 1,
                 bytes: outline.sum::<usize>() + text.sum::<usize>() * TEXT_BYTE,
                 large,
             };
             let children = node.children().filter(Node::is_element).map(|n| {
                 let definition = DEFINITIONS.contains(&n.tag_name().name());
-                (n, copied || definition)
+                (n, copied || definition, 1)
             });
             let followed = !copied || matches!(tag, "use" | "tref");
             let targets = targets.into_iter().filter(|_| followed);
+            let (patterns, targets): (Vec<_>, Vec<_>) = targets
+                .map(|(n, times)| (n, copied, times))
+                .partition(|(n, ..)| n.tag_name().name() == "pattern");
             let mut shapes = total.elements + total.bytes / TEXT_BYTE;
-            let (patterns, targets): (Vec<_>, Vec<_>) =
-                targets.partition(|n| n.tag_name().name() == "pattern");
-            let inside = children.chain(targets.into_iter().map(|n| (n, copied)));
-            for (n, copied) in inside.chain(patterns.into_iter().map(|n| (n, copied))) {
+            for (n, copied, times) in children.chain(targets).chain(patterns) {
                 let more = self.of(n, copied, depth + 1)?;
                 // All that is inside may inherit a pattern, which usvg copies to
                 // each shape and piece of text.
                 let pattern = n.tag_name().name() == "pattern" && !copied;
-                let copies = if pattern { shapes } else { 1 };
-                total.elements += more.elements.saturating_mul(copies);
-                total.large = total
-                    .large
-                    .saturating_add(more.large.saturating_mul(copies));
+                let copies = if pattern { shapes } else { times };
+                let add = |a: usize, b: usize| a.saturating_add(b.saturating_mul(copies));
+                total = Expanded {
+                    elements: add(total.elements, more.elements),
+                    bytes: add(total.bytes, more.bytes),
+                    height: total.height.max(more.height + 1),
+                    large: add(total.large, more.large),
+                };
                 if !pattern {
                     shapes = total.elements + total.bytes / TEXT_BYTE;
                 }
-                total.bytes = total
-                    .bytes
-                    .saturating_add(more.bytes.saturating_mul(copies));
                 if total.elements > MAX_UNTRUSTED_ELEMENTS {
                     return Err(TOO_MANY);
                 }
@@ -867,6 +913,8 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
     };
     let (mut first, mut by_id) = (HashMap::new(), HashMap::<_, Vec<_>>::new());
     let mut sheets = Vec::new();
+    // Without any size, that of usvg is 100.
+    let mut largest = 3;
     for (i, node) in doc.descendants().filter(Node::is_element).enumerate() {
         if i >= MAX_UNTRUSTED_ELEMENTS {
             return Err(TOO_MANY);
@@ -880,9 +928,21 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                 matches!(name, "r" | "rx" | "ry") && matches!(tag, "circle" | "ellipse" | "rect");
             // What radii in percents are relative to; that of the icon itself
             // multiplies nothing.
-            let viewport = matches!(name, "width" | "height")
-                && matches!(tag, "svg" | "symbol" | "use")
-                && node != doc.root_element();
+            let sized =
+                matches!(name, "width" | "height") && matches!(tag, "svg" | "symbol" | "use");
+            let root = node == doc.root_element();
+            let viewport = sized && !root;
+            // The size of the icon itself is not used if it has a `viewBox`.
+            if name == "viewBox" || (sized && !(root && node.has_attribute("viewBox"))) {
+                // A font has up to five digits; percentages are of 100 at the
+                // root, and [`grows`] keeps the others within what they are of.
+                let font = value.trim_end().ends_with("em") || value.trim_end().ends_with("ex");
+                let digits = match value.contains('%') && !root {
+                    true => 0,
+                    false => whole_digits(value) + if font { 5 } else { 0 },
+                };
+                largest = largest.max(digits);
+            }
             let size = matches!(name, "d" | "points" | "width" | "height" | "viewBox");
             if ((radius || viewport) && grows(value))
                 || ((radius || size) && whole_digits(value) > 9)
@@ -921,6 +981,7 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
     }
     let mut count = Count {
         first,
+        viewport: largest,
         widest: Cell::new(1),
         stroked: Cell::new(false),
         by_id,
@@ -1246,6 +1307,15 @@ struct Untrusted {
 
 impl Untrusted {
     fn draw(&mut self, svg: Vec<u8>, fonts: &Arc<usvg::FontdbResolver>) -> Result<Pixmap, String> {
+        self.draw_by(svg, fonts, rasterize)
+    }
+
+    fn draw_by(
+        &mut self,
+        svg: Vec<u8>,
+        fonts: &Arc<usvg::FontdbResolver>,
+        rasterize: impl FnOnce(&[u8], &usvg::FontdbResolver) -> Result<Pixmap, String> + Send + 'static,
+    ) -> Result<Pixmap, String> {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         svg.hash(&mut h);
@@ -1366,6 +1436,16 @@ impl Size {
 /// Why an SVG is refused.
 type Refusal = Result<(), &'static str>;
 
+impl Canvas {
+    /// The same, for what has a transform of its own.
+    fn within(self, transform: Transform) -> Self {
+        Self {
+            transform: self.transform.pre_concat(transform),
+            ..self
+        }
+    }
+}
+
 impl Memory {
     /// The images needed to draw `tree` on `w`×`h` pixels, themselves counted.
     fn tree(&mut self, tree: &usvg::Tree, transform: Transform, w: u32, h: u32) -> Refusal {
@@ -1445,11 +1525,32 @@ impl Memory {
             }
             bytes += points.len() as u64 * STROKED_POINT;
             if let Some(dashes) = stroke.dasharray() {
-                // A curve is no longer than between its control points, nor a
-                // closing line than the rest; one length in two is drawn.
-                let length: f32 = points.windows(2).map(|p| p[0].distance(p[1])).sum();
+                // A curve is no longer than between its control points; nothing
+                // is drawn from an outline to the next.
+                let (mut length, mut outlines) = (0.0, 0.0);
+                let (mut start, mut last) = (Point::zero(), Point::zero());
+                for segment in path.data().segments() {
+                    let through: &[Point] = match &segment {
+                        PathSegment::MoveTo(p) => {
+                            outlines += 1.0;
+                            (start, last) = (*p, *p);
+                            continue;
+                        }
+                        PathSegment::LineTo(p) => &[*p],
+                        PathSegment::QuadTo(a, p) => &[*a, *p],
+                        PathSegment::CubicTo(a, b, p) => &[*a, *b, *p],
+                        PathSegment::Close => &[start],
+                    };
+                    for p in through {
+                        length += last.distance(*p);
+                        last = *p;
+                    }
+                }
+                // One length in two is drawn.
                 let drawn = dashes.len() as f32 / 2.0;
-                let count = 2.0 * length / dashes.iter().sum::<f32>() * drawn;
+                // The list starts again with each outline, and may not end.
+                let lists = outlines + length / dashes.iter().sum::<f32>();
+                let count = outlines + lists * drawn;
                 // tiny-skia draws no more dashes.
                 bytes += (count.min(1e6) as u64).saturating_mul(DASH);
             }
@@ -1470,8 +1571,8 @@ impl Memory {
         }
     }
 
-    fn group(&mut self, group: &usvg::Group, mut canvas: Canvas) -> Refusal {
-        canvas.transform = canvas.transform.pre_concat(group.transform());
+    fn group(&mut self, group: &usvg::Group, canvas: Canvas) -> Refusal {
+        let mut canvas = canvas.within(group.transform());
         if !group.should_isolate() {
             return self.nodes(group, canvas);
         }
@@ -1530,7 +1631,8 @@ impl Memory {
         let mut next = Some(clip);
         while let Some(clip) = next {
             canvas = self.hold(canvas, canvas.size.pixels().saturating_mul(5))?;
-            self.clip_nodes(clip.root(), canvas)?;
+            // Not that of the next one.
+            self.clip_nodes(clip.root(), canvas.within(clip.transform()))?;
             next = clip.clip_path();
         }
         Ok(())
@@ -1539,14 +1641,17 @@ impl Memory {
     /// Only the shapes of a clip path count, and their own clip paths.
     fn clip_nodes(&mut self, parent: &usvg::Group, canvas: Canvas) -> Refusal {
         parent.children().iter().try_for_each(|node| match node {
-            usvg::Node::Group(g) => match g.clip_path() {
-                Some(clip) => {
-                    let canvas = self.hold(canvas, canvas.size.bytes())?;
-                    self.clip_nodes(g, canvas)?;
-                    self.clip(clip, canvas)
+            usvg::Node::Group(g) => {
+                let canvas = canvas.within(g.transform());
+                match g.clip_path() {
+                    Some(clip) => {
+                        let canvas = self.hold(canvas, canvas.size.bytes())?;
+                        self.clip_nodes(g, canvas)?;
+                        self.clip(clip, canvas)
+                    }
+                    None => self.clip_nodes(g, canvas),
                 }
-                None => self.clip_nodes(g, canvas),
-            },
+            }
             usvg::Node::Path(p) => self.path(p, canvas),
             usvg::Node::Image(_) => Ok(()),
             usvg::Node::Text(t) => self.clip_nodes(t.flattened(), canvas),
@@ -2280,6 +2385,39 @@ mod tests {
     /// which not every machine has.
     const FONT: &str = r#"font-family="'DejaVu Sans', sans-serif""#;
 
+    #[test]
+    fn late_drawings_are_not_tried_again() {
+        let fonts = Arc::new(usvg::FontdbResolver::system());
+        let mut untrusted = Untrusted::default();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (end, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Arc::new(Mutex::new(wait));
+        let mut late = |svg: &str| {
+            let (calls, wait) = (calls.clone(), wait.clone());
+            let drawn = untrusted.draw_by(svg.into(), &fonts, move |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                // Until the end of the test.
+                let _ = wait.lock().map(|w| w.recv());
+                Err("fini".into())
+            });
+            drawn.unwrap_err()
+        };
+        for n in 1..=MAX_OVERDUE {
+            let e = late(&n.to_string());
+            assert!(e.contains("trop long"), "{e}");
+        }
+        let e = late("1");
+        assert!(e.contains("trop long"), "{e}");
+        let e = late("another");
+        assert!(e.contains("encore en cours"), "{e}");
+        drop(end);
+        // Each once, however long the threads took to start.
+        while untrusted.running.load(Ordering::Relaxed) > 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), MAX_OVERDUE);
+    }
+
     /// Small SVGs that take long to draw, by references repeated for each
     /// shape or by a long text, hold up the caller for a bounded time, once.
     #[test]
@@ -2680,6 +2818,19 @@ mod tests {
                     filtered(OFFSET, CLIPPED)
                 ),
             ),
+            (
+                "large clip made small",
+                format!(
+                    r##"<clipPath id="c" transform="scale(1e-7)"><path d="M0 0H9e8V9e8z"/></clipPath><g clip-path="url(#c)">{WIDE}</g>"##
+                ),
+            ),
+            (
+                "short dashes apart",
+                format!(
+                    r#"<path d="{}" stroke="red" stroke-dasharray=".1"/>"#,
+                    "M0 0h1M4000 0h1".repeat(100)
+                ),
+            ),
             // Without a filter, no layer is larger than the icon.
             (
                 "long chain",
@@ -2743,6 +2894,14 @@ mod tests {
                 format!(r#"<path d="{}" {ROUND}/>"#, zigzag(150_000)),
             ),
             (
+                "list of dashes started again",
+                format!(
+                    r#"<path d="{}" stroke="red" stroke-dasharray="{}9e8"/>"#,
+                    "M0 0h90".repeat(400),
+                    ".01 ".repeat(3601)
+                ),
+            ),
+            (
                 "enlarged",
                 format!(r#"<path d="M0 0C10 0 10 10 0 10" transform="scale(1e6)" {ROUND}/>"#),
             ),
@@ -2751,6 +2910,12 @@ mod tests {
                 format!(r#"<path d="M0 0C9e5 0 9e5 9e5 0 9e5" {ROUND}/>"#),
             ),
             ("disc", r#"<circle r="999999999"/>"#.into()),
+            (
+                "clip made large",
+                format!(
+                    r##"<clipPath id="c" transform="scale(1e8)">{WIDE}</clipPath><g clip-path="url(#c)">{WIDE}</g>"##
+                ),
+            ),
             (
                 "long joins",
                 r#"<path d="M23 45L24 25L38 44L30 33L37 3" stroke="red" stroke-width="2" stroke-linejoin="miter-clip" stroke-miterlimit="1e6"/>"#
@@ -2954,6 +3119,40 @@ mod tests {
                     doubled("mask", &|i| format!(r#"class="c{i}""#))
                 ),
             ),
+            (
+                "ids with url",
+                doubled("mask", &|i| format!(r##"mask="url(#curl{i})""##))
+                    .replace(r#"id="m"#, r#"id="curl"#),
+            ),
+            (
+                "same filter again",
+                format!(
+                    r##"<filter id="f">{}</filter><g filter="{}">{WIDE}</g>"##,
+                    OFFSET.repeat(8),
+                    "url(#f) ".repeat(300)
+                ),
+            ),
+            (
+                "same filter again, and named elsewhere",
+                format!(
+                    r##"<filter id="f">{}</filter><g filter="{}" data-x="url(#f)">{WIDE}</g>"##,
+                    OFFSET.repeat(8),
+                    "url(#f) ".repeat(300)
+                ),
+            ),
+            (
+                "percents of a large viewport",
+                r#"<svg viewBox="0 0 6000000 9"><circle r="50%" stroke="red" stroke-width="1%"/></svg>"#
+                    .into(),
+            ),
+            (
+                "depth of what is already counted",
+                format!(
+                    r##"<defs><g id="x">{0}{1}</g></defs>{0}<use href="#x"/>{1}"##,
+                    "<g>".repeat(140),
+                    "</g>".repeat(140)
+                ),
+            ),
             ("spaced filter", images.replace("url(", "url  (")),
             (
                 "copies in an unused mask",
@@ -3055,6 +3254,19 @@ mod tests {
             let svg = format!("<!DOCTYPE svg [{entities}]>{head}{text}</svg>");
             assert!(expanded(svg.as_bytes()).is_err(), "{name}");
         }
+        // Sizes of the root: percentages are of 100, and nothing is of the size of
+        // the icon if it has a `viewBox`.
+        let sized = |root: &str| {
+            let body = r#"<circle r="40%" stroke="red" stroke-width="10%"/>"#;
+            let style = r#"<text style="font-size:100%">a</text>"#;
+            let svg =
+                format!(r#"<svg xmlns="http://www.w3.org/2000/svg" {root}>{body}{style}</svg>"#);
+            expanded(svg.as_bytes()).is_ok()
+        };
+        assert!(!sized(r#"width="999999999%" height="9""#));
+        assert!(sized(r#"width="100%" height="100%""#));
+        assert!(sized(r#"width="1em" height="1em" viewBox="0 0 24 24""#));
+        assert!(sized(r#"viewBox="0 0 9999 9999""#));
         // Those of Illustrator.
         let svg = r#"<!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;"/>"#;
         assert_eq!(expanded(svg.as_bytes()).unwrap().elements, 1);
@@ -3101,6 +3313,10 @@ mod tests {
                 format!(
                     r##"<circle id="c"><animate href="#c" attributeName="d" values="{long}"/></circle>"##
                 ),
+            ),
+            (
+                "id with inherit",
+                r##"<mask id="inherited"/><g mask="url(#inherited)"/>"##.into(),
             ),
             (
                 "ids alike",
