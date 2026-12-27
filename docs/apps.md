@@ -148,12 +148,32 @@ d'une commande, vaut une clé absente : `"edit": null` équivaut à ne pas écri
   icône renvoyée sous le même `id` remplace la précédente ; une connexion en a
   4096 au plus.
   Un SVG doit être autonome : comme pour l'icône d'un site, ses images ne
-  viennent que d'URL `data:` qu'il contient, jamais d'un fichier. Il est refusé
-  s'il est compressé (SVGZ), s'il dessine plus de 2048 éléments, répétitions de
-  `<use>` comprises, s'il utilise des marqueurs (`marker-end`…) ou un motif
-  (`pattern`), un filtre de plus de 8 étapes, plus de 4 filtres imbriqués ou un
-  filtre sur un groupe très incliné, ou s'il prend plus d'une seconde à
-  dessiner ; seules ses 16 premières images sont dessinées.
+  viennent que d'URL `data:` qu'il contient, jamais d'un fichier, et seules les
+  16 premières sont dessinées. Il est refusé s'il est compressé (SVGZ), s'il
+  prend plus d'une seconde à dessiner, ou s'il contient :
+  - plus de 2048 éléments, chaque `<use>`, masque, découpe, filtre et motif
+    comptant pour ce qu'il désigne, plus de 256 imbriqués, ou un élément qui se
+    contient lui-même ;
+  - des marqueurs (`marker-end`…), une forme peinte par un motif (`pattern`), un
+    filtre de plus de 8 étapes, ou un masque, une découpe ou un filtre qui vaut
+    `inherit` ;
+  - de quoi demander plus de 256 Mio (filtres, masques et découpes enchaînés,
+    imbriqués ou très inclinés, textes longs, milliers de pointillés), ou un
+    trait de plus de 30 000 pixels une fois dessiné, `stroke-width` compris, et
+    ses pointes si `stroke-linejoin` vaut `miter-clip`, ou une forme de plus de
+    cent millions ;
+  - un élément dont les attributs et les styles, hors `d`, `points`, `href` et
+    `data-…`, dépassent 16 Kio, ou 512 octets pour une police (`font-family`) ;
+  - plus de 4096 règles de style, un sélecteur de plus de trois éléments
+    (`a b c d`), ou des milliers de sélecteurs pour les mêmes déclarations ;
+  - un nombre qui peut atteindre 10⁹ dans un tracé, une taille ou un rayon, ou
+    100 000 dans `font-size` ou `stroke-width`, cent fois moins avec une unité
+    (`mm`, `in`…) ; s'il a des traits, et des courbes dont une coordonnée
+    atteint le million, un `stroke-width` de 100 ou plus (1 avec une unité), ou
+    de longs tracés ;
+  - un rayon, un `stroke-width`, ou la taille d'un `<svg>` intérieur, d'un
+    `<symbol>` ou d'un `<use>`, en `em`, en `ex` ou de plus de 100 % ;
+  - des entités XML qui l'allongent de plus d'un Mio ou se citent entre elles.
 - N'envoyer le contexte et les commandes que lorsqu'ils changent, et les
   regrouper (par exemple une fois par passage de la boucle d'événements) : une
   sélection qui change dix fois de suite ne mérite qu'un message.

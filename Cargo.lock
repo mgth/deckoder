@@ -839,6 +839,7 @@ dependencies = [
  "image-webp",
  "libc",
  "resvg",
+ "simplecss",
  "tempfile",
  "tracing",
  "zune-jpeg",
