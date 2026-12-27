@@ -13,6 +13,8 @@ gif.workspace = true
 image-webp.workspace = true
 zune-jpeg.workspace = true
 data-url.workspace = true
+simplecss.workspace = true
+svgtypes.workspace = true
 freedesktop-icons.workspace = true
 tracing.workspace = true
 
