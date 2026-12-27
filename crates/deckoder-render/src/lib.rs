@@ -506,6 +506,14 @@ fn id_key(id: &str) -> &str {
         .unwrap_or_default()
 }
 
+/// Whether usvg uses this `viewBox`, read as it does.
+fn usable_view_box(value: &str) -> bool {
+    value.parse::<svgtypes::ViewBox>().is_ok_and(|b| {
+        let [x, y, w, h] = [b.x, b.y, b.w, b.h].map(|n| n as f32);
+        usvg::NonZeroRect::from_xywh(x, y, w, h).is_some()
+    })
+}
+
 /// The parts of an SVG that a value refers to: each `url(#id)`, or `url (#id)`
 /// as usvg takes it in a filter.
 fn references(value: &str) -> impl Iterator<Item = &str> {
@@ -751,7 +759,9 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                 if name == "filter" {
                     functions += value.matches('(').count();
                 }
-                for id in references(value) {
+                // Read already, one declaration at a time.
+                let linked = if name == "style" { "" } else { value };
+                for id in references(linked) {
                     let times = ids.entry(id).or_insert(0);
                     // Only a list of filters applies one again.
                     *times = if name == "filter" {
@@ -915,6 +925,13 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
     let mut sheets = Vec::new();
     // Without any size, that of usvg is 100.
     let mut largest = 3;
+    // The size of the icon itself is not used if it has a `viewBox`, unless
+    // usvg cannot use that one.
+    let mut boxes = known_attributes(doc.root_element())
+        .filter(|(name, _)| *name == "viewBox")
+        .map(|(_, value)| usable_view_box(value))
+        .peekable();
+    let boxed = boxes.peek().is_some() && boxes.all(|usable| usable);
     for (i, node) in doc.descendants().filter(Node::is_element).enumerate() {
         if i >= MAX_UNTRUSTED_ELEMENTS {
             return Err(TOO_MANY);
@@ -932,14 +949,14 @@ fn expanded(svg: &[u8]) -> Result<Expanded, &'static str> {
                 matches!(name, "width" | "height") && matches!(tag, "svg" | "symbol" | "use");
             let root = node == doc.root_element();
             let viewport = sized && !root;
-            // The size of the icon itself is not used if it has a `viewBox`.
-            if name == "viewBox" || (sized && !(root && node.has_attribute("viewBox"))) {
-                // A font has up to five digits; percentages are of 100 at the
-                // root, and [`grows`] keeps the others within what they are of.
+            if name == "viewBox" || (sized && !(root && boxed)) {
+                // A font has up to six digits, in `ex`; percentages are of 100
+                // at the root, and [`grows`] keeps the others within what they
+                // are of. usvg leaves what follows the numbers of a `viewBox`.
                 let font = value.trim_end().ends_with("em") || value.trim_end().ends_with("ex");
-                let digits = match value.contains('%') && !root {
+                let digits = match sized && !root && value.contains('%') {
                     true => 0,
-                    false => whole_digits(value) + if font { 5 } else { 0 },
+                    false => whole_digits(value) + if font { 6 } else { 0 },
                 };
                 largest = largest.max(digits);
             }
@@ -3267,6 +3284,33 @@ mod tests {
         assert!(sized(r#"width="100%" height="100%""#));
         assert!(sized(r#"width="1em" height="1em" viewBox="0 0 24 24""#));
         assert!(sized(r#"viewBox="0 0 9999 9999""#));
+        // usvg goes back to the size of the root without a `viewBox` it can use.
+        for unusable in ["", "0 0 0 0", "0 0 24", "0 0 24 -24", "0 0 24 1e-60", "a"] {
+            let size = r#"width="6000000" height="6000000""#;
+            assert!(
+                !sized(&format!(r#"{size} viewBox="{unusable}""#)),
+                "{unusable}"
+            );
+        }
+        let size = r#"width="6000000" height="6000000""#;
+        assert!(sized(&format!(r#"{size} viewBox="0,0,24,24""#)));
+        let inner = r#"<svg viewBox="0 0 900000000 900000000 %"><circle r="50%" stroke="red" stroke-width="1%"/></svg>"#;
+        let svg =
+            format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">{inner}</svg>"#);
+        assert!(expanded(svg.as_bytes()).is_err());
+        // A filter counts once, wherever it is written.
+        let count = |filter: &str| {
+            let body = format!(
+                r#"<filter id="f">{}</filter><g {filter}/>"#,
+                OFFSET.repeat(8)
+            );
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>"#);
+            expanded(svg.as_bytes()).unwrap().elements
+        };
+        assert_eq!(
+            count(r##"filter="url(#f)""##),
+            count(r##"style="filter:url(#f)""##)
+        );
         // Those of Illustrator.
         let svg = r#"<!DOCTYPE svg [<!ENTITY ns_svg "http://www.w3.org/2000/svg">]><svg xmlns="&ns_svg;"/>"#;
         assert_eq!(expanded(svg.as_bytes()).unwrap().elements, 1);

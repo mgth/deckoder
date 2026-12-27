@@ -840,6 +840,7 @@ dependencies = [
  "libc",
  "resvg",
  "simplecss",
+ "svgtypes",
  "tempfile",
  "tracing",
  "zune-jpeg",
