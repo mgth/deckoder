@@ -61,8 +61,7 @@ thèmes** → roue dentée → **Installer un module depuis un fichier** →
   un compte sur addons.mozilla.org et y envoyer l'extension en distribution
   « non listée » (`web-ext sign`) ; le fichier signé s'installe ensuite d'un
   clic. Firefox Developer Edition et ESR acceptent une extension non signée avec
-  `xpinstall.signatures.required` à `false`, mais seulement si leur fenêtre
-  s'appelle `firefox` (voir [Limites](#limites)).
+  `xpinstall.signatures.required` à `false`.
 
 Les versions Flatpak et Snap ne sont pas prises en charge : elles lancent les
 ponts autrement.
@@ -168,14 +167,18 @@ du profil se sert encore.
 
 ## Limites
 
-- La fenêtre doit avoir pour classe, ou pour fichier `.desktop`, `firefox` ou
-  `thunderbird` (ou un nom qui finit par `.firefox`, `.thunderbird`). Avec
-  `firefox-esr` (Debian) ou `firefoxdeveloperedition`, l'extension se connecte
-  mais les calques à contexte ne s'affichent pas.
-- Le démon associe l'extension à la fenêtre active par le nom de
-  l'application, le pont étant un autre processus. Avec deux profils de Firefox
-  ouverts en même temps, chacun avec l'extension, les touches vont au dernier
-  connecté.
+- Le démon associe l'extension à la fenêtre active par le processus qui a lancé
+  le pont : Firefox ESR, Developer Edition ou deux profils ouverts en même temps
+  ont chacun leur contexte, quel que soit le nom de leur fenêtre. Un pont
+  installé avant cette version ne le permet pas : relancer `installer.py
+  install`, puis l'application.
+- À défaut, le démon se rabat sur le nom : la fenêtre doit avoir pour classe, ou
+  pour fichier `.desktop`, `firefox` ou `thunderbird` (ou un nom qui finit par
+  `.firefox`, `.thunderbird`). Une fenêtre `firefox` d'un profil sans
+  l'extension prend donc le contexte du dernier profil connecté.
+- La condition `focus` d'un calque compare toujours le nom de la fenêtre :
+  `focus = ["firefox"]` ne vaut pas pour `firefox-esr`. Les calques d'exemple ne
+  s'en servent pas.
 - Les cinq étiquettes gardent leur numéro : leurs noms demanderaient une
   permission de plus.
 

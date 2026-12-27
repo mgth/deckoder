@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine as _;
 use deckoder_ipc::AppSummary;
 use deckoder_ipc::apps::{
-    AppEvent, ConnId, FromApp, MAX_ICON, PROTOCOL, ToApp, WireCommand, valid_app_name,
+    AppEvent, ConnId, FromApp, MAX_ICON, PROTOCOL, ToApp, WireCommand, parent_pid, valid_app_name,
     valid_icon_id,
 };
 use deckoder_model::{AppCommand, AppContext, FocusedApp, WindowInfo};
@@ -21,6 +21,9 @@ const MAX_ICONS: usize = 4096;
 #[derive(Default)]
 struct Conn {
     pid: Option<u32>,
+    /// Process that has the application's windows: `pid`, or its parent for a
+    /// plugin that the application starts.
+    window_pid: Option<u32>,
     /// Name and version, once it said hello.
     app: Option<(String, Option<String>)>,
     context: AppContext,
@@ -76,6 +79,7 @@ impl Apps {
                     conn,
                     Conn {
                         pid,
+                        window_pid: pid,
                         ..Default::default()
                     },
                 );
@@ -106,6 +110,7 @@ impl Apps {
                     app,
                     protocol,
                     version,
+                    child,
                 },
                 None,
             ) => {
@@ -137,6 +142,9 @@ impl Apps {
                         .unwrap_or_default(),
                     conn.pid.map_or("?".into(), |p| p.to_string())
                 );
+                if child {
+                    conn.window_pid = conn.pid.and_then(parent_pid);
+                }
                 conn.app = Some((app, version));
                 Reply {
                     send: vec![ToApp::Welcome { protocol: PROTOCOL }],
@@ -212,13 +220,14 @@ impl Apps {
             .filter_map(|(id, c)| Some((*id, c.app.as_ref()?.0.as_str(), c)))
     }
 
-    /// The connection that owns `window`: same process, else an application of
+    /// The connection that owns `window`: the window's process is its own, or its
+    /// parent if the application starts the plugin; else an application of
     /// the same name as the window's; the latest if several.
     fn focused(&self, window: Option<&WindowInfo>) -> Option<ConnId> {
         let w = window?;
         let by_pid = self
             .named()
-            .filter(|(_, _, c)| w.pid != 0 && c.pid == Some(w.pid))
+            .filter(|(_, _, c)| w.pid != 0 && c.window_pid == Some(w.pid))
             .map(|(id, _, _)| id)
             .last();
         by_pid.or_else(|| {
@@ -397,6 +406,7 @@ mod tests {
             app: app.into(),
             protocol: PROTOCOL,
             version: None,
+            child: false,
         }
     }
 
@@ -442,6 +452,7 @@ mod tests {
                 app: "FreeCAD".into(),
                 protocol: PROTOCOL,
                 version: None,
+                child: false,
             },
         );
         assert!(r.close, "bad name");
@@ -452,6 +463,7 @@ mod tests {
                 app: "freecad".into(),
                 protocol: PROTOCOL + 1,
                 version: None,
+                child: false,
             },
         );
         assert!(r.close, "other protocol");
@@ -492,6 +504,70 @@ mod tests {
         assert!(s[0].focused && !s[1].focused);
         apps.handle(AppEvent::Disconnected { conn: 1 });
         assert_eq!(apps.route("freecad", Some(&first)), Some(2));
+    }
+
+    /// Firefox and Thunderbird start their plugin's program: the window is its
+    /// parent's, whatever its class (`firefox-esr`, `firefox-developer-edition`…).
+    #[test]
+    fn a_plugin_started_by_its_application_has_the_window_of_its_parent() {
+        let connect_child = |apps: &mut Apps, conn, pid, app: &str| {
+            apps.handle(AppEvent::Connected {
+                conn,
+                pid: Some(pid),
+            });
+            let hello = FromApp::Hello {
+                app: app.into(),
+                protocol: PROTOCOL,
+                version: None,
+                child: true,
+            };
+            assert_eq!(
+                msg(apps, conn, hello).send,
+                [ToApp::Welcome { protocol: PROTOCOL }]
+            );
+        };
+        let name = |apps: &Apps, class: &str, pid| {
+            apps.focused_app(Some(&window(class, pid))).map(|a| a.name)
+        };
+        // This process stands for the application; the program ends with its input.
+        let mut child = std::process::Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (program, application) = (child.id(), std::process::id());
+
+        for app in ["firefox", "thunderbird"] {
+            let mut apps = Apps::new(None);
+            connect_child(&mut apps, 1, program, app);
+            for class in ["firefox-esr", "firefox-developer-edition", "betterbird"] {
+                assert_eq!(name(&apps, class, application).as_deref(), Some(app));
+                // Another process: no other application is taken for it.
+                assert_eq!(name(&apps, class, application + 1), None);
+            }
+            assert_eq!(name(&apps, "org.kde.konsole", 0), None);
+        }
+
+        // Two profiles: each window has its own, not the latest.
+        let mut apps = Apps::new(None);
+        connect_child(&mut apps, 1, program, "firefox");
+        connect(&mut apps, 2, u32::MAX, "firefox");
+        let window = window("firefox", application);
+        assert_eq!(apps.route("firefox", Some(&window)), Some(1));
+
+        // An application is not taken for the terminal that started it.
+        let mut apps = Apps::new(None);
+        connect(&mut apps, 1, program, "freecad");
+        assert_eq!(name(&apps, "org.kde.konsole", application), None);
+        assert_eq!(name(&apps, "freecad", program).as_deref(), Some("freecad"));
+
+        // The program is gone already: by name, as before.
+        let mut apps = Apps::new(None);
+        connect_child(&mut apps, 1, u32::MAX, "firefox");
+        assert_eq!(name(&apps, "firefox", 400).as_deref(), Some("firefox"));
+        assert_eq!(name(&apps, "firefox-esr", 400), None);
+
+        drop(child.stdin.take());
+        child.wait().unwrap();
     }
 
     /// The Python bridge plugins use speaks the protocol of the daemon: it says

@@ -93,6 +93,8 @@ class Host(unittest.TestCase):
             conn, message = self.accept(listener)
             hello = message()
             self.assertEqual((hello["type"], hello["app"], hello["protocol"]), ("hello", "firefox", 1))
+            # The window is the parent's: the daemon finds it whatever its class.
+            self.assertIs(hello["child"], True)
             self.assertEqual([message() for _ in range(3)].count(self.ICON), 1)
             conn.sendall(b'{"type":"invoke","command":"a","args":{"n":1}}\n')
             self.assertEqual(self.from_host(), {"type": "invoke", "command": "a", "args": {"n": 1}})
