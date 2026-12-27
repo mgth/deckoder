@@ -103,14 +103,16 @@ un objet JSON sur une ligne, terminée par `\n` ; une ligne fait 4 Mio au plus.
 
 Le démon connaît le processus du greffon par le socket lui-même
 (`SO_PEERCRED`) : c'est ainsi qu'il sait quelle fenêtre appartient à quelle
-connexion. Si le processus n'est pas celui de la fenêtre active, il se rabat
-sur le nom : `freecad` correspond à la classe de fenêtre `org.freecad.FreeCAD`.
+connexion. Un greffon qui tourne dans un programme lancé par l'application
+elle-même (« native messaging ») le dit avec `child` : la fenêtre est alors
+celle de son processus parent. Si le processus n'est pas celui de la fenêtre
+active, le démon se rabat sur le nom : `freecad` correspond à la classe de fenêtre `org.freecad.FreeCAD`.
 
 ### Du greffon au démon
 
 | `type` | Champs | |
 |---|---|---|
-| `hello` | `app`, `protocol` (1), `version` (facultatif) | en premier ; `app` : minuscules, chiffres, `-`, `_` (32 au plus) |
+| `hello` | `app`, `protocol` (1), `version` et `child` (facultatifs) | en premier ; `app` : minuscules, chiffres, `-`, `_` (32 au plus) ; `child` : `true` si l'application a lancé le greffon |
 | `context` | `context` : objet | l'état actuel, **en entier** : remplace le précédent |
 | `commands` | `commands` : liste | les commandes à proposer maintenant, en entier |
 | `icon` | `id`, `format` (`png` ou `svg`), `data` (base64) | une image que les commandes désignent par son `id` (1 Mio au plus) |

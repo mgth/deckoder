@@ -47,11 +47,15 @@ def _log(message):
 
 
 class Bridge:
-    """A connection to deckoderd, for one application."""
+    """A connection to deckoderd, for one application.
 
-    def __init__(self, app, on_invoke, version=None, path=None, on_error=None):
+    `child`: this program is started by the application, whose windows are then
+    those of the parent process."""
+
+    def __init__(self, app, on_invoke, version=None, path=None, on_error=None, child=False):
         self.app = app
         self.version = version
+        self.child = child
         self.path = path or socket_path()
         self.on_invoke = on_invoke
         self.on_error = on_error or (lambda message: _log(message))
@@ -97,6 +101,8 @@ class Bridge:
         hello = {"type": "hello", "app": self.app, "protocol": PROTOCOL}
         if self.version:
             hello["version"] = str(self.version)
+        if self.child:
+            hello["child"] = True
         self._send("hello", hello)
         # Icons first: the commands that use them then show them at once.
         for icon_id, message in self._icons.items():

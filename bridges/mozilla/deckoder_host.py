@@ -88,7 +88,11 @@ class Host:
             if message["app"] not in APPS or self.bridge:
                 raise ValueError("hello")
             self.bridge = Bridge(
-                message["app"], self.on_invoke, version=message.get("version"), on_error=log
+                message["app"],
+                self.on_invoke,
+                version=message.get("version"),
+                on_error=log,
+                child=True,
             )
         elif not self.bridge:
             raise ValueError("hello attendu en premier")

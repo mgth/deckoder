@@ -7,7 +7,9 @@
 //! of its commands. See `docs/apps.md`.
 //!
 //! The daemon learns the plugin's process from the socket itself (`SO_PEERCRED`):
-//! that is how it knows which window belongs to which connection.
+//! that is how it knows which window belongs to which connection. A plugin that
+//! runs in a program its application starts says so ([`FromApp::Hello::child`]):
+//! the window is then its parent's.
 
 use std::io::{BufRead, BufReader, Read};
 use std::os::fd::AsRawFd;
@@ -52,6 +54,16 @@ pub enum FromApp {
         /// The application's version, for the logs.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<String>,
+        /// The plugin is a program that the application itself starts (native
+        /// messaging): the window belongs to its parent process. Only the
+        /// plugin knows: the parent of an application is any program that
+        /// started it, a terminal for instance.
+        #[serde(
+            default,
+            deserialize_with = "null_as_default",
+            skip_serializing_if = "std::ops::Not::not"
+        )]
+        child: bool,
     },
     /// What the user is doing now, in full: replaces the previous context. A
     /// `null` entry, or list item, counts as absent (Python's `None`).
@@ -381,6 +393,14 @@ fn peer_pid(stream: &UnixStream) -> Option<u32> {
     (r == 0 && cred.pid > 0).then_some(cred.pid as u32)
 }
 
+/// Process that started `pid`, unless it ended since: the kernel then gives
+/// another one, the session's.
+pub fn parent_pid(pid: u32) -> Option<u32> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let parent = status.lines().find_map(|l| l.strip_prefix("PPid:"))?;
+    parent.trim().parse().ok().filter(|p| *p > 1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,9 +418,14 @@ mod tests {
             FromApp::Hello {
                 app: "freecad".into(),
                 protocol: 1,
-                version: Some("1.1".into())
+                version: Some("1.1".into()),
+                child: false,
             }
         );
+        let m: FromApp =
+            serde_json::from_str(r#"{"type":"hello","app":"firefox","protocol":1,"child":true}"#)
+                .unwrap();
+        assert!(matches!(m, FromApp::Hello { child: true, .. }));
         let m: FromApp = serde_json::from_str(
             r#"{"type":"context","context":{"workbench":"SketcherWorkbench","selection":["Edge"],"dof":3}}"#,
         )
